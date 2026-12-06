@@ -486,9 +486,10 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(fakes.secrets.accounts, [])
     }
 
-    // Value: protects=the … menu offers one Disconnect per Muse account, each naming its card, and one for all;
-    //   fails_when=the items read alike or the owner cannot forget one account; why_new=issue #16 ("Several Muse
-    //   accounts"); seam=none; no_claim=the drawn menu
+    // Value: protects=the … menu offers one Disconnect per Muse account, each naming its card, and one for all,
+    //   while Connect Muse stays hidden once Muse cards are fetched (#59); fails_when=the items read alike, the
+    //   owner cannot forget one account, or Connect Muse reappears beside healthy cards; why_new=issue #16 & #59;
+    //   seam=none; no_claim=the drawn menu
     @MainActor func testTheMenuOffersADisconnectForEachMuseAccountAndOneForAll() async {
         // Arrange
         let fakes = await twoAccounts()
@@ -501,7 +502,7 @@ final class MuseSessionTests: XCTestCase {
         // Assert
         XCTAssertEqual(model.removals.map(\.title), ["Disconnect Muse (Free plan · 1)", "Disconnect Muse (Free plan · 2)",
                                                       "Disconnect All Muse Accounts"])
-        XCTAssertTrue(model.offersButton)
+        XCTAssertFalse(model.offersButton)
     }
 
     // MARK: Finding the action again

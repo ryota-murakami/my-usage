@@ -124,12 +124,14 @@ import SwiftUI
             source: MuseSession(defaults: defaults, secrets: secrets, cookies: cookies,
                                 transport: URLSessionTransport(allowing: MuseUsage.rules)),
             text: MuseUsage.text)
-        // Antigravity needs no Chrome and no Keychain; a development run gets an empty list of servers, so it never
-        // reads the real hub file.
-        let hubFiles: AntigravityHubSource = installed ? AntigravityHubFolder() : EmptyAntigravityHubSource()
+        // Antigravity runs Google's official agy CLI inside an isolated profile folder under Application Support;
+        // a development run disables it so `swift run` never invokes agy or touches installed profiles.
+        let antigravityCLI: AntigravityCLIRunner = installed ? AntigravityCLI() : DisabledAntigravityCLI()
+        if installed {
+            antigravityCLI.recoverInterruptedSignIns(activeProfileID: AntigravityProfile.load(from: defaults)?.id)
+        }
         let antigravity = ProviderModel(
-            source: AntigravityQuota(defaults: defaults, hubs: hubFiles,
-                                     transport: URLSessionTransport(allowing: AntigravityUsage.rules)),
+            source: AntigravityQuota(defaults: defaults, cli: antigravityCLI),
             text: AntigravityUsage.text)
         return ProviderHub(models: [console, muse, antigravity])
     }
@@ -218,6 +220,7 @@ import SwiftUI
 
     /// AppKit can terminate from Quit, logout or a SIGTERM before closing the transient popover.
     func applicationWillTerminate(_ notification: Notification) {
+        AntigravityCLI.stopAll()
         model.willClose()
         model.didClose()
     }

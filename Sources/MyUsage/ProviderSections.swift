@@ -8,6 +8,7 @@ import SwiftUI
 struct ProviderSection: View {
     @ObservedObject var model: ProviderModel
     @ObservedObject var appearance: PopoverAppearance
+    @State private var copiedAuthLink = false
 
     var body: some View {
         // In Liquid Glass two accounts, and an account and the buttons, stand further apart than a card's own rows.
@@ -27,7 +28,7 @@ struct ProviderSection: View {
                     ProgressView().controlSize(.mini).accessibilityLabel("Reading \(model.text.name)")
                 }
             }
-            if model.cards.isEmpty, model.notice.isEmpty, !model.pressing, !model.waitingForSignIn {
+            if model.cards.isEmpty, model.notice.isEmpty, !model.pressing, !model.waitingForSignIn, !model.interactiveSignInActive {
                 Text(model.text.invitation)
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -43,8 +44,14 @@ struct ProviderSection: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("MyUsage.\(model.id).notice")
             }
-            // While a press waits for the owner to sign in in Chrome, the waiting line replaces the button.
-            if model.waitingForSignIn { waitingRow } else { buttons }
+            // While a press waits for Chrome sign-in or an interactive CLI OAuth paste, that UI replaces the button.
+            if model.waitingForSignIn {
+                waitingRow
+            } else if model.interactiveSignInActive {
+                interactiveSignInPanel
+            } else {
+                buttons
+            }
             // Beside a quiet button the link shares its row, as in the design; otherwise it has its own.
             if showsLink, !linkSharesTheButtonRow { dashboardLink }
             if let retrieved = model.retrieved {
@@ -70,6 +77,86 @@ struct ProviderSection: View {
                 .accessibilityIdentifier("MyUsage.\(model.id).cancelWait")
         }
         .accessibilityIdentifier("MyUsage.\(model.id).waiting")
+    }
+
+    /// Inline OAuth code-paste panel for interactive CLI sign-in (Antigravity). Stays visible when the transient
+    /// popover closes for the browser and reopens so the owner can paste the callback code or link.
+    @ViewBuilder private var interactiveSignInPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if model.submittingInteractiveCode {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Signing in to \(model.text.name)…")
+                }
+                .font(.callout)
+                Button("Cancel") { model.cancelInteractiveSignIn() }
+                    .accessibilityIdentifier("MyUsage.\(model.id).cancelSignIn")
+            } else if model.interactiveAuthURL != nil {
+                Text("Finish signing in with Google in your browser, then paste the code or callback link below.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    interactiveLinkButton("Open Browser", systemImage: "arrow.up.right") {
+                        model.openInteractiveAuthURL()
+                    }
+                    .accessibilityIdentifier("MyUsage.\(model.id).openBrowser")
+                    interactiveLinkButton(copiedAuthLink ? "Copied" : "Copy Link", systemImage: copiedAuthLink ? "checkmark" : "doc.on.doc") {
+                        model.copyInteractiveAuthURL()
+                        copiedAuthLink = true
+                    }
+                    .accessibilityIdentifier("MyUsage.\(model.id).copyLink")
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Code or callback link")
+                        .font(.caption).foregroundStyle(.secondary)
+                    TextField("Paste here", text: $model.interactiveCodeInput)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                        .background(Color.popoverWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.popoverPillRim, lineWidth: 1))
+                        .onSubmit { model.submitInteractiveCode() }
+                        .accessibilityLabel("Code or callback link")
+                        .accessibilityIdentifier("MyUsage.\(model.id).codeField")
+                }
+                if !model.interactiveCodeError.isEmpty {
+                    Text(model.interactiveCodeError)
+                        .font(.caption).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    Button("Continue") { model.submitInteractiveCode() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!model.canSubmitInteractiveCode)
+                        .accessibilityIdentifier("MyUsage.\(model.id).submitCode")
+                    Button("Cancel") { model.cancelInteractiveSignIn() }
+                        .accessibilityIdentifier("MyUsage.\(model.id).cancelSignIn")
+                }
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(model.pressProgress ?? model.text.pressProgress)
+                }
+                .font(.callout)
+                Button("Cancel") { model.cancelInteractiveSignIn() }
+                    .accessibilityIdentifier("MyUsage.\(model.id).cancelSignIn")
+            }
+        }
+        .onChange(of: model.interactiveAuthURL) { copiedAuthLink = false }
+        .accessibilityIdentifier("MyUsage.\(model.id).interactiveSignIn")
+    }
+
+    @ViewBuilder private func interactiveLinkButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        let label = HStack(spacing: 4) {
+            Text(title)
+            Image(systemName: systemImage)
+        }
+        switch appearance.theme {
+        case .liquidGlass:
+            Button(action: action) { label }.buttonStyle(GlassPillButtonStyle())
+        case .classic:
+            Button(action: action) { label }.controlSize(.small)
+        }
     }
 
     /// The button a failed press offers, the provider's button and the progress of its press.
@@ -131,7 +218,7 @@ struct ProviderSection: View {
     /// Whether the link is drawn in the row of the quiet button beside the cards. While the section waits for a
     /// sign-in that row is not drawn, so the link has a row of its own.
     private var linkSharesTheButtonRow: Bool {
-        model.offersButton && model.connected && !model.cards.isEmpty && !model.waitingForSignIn
+        model.offersButton && model.connected && !model.cards.isEmpty && !model.waitingForSignIn && !model.interactiveSignInActive
     }
 
     private var dashboardLink: some View {

@@ -1,387 +1,475 @@
 import Foundation
 
-/// Builds the request MyUsage sends to Antigravity's own language server and turns its reply into cards.
+/// Stored identity of one isolated Antigravity CLI profile (UUID directory name plus optional email reported by `agy`).
 ///
-/// Antigravity's Settings page shows two limits for each group of models. The page asks the language server of the
-/// Antigravity app on this Mac, so MyUsage asks the same one: no website, no Chrome, no Keychain. The server's port
-/// and token change at every start of Antigravity and sit in a `hub_*.json` file. This type holds that wire format
-/// in one place and no state; ``AntigravityQuota`` sends the request.
-///
-/// The reply is protobuf JSON, in which a field that equals its default is left out. A missing `remainingFraction`
-/// therefore means 0 (fully used), and a missing `resetTime` means no countdown.
-enum AntigravityUsage {
-    /// The only host this provider reaches.
-    static let host = "127.0.0.1"
-    /// The call Antigravity's Settings page makes for its limits.
-    static let quotaPath = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
-    /// What Antigravity's transport may do: one `POST` to the loopback address, in plain `http`, which no other
-    /// provider's transport may use.
-    static let rules = [URLSessionTransport.Rule(host: host, methods: ["POST"], allowsLoopbackHTTP: true)]
-    /// The status of a read that found no running Antigravity.
-    static let notRunning = "not_running"
-    /// The longest reply MyUsage accepts; the real one is under 2 KB.
-    static let replyByteLimit = 1024 * 1024
+/// Kept in preferences under ``AntigravityQuota/profileKey``. Holds no OAuth tokens — `agy` stores credentials
+/// inside the profile's own `0700` `HOME` directory.
+struct AntigravityProfile: Codable, Equatable, Sendable {
+    let id: UUID
+    let email: String?
 
-    /// The words of the Antigravity section.
+    /// Reads the persisted profile from preferences, or `nil` when none is stored or unreadable.
+    static func load(from defaults: UserDefaults) -> AntigravityProfile? {
+        defaults.data(forKey: AntigravityQuota.profileKey).flatMap { try? JSONDecoder().decode(Self.self, from: $0) }
+    }
+}
+
+/// Validates the Google OAuth URL, logged-in email and pasted callback code/URL exchanged with `agy acp --login`.
+///
+/// Follows OpenUsage's `AntigravityLogin` (`robinebers/openusage@a22a1cf6`, MIT) so only strict Google OAuth URLs
+/// targeting `https://antigravity.google/oauth-callback` are opened or shown.
+enum AntigravityLogin {
+    /// Extracts and validates the first complete Google OAuth authorization URL line from `agy` stdout.
+    ///
+    /// Only lines terminated by `\n` are inspected so a half-written URL is never read prematurely.
+    ///
+    /// - Parameter output: Accumulated stdout bytes from `agy acp --login --disable-telemetry`.
+    /// - Returns: The validated Google OAuth URL, or `nil` if no `/o/oauth2/` line has arrived yet.
+    /// - Throws: ``AntigravityCLIError/invalidAuthURL`` when a line contains `/o/oauth2/` but fails strict validation.
+    static func authorizationURL(in output: Data) throws -> URL? {
+        for line in String(decoding: output, as: UTF8.self).components(separatedBy: "\n").dropLast() {
+            let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard text.contains("/o/oauth2/") else { continue }
+            guard let url = URL(string: text, encodingInvalidCharacters: false),
+                  url.scheme == "https", url.host == "accounts.google.com", url.port == nil,
+                  url.user == nil, url.password == nil, url.fragment == nil,
+                  ["/o/oauth2/auth", "/o/oauth2/v2/auth"].contains(url.path),
+                  let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+                  items.filter({ $0.name == "redirect_uri" }).map(\.value) == ["https://antigravity.google/oauth-callback"] else {
+                throw AntigravityCLIError.invalidAuthURL
+            }
+            return url
+        }
+        return nil
+    }
+
+    /// Reads the signed-in email from `Logged in as <email>.` in `agy` stdout, or `nil` when absent or malformed.
+    static func email(in output: Data) -> String? {
+        for line in String(decoding: output, as: UTF8.self).split(whereSeparator: \.isNewline) {
+            guard line.hasPrefix("Logged in as "), line.hasSuffix(".") else { continue }
+            let address = line.dropFirst("Logged in as ".count).dropLast()
+            guard address.count <= 254, !address.contains(where: \.isWhitespace),
+                  address.split(separator: "@", omittingEmptySubsequences: false).count == 2,
+                  !address.hasPrefix("@"), !address.hasSuffix("@") else { return nil }
+            return String(address)
+        }
+        return nil
+    }
+
+    /// Trims and validates a pasted OAuth authorization code or callback URL before sending it verbatim to `agy`.
+    ///
+    /// - Returns: The trimmed single-line value, or `nil` when empty, multi-line, or longer than 8192 UTF-8 bytes.
+    static func validatedCode(_ value: String) -> String? {
+        let code = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty, code.utf8.count <= 8192, !code.contains(where: \.isNewline) else { return nil }
+        return code
+    }
+}
+
+/// Parses `agy usage --json` output into Antigravity cards, matching OpenUsage's `AntigravityUsageMapper`
+/// (`robinebers/openusage@a22a1cf6`, MIT).
+///
+/// MyUsage invokes the official `agy` CLI only at sign-in and on manual Refresh (never on timers, launch, wake, or
+/// popover open), following Google's official guidance (`google-antigravity/antigravity-cli#2053`).
+enum AntigravityUsage {
+    /// Status code logged when `agy` is missing or older than 1.5.22.
+    static let cliMissing = "cli_missing"
+    /// Status code logged when `agy` fails to complete a command or profile setup.
+    static let cliFailed = "cli_failed"
+
+    /// The words and behaviour flags of the Antigravity section.
     static let text = ProviderText(
         name: "Antigravity", logName: "antigravity", subtitle: "Usage limits", button: "Connect Antigravity",
-        invitation: "MyUsage can show your Antigravity limits. It asks the Antigravity app on this Mac when you press Connect Antigravity.",
-        addHint: nil, signInTitle: "Open Antigravity", signInURL: URL(string: "https://antigravity.google")!,
+        invitation: "MyUsage reads your Antigravity limits through Google’s official agy CLI at sign-in and when you press Refresh.",
+        addHint: nil, signInTitle: "Install Antigravity CLI",
+        signInURL: URL(string: "https://antigravity.google/docs/cli/getting-started")!,
         removeTitle: { _ in "Disconnect Antigravity" },
-        removalFailed: "MyUsage couldn’t forget Antigravity. Choose Disconnect Antigravity again.",
-        accent: .green, removesWholeProvider: true)
+        removalFailed: "MyUsage couldn’t remove the private Antigravity sign-in folder, so the connection stays. Choose Disconnect Antigravity again.",
+        accent: .green, removesWholeProvider: true, refreshesAutomatically: false,
+        pressProgress: "Starting Antigravity sign-in…")
 
-    /// The two limits a group of models has.
+    /// The two quota windows reported by `agy usage --json`.
     enum Window: String, CaseIterable, Sendable {
         case weekly
         case fiveHour = "5h"
-
-        /// The row's label.
-        var label: String { self == .weekly ? "Weekly" : "5-hour" }
     }
 
-    /// One limit of one group.
-    struct Bucket: Equatable, Sendable {
+    /// One of the five known Antigravity quota metrics supported by OpenUsage (`AntigravityMetric.all`).
+    struct Metric: Equatable, Sendable {
+        let id: String
         let window: Window
-        /// The share that is left, 0 to 1.
+        let groupID: String
+        let groupName: String
+        let rowLabel: String
+
+        static let all: [Metric] = [
+            Metric(id: "gemini-weekly", window: .weekly, groupID: "gemini", groupName: "Gemini Models", rowLabel: "Weekly"),
+            Metric(id: "gemini-5h", window: .fiveHour, groupID: "gemini", groupName: "Gemini Models", rowLabel: "5-hour"),
+            Metric(id: "gemini-argon-wtu-weekly", window: .weekly, groupID: "argon", groupName: "Gemini 4 Argon", rowLabel: "Argon Weekly"),
+            Metric(id: "3p-weekly", window: .weekly, groupID: "3p", groupName: "Claude and GPT models", rowLabel: "Weekly"),
+            Metric(id: "3p-5h", window: .fiveHour, groupID: "3p", groupName: "Claude and GPT models", rowLabel: "5-hour")
+        ]
+    }
+
+    /// One decoded limit of one group.
+    struct Bucket: Equatable, Sendable {
+        let metricID: String
+        let window: Window
+        let label: String
+        /// Share left, 0 to 1.
         let remaining: Double
-        /// When the limit resets; `nil` when Antigravity names no time.
+        /// When the limit resets; `nil` when absent or Unix epoch (`1970-01-01T00:00:00Z` for unused windows).
         let resets: Date?
     }
 
-    /// A group of models that share one weekly limit and one five-hour limit.
+    /// A card group of Antigravity limits in deterministic display order.
     struct Group: Equatable, Sendable {
-        /// The card's id after `antigravity:`: the bucket ids' prefix, such as `gemini`, or a slug of the name.
+        /// Card id suffix after `antigravity:` (`gemini`, `argon`, or `3p`).
         let id: String
         let name: String
-        /// Weekly first, then five-hour.
         let buckets: [Bucket]
     }
 
-    /// The local language server that answers: its process, its plain-`http` port and its token.
+    // MARK: Reply decoding
+
+    /// Decodes `agy usage --json` stdout into ordered model-group cards.
     ///
-    /// The token never leaves memory except in the request's header, so the description leaves it out.
-    struct Hub: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
-        let pid: Int32
-        let httpPort: Int
-        let csrfToken: String
-        var description: String { "Hub(pid: \(pid), httpPort: \(httpPort))" }
-        var debugDescription: String { description }
-    }
-
-    // MARK: Hub file
-
-    /// Reads the content of a `hub_<port>.json` file.
+    /// Matches OpenUsage's `AntigravityUsageMapper`: unknown bucket IDs and `disabled == true` buckets are skipped;
+    /// enabled known buckets require `remaining_fraction` in `0...1`, a matching `window`, and a valid ISO 8601
+    /// `reset_time` if present (with Unix epoch mapped to `nil`). Duplicate known IDs or zero known buckets return
+    /// `nil` (`formatChanged(rule: "antigravity_response")`).
     ///
-    /// - Returns: The hub, or `nil` when the pid, the port or the token is missing or not of the expected form. The
-    ///   token is checked to hold only the characters of a header value, so it cannot add a header line.
-    static func hub(from data: Data) -> Hub? {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let pid = integer(object["pid"]), (2...Int(Int32.max)).contains(pid),
-              let port = integer(object["httpPort"]), (1...65_535).contains(port),
-              let token = object["csrfToken"] as? String,
-              token.range(of: #"^[A-Za-z0-9._-]{8,128}$"#, options: .regularExpression) != nil else { return nil }
-        return Hub(pid: Int32(pid), httpPort: port, csrfToken: token)
-    }
-
-    // MARK: Request
-
-    /// The request Antigravity's Settings page sends: an empty JSON object, posted with the hub's token.
-    static func request(hub: Hub) -> URLRequest {
-        var request = URLRequest(url: URL(string: "http://\(host):\(hub.httpPort)\(quotaPath)")!)
-        request.httpMethod = "POST"
-        request.httpBody = Data("{}".utf8)
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(hub.csrfToken, forHTTPHeaderField: "X-Codeium-Csrf-Token")
-        return request
-    }
-
-    // MARK: Reply
-
-    /// Reads the reply's groups.
-    ///
-    /// A window other than `weekly` and `5h` is skipped, and so is a group with no usable limit.
-    ///
-    /// - Returns: The groups, or `nil` when the reply has no usable group.
+    /// - Parameter body: Raw stdout bytes from `agy usage --json`.
+    /// - Returns: Ordered groups with at least one bucket each, or `nil` if the payload is invalid.
     static func groups(from body: Data) -> [Group]? {
-        guard let root = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
-              let response = root["response"] as? [String: Any],
-              let list = response["groups"] as? [[String: Any]] else { return nil }
-        var seen: [String: Int] = [:]
-        let groups = list.compactMap(group(from:)).map { group -> Group in
-            // Two groups with one id would draw one card twice, so the later one gets a number.
-            seen[group.id, default: 0] += 1
-            let count = seen[group.id] ?? 1
-            return count == 1 ? group : Group(id: "\(group.id)-\(count)", name: group.name, buckets: group.buckets)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let response = try? decoder.decode(CLIResponse.self, from: body),
+              response.status == "SUCCESS", response.command.name == "usage" else {
+            return nil
+        }
+        let reported = response.command.data.groups.flatMap(\.buckets).compactMap(\.bucket)
+        var byID: [String: Bucket] = [:]
+        for bucket in reported {
+            // Reject duplicate known metric IDs, matching OpenUsage's lines.count == reported.count check.
+            if byID[bucket.metricID] != nil { return nil }
+            byID[bucket.metricID] = bucket
+        }
+        guard !byID.isEmpty else { return nil }
+        let orderedGroups: [(id: String, name: String)] = [
+            ("gemini", "Gemini Models"),
+            ("argon", "Gemini 4 Argon"),
+            ("3p", "Claude and GPT models")
+        ]
+        var groups: [Group] = []
+        for spec in orderedGroups {
+            let buckets = Metric.all
+                .filter { $0.groupID == spec.id }
+                .compactMap { byID[$0.id] }
+            if !buckets.isEmpty {
+                groups.append(Group(id: spec.id, name: spec.name, buckets: buckets))
+            }
         }
         return groups.isEmpty ? nil : groups
     }
 
-    private static func group(from object: [String: Any]) -> Group? {
-        guard let name = (object["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !name.isEmpty, let list = object["buckets"] as? [[String: Any]] else { return nil }
-        var buckets: [Bucket] = []
-        for item in list {
-            guard let window = (item["window"] as? String).flatMap(Window.init(rawValue:)),
-                  !buckets.contains(where: { $0.window == window }) else { continue }
-            let remaining: Double
-            if let raw = item["remainingFraction"] {
-                // A share that is present and is not a number is not a reading.
-                guard let value = number(raw) else { continue }
-                remaining = min(1, max(0, value))
-            } else {
-                // The field equals its default, 0: this limit is used up.
-                remaining = 0
-            }
-            buckets.append(Bucket(window: window, remaining: remaining,
-                                  resets: (item["resetTime"] as? String).flatMap(Quota.timestamp)))
-        }
-        guard !buckets.isEmpty else { return nil }
-        buckets.sort { Window.allCases.firstIndex(of: $0.window)! < Window.allCases.firstIndex(of: $1.window)! }
-        let prefix = list.lazy.compactMap { ($0["bucketId"] as? String)?.split(separator: "-").first.map(String.init) }.first
-        let id = prefix.flatMap { $0.range(of: #"^[a-z0-9]+$"#, options: .regularExpression) != nil ? $0 : nil } ?? slug(name)
-        return Group(id: id, name: name, buckets: buckets)
-    }
-
-    /// Builds the card of one group: a row for each limit, with the share that is left and the time until it resets.
-    ///
-    /// - Parameters:
-    ///   - group: One group of models.
-    ///   - now: When this reading was taken.
+    /// Builds the card of one group: one allowance meter row per bucket with share left and reset countdown.
     static func card(_ group: Group, now: Date) -> QuotaCard {
         let lines = group.buckets.map { bucket in
-            QuotaLine.meter(label: bucket.window.label, usedPercent: (1 - bucket.remaining) * 100,
+            QuotaLine.meter(label: bucket.label, usedPercent: (1 - bucket.remaining) * 100,
                             value: "\(Quota.percent(bucket.remaining * 100)) left", ends: bucket.resets, kind: .allowance)
         }
         return QuotaCard(id: "antigravity:\(group.id)", title: group.name, badge: nil, lines: lines, retrieved: now)
     }
 
-    /// The sentence under a card, or beside the button after a press, for the problems whose generic words would be
-    /// wrong for Antigravity: it has no Chrome sign-in and no network. Other problems use the generic sentence.
+    /// Antigravity-specific error captions so Chrome/website wording never appears for CLI failures.
     ///
-    /// - Parameter pressed: Whether the sentence follows a press of the button, which is then the way to try again.
+    /// - Parameters:
+    ///   - problem: The failure to explain.
+    ///   - button: Section button title (`Connect Antigravity`).
+    ///   - pressed: Whether this follows a press of Connect Antigravity (as opposed to Refresh).
     static func caption(for problem: QuotaProblem, button: String, pressed: Bool) -> String? {
-        let retry = pressed ? "press \(button) again" : "press Refresh"
         switch problem {
         case .signInEnded:
-            return "Sign in to Antigravity, then press \(button)."
-        case .unavailable(let status) where status == notRunning:
-            return "Antigravity isn’t open. Open Antigravity, then \(retry)."
+            return "Antigravity sign-in ended. Press \(button) to sign in again."
+        case .unavailable(let status) where status == cliMissing:
+            return pressed
+                ? "Install Antigravity CLI (agy) 1.5.22 or later, then press \(button) again."
+                : "Install Antigravity CLI (agy) 1.5.22 or later, then press Refresh."
+        case .unavailable(let status) where status == cliFailed:
+            return pressed
+                ? "Antigravity CLI couldn’t complete the request. Press \(button) again."
+                : "Antigravity CLI couldn’t complete the request. Showing the last reading. Press Refresh to try again."
         case .offline:
-            return "Couldn’t reach Antigravity. Open Antigravity, then \(retry)."
+            return pressed
+                ? "Antigravity CLI timed out. Press \(button) again."
+                : "Antigravity CLI timed out. Showing the last reading. Press Refresh to try again."
         default:
             return nil
         }
     }
 
-    private static func slug(_ name: String) -> String {
-        let text = name.lowercased().replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
-        let trimmed = text.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        return trimmed.isEmpty ? "group" : trimmed
-    }
+    // MARK: Wire shapes
 
-    /// A JSON number, as a `Double`. Booleans and text are not.
-    private static func number(_ value: Any?) -> Double? {
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-              number.doubleValue.isFinite else { return nil }
-        return number.doubleValue
-    }
+    private struct CLIResponse: Decodable {
+        let status: String
+        let command: Command
 
-    /// A JSON whole number.
-    private static func integer(_ value: Any?) -> Int? {
-        guard let double = number(value), double == double.rounded(), abs(double) < 1e12 else { return nil }
-        return Int(double)
-    }
-}
-
-// MARK: - Hub files
-
-/// Where ``AntigravityQuota`` finds the running language servers.
-protocol AntigravityHubSource: Sendable {
-    /// The servers that run now, the newest first.
-    func hubs() -> [AntigravityUsage.Hub]
-}
-
-/// The installed app's source: the `hub_*.json` files in `~/.gemini/antigravity/daemon`.
-///
-/// The files' names and ports change at every start of Antigravity, and a file stays behind when Antigravity quits
-/// without cleaning up, so a file counts only while its process is alive.
-struct AntigravityHubFolder: AntigravityHubSource {
-    let folder: URL
-    let isAlive: @Sendable (Int32) -> Bool
-
-    /// - Parameters:
-    ///   - folder: Antigravity's daemon folder.
-    ///   - isAlive: Whether a process exists; tests pass their own.
-    init(folder: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".gemini/antigravity/daemon"),
-         isAlive: @escaping @Sendable (Int32) -> Bool = AntigravityHubFolder.processIsAlive) {
-        self.folder = folder
-        self.isAlive = isAlive
-    }
-
-    /// Whether a process with this id exists. A process of another user answers "not permitted", which is alive too.
-    static func processIsAlive(_ pid: Int32) -> Bool { kill(pid, 0) == 0 || errno == EPERM }
-
-    func hubs() -> [AntigravityUsage.Hub] {
-        guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return [] }
-        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
-        let candidates = files
-            .filter { $0.lastPathComponent.hasPrefix("hub_") && $0.pathExtension == "json" }
-            .map { file in (file: file, values: try? file.resourceValues(forKeys: keys)) }
-            .sorted { ($0.values?.contentModificationDate ?? .distantPast) > ($1.values?.contentModificationDate ?? .distantPast) }
-        var found: [AntigravityUsage.Hub] = []
-        for candidate in candidates {
-            // A hub file is a few hundred bytes; a longer file is not one.
-            guard let size = candidate.values?.fileSize, size <= 4096,
-                  let data = try? Data(contentsOf: candidate.file),
-                  let hub = AntigravityUsage.hub(from: data), isAlive(hub.pid) else { continue }
-            found.append(hub)
+        struct Command: Decodable {
+            let name: String
+            let data: Usage
         }
-        return found
-    }
-}
 
-/// The source of a development run, which must not read the real hub file.
-struct EmptyAntigravityHubSource: AntigravityHubSource {
-    func hubs() -> [AntigravityUsage.Hub] { [] }
+        struct Usage: Decodable { let groups: [RawGroup] }
+        struct RawGroup: Decodable { let buckets: [RawBucket] }
+    }
+
+    private struct RawBucket: Decodable {
+        let bucket: Bucket?
+
+        private enum Key: CodingKey { case id, disabled, window, remainingFraction, resetTime }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Key.self)
+            let id = try fields.decode(String.self, forKey: .id)
+            // Unknown IDs and disabled buckets are skipped before reading any other field (OpenUsage contract).
+            guard let metric = Metric.all.first(where: { $0.id == id }),
+                  try fields.decodeIfPresent(Bool.self, forKey: .disabled) != true else {
+                bucket = nil
+                return
+            }
+            let remaining = try fields.decode(Double.self, forKey: .remainingFraction)
+            guard remaining.isFinite, (0...1).contains(remaining),
+                  try fields.decode(String.self, forKey: .window) == metric.window.rawValue else {
+                throw DecodingError.dataCorrupted(.init(codingPath: fields.codingPath, debugDescription: "invalid bucket"))
+            }
+            let reset = try fields.decodeIfPresent(String.self, forKey: .resetTime).flatMap(Self.resetDate)
+            bucket = Bucket(metricID: metric.id, window: metric.window, label: metric.rowLabel,
+                            remaining: remaining, resets: reset)
+        }
+
+        private static func resetDate(_ text: String) throws -> Date? {
+            let timestamp = #/([0-9]{4})-([0-9]{2})-([0-9]{2})T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])/#
+            guard let match = text.wholeMatch(of: timestamp),
+                  DateComponents(year: Int(match.1), month: Int(match.2), day: Int(match.3))
+                    .isValidDate(in: Calendar(identifier: .gregorian)),
+                  let date = Quota.timestamp(text) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "invalid reset_time"))
+            }
+            // agy reports the Unix epoch (1970-01-01T00:00:00Z) for an unused window.
+            return date.timeIntervalSince1970 > 0 ? date : nil
+        }
+    }
 }
 
 // MARK: - Source
 
-/// Reads Antigravity's limits and keeps the last reading.
+/// Manages MyUsage's isolated Antigravity CLI profile, interactive OAuth sign-in, and manual-only quota refreshes.
 ///
-/// It exists so that ``ProviderModel`` treats Antigravity like the other providers. It has no sign-in to keep: each
-/// read takes the token from the hub file again and sends it to the loopback address only. The press of
-/// Connect Antigravity is the same read, and marks Antigravity as connected so that later reads may run by themselves.
+/// Replaces the previous local language-server `hub_*.json` reader. Follows OpenUsage `v0.8.2-beta.2`:
+/// - Sign-in creates a fresh `0700` UUID profile, runs `agy acp --login --disable-telemetry`, and immediately runs
+///   `agy usage --json`.
+/// - Persists the new profile before retiring any previous profile, so a crash never destroys both credentials and
+///   launch recovery cleans up any unreferenced profile directory.
+/// - Only `.refresh` (manual Refresh button) invokes `agy usage --json`; `.scheduled` and `.popover` return the
+///   last saved snapshot without running `agy`.
 actor AntigravityQuota: QuotaSource {
-    /// Preference keys: whether Connect Antigravity worked once, and the last cards with their problem.
-    static let connectedKey = "antigravity-connected-v1"
+    /// Preference key holding the active ``AntigravityProfile`` JSON.
+    static let profileKey = "antigravity-profile-v1"
+    /// Preference key holding the last cards and any refresh problem.
     static let readingKey = "antigravity-reading-v1"
-    /// The longest one request may take; the server is on this Mac.
-    static let requestLimit: TimeInterval = 10
+    /// Preference key written by 1.9.0 (hub-server reader), cleared on CLI connect or disconnect.
+    static let legacyConnectedKey = "antigravity-connected-v1"
 
     private struct StoredReading: Codable, Equatable {
         var cards: [QuotaCard] = []
         var problem: QuotaProblem?
     }
 
-    private enum Read {
-        case groups([AntigravityUsage.Group])
-        case problem(QuotaProblem)
-    }
-
     private let defaults: UserDefaults
-    private let hubs: AntigravityHubSource
-    private let transport: HTTPTransport
-    /// Counts the Disconnects. A read that began before one drops its result.
+    private let cli: AntigravityCLIRunner
+    /// Incremented on Disconnect so an in-flight connect or refresh drops its result.
     private var generation = 0
 
+    nonisolated var supportsInteractiveCodeSignIn: Bool { true }
+
     /// - Parameters:
-    ///   - defaults: Preferences holding the mark and the last cards.
-    ///   - hubs: Where the running language servers are listed.
-    ///   - transport: The connection to the loopback address.
-    init(defaults: UserDefaults, hubs: AntigravityHubSource, transport: HTTPTransport) {
+    ///   - defaults: Preferences holding the profile metadata and last reading.
+    ///   - cli: Official `agy` CLI runner (or ``DisabledAntigravityCLI`` in dev runs).
+    init(defaults: UserDefaults, cli: AntigravityCLIRunner) {
         self.defaults = defaults
-        self.hubs = hubs
-        self.transport = transport
+        self.cli = cli
     }
 
     func snapshot() async -> ProviderSnapshot { current() }
 
+    /// Fallback for non-interactive callers: immediately cancels without creating an orphan profile.
     func connect(now: Date) async -> ProviderOutcome {
+        let empty = AsyncStream<String> { $0.finish() }
+        return await connectInteractive(now: now, prompt: { _ in }, pastedCode: empty)
+    }
+
+    /// Runs OpenUsage's interactive `agy acp --login --disable-telemetry` + `agy usage --json` flow in a fresh
+    /// isolated profile directory.
+    ///
+    /// Persists the replacement profile and cards before retiring an earlier profile so a crash never loses both
+    /// sign-ins; launch recovery prunes any leftover directory not matching ``profileKey``.
+    func connectInteractive(
+        now: Date,
+        prompt: @escaping @Sendable (URL) async -> Void,
+        pastedCode: AsyncStream<String>
+    ) async -> ProviderOutcome {
         let started = generation
-        let reading = await read()
-        guard generation == started else { return ProviderOutcome(snapshot: current()) }
-        switch reading {
-        case .groups(let groups):
-            defaults.set(true, forKey: Self.connectedKey)
-            save(StoredReading(cards: groups.map { AntigravityUsage.card($0, now: now) }, problem: nil))
+        let candidateID = UUID()
+        var created = false
+        do {
+            try cli.create(profile: candidateID)
+            created = true
+            try cli.markPending(candidateID)
+            let loginOutput = try await cli.signIn(profile: candidateID, prompt: prompt, pastedCode: pastedCode)
+            let email = AntigravityLogin.email(in: loginOutput)
+            let usageData = try await cli.usage(profile: candidateID)
+            guard generation == started, !Task.isCancelled else {
+                try? cli.remove(profile: candidateID)
+                return ProviderOutcome(snapshot: current())
+            }
+            guard let groups = AntigravityUsage.groups(from: usageData) else {
+                try? cli.remove(profile: candidateID)
+                let problem = QuotaProblem.formatChanged(rule: ProviderRule.antigravityResponse.rawValue)
+                let result = ConnectResult.problem(problem)
+                return ProviderOutcome(snapshot: current(), events: [result.event], result: result)
+            }
+            let previous = storedProfile()
+            // Persist the new profile and cards first so launch recovery always has one durable usable profile.
+            save(profile: AntigravityProfile(id: candidateID, email: email))
+            save(reading: StoredReading(cards: groups.map { AntigravityUsage.card($0, now: now) }, problem: nil))
+            defaults.removeObject(forKey: Self.legacyConnectedKey)
+            try? cli.accept(candidateID)
+            if let previous, previous.id != candidateID {
+                // Best-effort immediate cleanup; if it fails now, launch recovery deletes any UUID != activeProfileID.
+                try? cli.remove(profile: previous.id)
+            }
             return ProviderOutcome(snapshot: current(), events: [ProviderEvent(account: nil, code: .ready, detail: nil)],
                                    result: .connected)
-        case .problem(let problem):
+        } catch let error as AntigravityCLIError {
+            if created { try? cli.remove(profile: candidateID) }
+            if error == .cancelled || generation != started {
+                return ProviderOutcome(snapshot: current())
+            }
+            let problem = Self.problem(for: error)
             let result = ConnectResult.problem(problem)
+            return ProviderOutcome(snapshot: current(), events: [result.event], result: result)
+        } catch {
+            if created { try? cli.remove(profile: candidateID) }
+            if Task.isCancelled || generation != started {
+                return ProviderOutcome(snapshot: current())
+            }
+            let result = ConnectResult.problem(.unavailable(status: AntigravityUsage.cliFailed))
             return ProviderOutcome(snapshot: current(), events: [result.event], result: result)
         }
     }
 
+    /// Runs `agy usage --json` ONLY on manual `.refresh`, preserving the last reading on `.scheduled` and `.popover`.
     func refresh(_ trigger: ReadTrigger, now: Date) async -> ProviderOutcome {
-        guard defaults.bool(forKey: Self.connectedKey) else { return ProviderOutcome(snapshot: current()) }
+        guard trigger == .refresh, let profile = storedProfile() else {
+            return ProviderOutcome(snapshot: current())
+        }
         let started = generation
-        let reading = await read()
+        let problem: QuotaProblem?
+        let groups: [AntigravityUsage.Group]?
+        do {
+            let data = try await cli.usage(profile: profile.id)
+            if let decoded = AntigravityUsage.groups(from: data) {
+                groups = decoded
+                problem = nil
+            } else {
+                groups = nil
+                problem = .formatChanged(rule: ProviderRule.antigravityResponse.rawValue)
+            }
+        } catch let error as AntigravityCLIError {
+            if error == .cancelled || generation != started {
+                return ProviderOutcome(snapshot: current())
+            }
+            groups = nil
+            problem = Self.problem(for: error)
+        } catch {
+            if Task.isCancelled || generation != started {
+                return ProviderOutcome(snapshot: current())
+            }
+            groups = nil
+            problem = .unavailable(status: AntigravityUsage.cliFailed)
+        }
         guard generation == started else { return ProviderOutcome(snapshot: current()) }
         var stored = storedReading()
         let event: ProviderEvent
-        switch reading {
-        case .groups(let groups):
+        if let groups {
             stored = StoredReading(cards: groups.map { AntigravityUsage.card($0, now: now) }, problem: nil)
             event = ProviderEvent(account: nil, code: .ready, detail: nil)
-        case .problem(let problem):
-            // The cards keep their last reading and are drawn dimmed.
+        } else if let problem {
+            // Keep the last cards visible and dimmed with the refresh problem.
             stored.problem = problem
             event = ProviderEvent(account: nil, code: problem.logCode, detail: problem.logDetail)
+        } else {
+            return ProviderOutcome(snapshot: current())
         }
-        save(stored)
+        save(reading: stored)
         return ProviderOutcome(snapshot: current(), events: [event])
     }
 
-    /// Forgets the saved numbers. Every id, the provider's own included, forgets all of them.
+    /// Stops any active subprocess, removes the isolated CLI profile folder, and forgets stored preferences.
+    ///
+    /// Deletes the folder before clearing preferences so a failed folder removal leaves Disconnect available.
     func remove(_ id: String) async -> RemovalOutcome {
-        // A read that is on its way drops its result.
         generation += 1
-        defaults.removeObject(forKey: Self.connectedKey)
+        if let profile = storedProfile() {
+            do {
+                try cli.remove(profile: profile.id)
+            } catch {
+                return RemovalOutcome(
+                    snapshot: current(),
+                    kept: ProviderEvent(account: nil, code: .unexpected, detail: "error=antigravity:profile_remove")
+                )
+            }
+        }
+        defaults.removeObject(forKey: Self.profileKey)
         defaults.removeObject(forKey: Self.readingKey)
+        defaults.removeObject(forKey: Self.legacyConnectedKey)
         return RemovalOutcome(snapshot: current())
     }
 
-    // MARK: Reading
+    // MARK: Error mapping & preferences
 
-    /// Asks each running server in turn, the newest first, and takes the first answer that holds groups.
-    private func read() async -> Read {
-        let candidates = hubs.hubs()
-        guard !candidates.isEmpty else { return .problem(.unavailable(status: AntigravityUsage.notRunning)) }
-        var firstProblem: QuotaProblem?
-        for hub in candidates {
-            switch await ask(hub) {
-            case .groups(let groups): return .groups(groups)
-            case .problem(let problem): firstProblem = firstProblem ?? problem
-            }
-        }
-        return .problem(firstProblem ?? .offline)
-    }
-
-    private func ask(_ hub: AntigravityUsage.Hub) async -> Read {
-        let changed = QuotaProblem.formatChanged(rule: ProviderRule.antigravityResponse.rawValue)
-        let reply: HTTPReply
-        do {
-            reply = try await transport.send(AntigravityUsage.request(hub: hub), timeout: Self.requestLimit,
-                                             maxBytes: AntigravityUsage.replyByteLimit)
-        } catch TransportError.tooLarge {
-            return .problem(changed)
-        } catch {
-            return .problem(.offline)
-        }
-        switch reply.status {
-        case 200:
-            return AntigravityUsage.groups(from: reply.body).map { .groups($0) } ?? .problem(changed)
-        case 401, 403:
-            return .problem(.signInEnded)
-        default:
-            return .problem(.unavailable(status: "\(reply.status)"))
+    private static func problem(for error: AntigravityCLIError) -> QuotaProblem {
+        switch error {
+        case .cliMissing:
+            return .unavailable(status: AntigravityUsage.cliMissing)
+        case .signInExpired:
+            return .signInEnded
+        case .timedOut:
+            return .offline
+        case .failed, .cancelled, .invalidCode, .invalidAuthURL, .profileCreateFailed, .profileRemoveFailed:
+            return .unavailable(status: AntigravityUsage.cliFailed)
         }
     }
 
-    // MARK: Preferences
+    private func storedProfile() -> AntigravityProfile? {
+        AntigravityProfile.load(from: defaults)
+    }
+
+    private func save(profile: AntigravityProfile) {
+        if let data = try? JSONEncoder().encode(profile) { defaults.set(data, forKey: Self.profileKey) }
+    }
 
     private func storedReading() -> StoredReading {
         defaults.data(forKey: Self.readingKey).flatMap { try? JSONDecoder().decode(StoredReading.self, from: $0) } ?? StoredReading()
     }
 
-    private func save(_ reading: StoredReading) {
+    private func save(reading: StoredReading) {
         if let data = try? JSONEncoder().encode(reading) { defaults.set(data, forKey: Self.readingKey) }
     }
 
     private func current() -> ProviderSnapshot {
-        guard defaults.bool(forKey: Self.connectedKey) else { return ProviderSnapshot() }
+        guard storedProfile() != nil else { return ProviderSnapshot() }
         let reading = storedReading()
         var problems: [String: QuotaProblem] = [:]
         if let problem = reading.problem { for card in reading.cards { problems[card.id] = problem } }

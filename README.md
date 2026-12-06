@@ -5,7 +5,7 @@ MyUsage is a personal Apple Silicon menu bar app. Click the rabbit in the menu b
 - **CodeRabbit**: the refill rate and the Daily activity chart of your own Personal Usage in the **laststance** organization.
 - **Claude Console**: the API credit of your Console organizations, for every Anthropic account you add. Each grant shows what is left and the time until it ends, and the last row is the balance.
 - **Muse**: how much of your weekly allowance is used, and the time until it resets.
-- **Antigravity**: for **Gemini Models** and for **Claude and GPT models**, the share left of the weekly limit and of the five-hour limit, and the time until each resets, as Antigravity's own Settings page shows them.
+- **Antigravity**: for **Gemini Models**, **Gemini 4 Argon** (when reported), and **Claude and GPT models**, the share left of the weekly limit and of the five-hour limit, and the time until each resets, read through Google's official `agy` CLI (`>= 1.5.22`) in the same way as [OpenUsage](https://github.com/robinebers/openusage).
 
 It works with Google Chrome closed, and it follows macOS Appearance unless you choose Light or Dark in the **…** menu. Up to version 1.3 it had another bundle identifier: install [1.5.0](https://github.com/ryota-murakami/my-usage/releases/tag/v1.5.0) over it first, which moves what it stored.
 
@@ -38,7 +38,7 @@ open /Applications/MyUsage.app --args --show
 | CodeRabbit | **Use Chrome Sign-In** | `app.coderabbit.ai` |
 | Claude Console | **Add Account** | `platform.claude.com` |
 | Muse | **Connect Muse** | `muse.ai` |
-| Antigravity | **Connect Antigravity** | Nothing in Chrome: open the Antigravity app and sign in there |
+| Antigravity | **Connect Antigravity** | Nothing in Chrome: install Google's official `agy` CLI (`>= 1.5.22`), sign in with Google in your browser, and paste the code or callback link |
 
 At the first press of any of the first three:
 
@@ -94,11 +94,12 @@ These are the requests the Console's own Billing page sends. Anthropic does not 
 
 ### For Antigravity
 
-- Antigravity is read from the Antigravity app on this Mac, not from a website. MyUsage looks in no Chrome and no Keychain for it and stores no sign-in: Antigravity is signed in itself, and **Connect Antigravity** only starts MyUsage's reads.
-- Antigravity's language server writes `~/.gemini/antigravity/daemon/hub_<port>.json` with its process id, its local port and a token. The file's name and port change at every start of Antigravity, so MyUsage lists the `hub_*.json` files at each read and tries the live ones, the newest first. A file whose process is gone counts for nothing. MyUsage keeps the token in memory for one request, sends it in the header `X-Codeium-Csrf-Token` and never logs, prints or stores it.
-- It sends one `POST` with the body `{}` to `http://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, the call that Antigravity's Settings page makes. This connection reaches `127.0.0.1` only and with that method only, uses no proxy, follows no redirect and stops reading a reply after 1 MB. It is the only connection that may use plain `http`; every other provider's connection stays `https` only. The `User-Agent` is not set by MyUsage.
-- Antigravity does not document this call and can change it without notice. When that happens the card keeps its last reading and names the rule `antigravity_response`.
-- Preferences hold the last numbers and the mark that **Connect Antigravity** worked, and no token.
+- Antigravity is read through Google's official `agy` CLI (`>= 1.5.22`), not from Chrome and not from Antigravity's internal desktop language server. MyUsage looks in no Chrome and no Keychain for it.
+- MyUsage looks for `agy` at `~/.local/bin/agy`, `/opt/homebrew/bin/agy`, and `/usr/local/bin/agy`, and checks `agy --version` before signing in.
+- Each sign-in gets its own `0700` isolated `HOME` folder under `~/Library/Application Support/io.laststance.MyUsage/Antigravity/<UUID>` and runs `agy` with `PATH=/usr/bin:/bin`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, and `AGY_CLI_DISABLE_AUTO_UPDATE=true`, keeping MyUsage's Antigravity credentials isolated from your terminal CLI and the shared Keychain.
+- Pressing **Connect Antigravity** runs `agy acp --login --disable-telemetry`, validates the Google OAuth link targeting `https://antigravity.google/oauth-callback`, and shows **Open Browser**, **Copy Link**, and a field to paste the resulting code or callback link. That panel stays open if the popover closes while you finish signing in in your browser.
+- Once signed in, MyUsage runs `agy usage --json` immediately, and afterwards runs it **only when you press Refresh** — never at launch, on the 30-minute timer, on wake, or on popover open, following Google's official CLI guidance (`google-antigravity/antigravity-cli#2053`) and matching OpenUsage.
+- Preferences hold the profile UUID, optional account email reported by `agy`, and the last cards, and no OAuth token. Choosing **Disconnect Antigravity** stops any active `agy` subprocess and deletes the private profile folder before clearing preferences. If you downgrade to MyUsage 1.9.0, delete `~/Library/Application Support/io.laststance.MyUsage/Antigravity` as well.
 
 ## The CodeRabbit sign-in lasts 72 hours
 
@@ -114,12 +115,12 @@ While a sign-in has ended, the rabbit in the menu bar has a small dot in its top
 
 ## Read the popover
 
-MyUsage reads all four services when you open the popover and a reading is older than a minute, when you press **Refresh**, and in the background every 30 minutes while the Mac is awake. When the sections are taller than the screen they scroll, and the title and **Refresh** stay in place.
+MyUsage reads CodeRabbit, Claude Console, and Muse when you open the popover and a reading is older than a minute, when you press **Refresh**, and in the background every 30 minutes while the Mac is awake. Antigravity reads only at sign-in and when you press **Refresh**, keeping its last saved reading in between. When the sections are taller than the screen they scroll, and the title and **Refresh** stay in place.
 
 ### The CodeRabbit section
 
 - **Refill rate** shows CodeRabbit's reported hourly rate. The bar shows progress through the current rate band, for example "45 out of 50 reviews used". In the highest band there is no threshold, so the card reads "84 reviews used in the past 7 days" and shows "Highest band · no threshold" in place of the bar. After a week without reviews it reads "No review activity in the last 7 days". When the chart counts reviews but CodeRabbit names no band, it reads "Refill rate unavailable" instead.
-- **Daily activity** opens on the day with the most events across all three outcomes. The latest date wins a tie. Hover or click a bar, or focus the chart and use the arrow keys, to inspect another day. Open the date range to read its exact endpoints and time zone. A day that CodeRabbit's history leaves out is drawn as a day without reviews.
+- **Daily activity** opens on the day with the most events across all three outcomes. The latest date wins a tie. Hover or click a bar, or focus the chart and use the arrow keys, to inspect another day. Open the date range to read its exact endpoints and time zone. Every calendar day across the declared window that CodeRabbit's history leaves out (including leading, interior, and trailing zero-review days) is drawn as a day with 0 reviews.
 - The title **Daily activity** folds the chart away, so that all three sections fit on a smaller screen, and unfolds it again. MyUsage remembers the choice.
 - A reading older than the last read is dimmed and labelled "Last saved reading", or "Last reading from this session" when it could not be saved. A reading restored at launch looks the same until the first read of the run verifies it. The chart's labels and its date range keep full strength.
 - **Open Personal Usage ↗** opens the official page in Google Chrome. **Open Claude Console ↗** and **Open Muse ↗** do the same for the other two sections once they hold a sign-in. **Show Links to Each Service** in the **…** menu hides or shows all three.
@@ -141,11 +142,10 @@ MyUsage reads all four services when you open the popover and a reading is older
 
 ### The Antigravity section
 
-- There is one card per group of models, titled as Antigravity titles it: **Gemini Models** and **Claude and GPT models**. The models of one group share a weekly limit and a five-hour limit.
-- **Weekly** and **5-hour** show the share that is left, as Antigravity's Settings page does, and the time until the limit resets, for example "41% left · 4d 5h". The bar shows the share that is used and turns orange from 70 % and red from 90 %. Its gauges are green.
-- Antigravity leaves out a number that is zero. A limit without a share left therefore reads "0% left", and a limit without a reset time has no countdown.
-- While Antigravity is not open, the card keeps its last reading, dimmed, and says to open it. When Antigravity refuses the request (401 or 403), the card says to sign in to Antigravity and then press **Connect Antigravity**, which reads again.
-- **Disconnect Antigravity** in the **…** menu forgets the saved numbers. It is one item, whatever the number of cards.
+- There is one card per reported group of models: **Gemini Models** (Weekly and 5-hour), **Gemini 4 Argon** (Argon Weekly, when reported), and **Claude and GPT models** (Weekly and 5-hour). Unknown or disabled buckets from `agy usage --json` are skipped.
+- Each row shows the share that is left and the time until the limit resets, for example "41% left · 4d 5h". The bar shows the share that is used and turns orange from 70 % and red from 90 %. Its gauges are green. Unused windows whose `reset_time` is absent or the Unix epoch (`1970-01-01T00:00:00Z`) show no countdown.
+- Antigravity never polls in the background. Press **Refresh** to run `agy usage --json` and update the cards. If `agy` is missing or older than `1.5.22`, the card keeps its last reading, dimmed, and asks to install Antigravity CLI `1.5.22` or later. If the CLI sign-in has ended, press **Connect Antigravity** to sign in again.
+- **Disconnect Antigravity** in the **…** menu stops any running `agy` process, deletes the private profile folder, and forgets the saved numbers. It is one item, whatever the number of cards.
 
 ### Cards that could not be refreshed, and the menu
 
@@ -164,7 +164,7 @@ Every read writes one line per account to the unified log. Read the last ten min
 
 The full path matters in zsh, where `log` alone is a command of the shell itself.
 
-A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.9.0`.
+A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.10.0`.
 
 - `provider` is `coderabbit`, `claude_console`, `muse` or `antigravity`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
 - `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove`, `waiting` and `renew`. `sign_in` is a press of one of the three buttons. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`. `renew` is a look for the new sign-in of **Renew Sign-In…**; a look that finds no session in Chrome ending later than the stored one writes no line, and neither does one that cannot read Chrome, unless that needs your permission.
@@ -207,7 +207,7 @@ With `format_changed` the card reads "… changed its data. MyUsage needs an upd
 | `console_grant_amount` | Claude Console | A grant's granted and remaining amounts as whole numbers, with what is left of all grants together below 9 × 10¹⁵ minor units. |
 | `muse_action` | Muse | The id of the Settings dialog's request in muse.ai's script files, or one that muse.ai accepts. |
 | `muse_response` | Muse | A subscription with a used share in the answer. |
-| `antigravity_response` | Antigravity | A reply with at least one group of models that has a weekly or a five-hour limit. |
+| `antigravity_response` | Antigravity | A `SUCCESS` `agy usage --json` reply with at least one enabled known quota bucket and valid fractions/dates. |
 
 With `unavailable` the log line adds `status=<HTTP status>`, or one of these names:
 
@@ -216,12 +216,13 @@ With `unavailable` the log line adds `status=<HTTP status>`, or one of these nam
 | `billing_denied` | Claude Console | The sign-in can see the organization and may not read its billing. The card reads "This sign-in cannot read billing." | Ask the organization's owner for billing access, or remove the account in the **…** menu. |
 | `no_api_organization` | Claude Console | **Add Account** found a sign-in and no organization with API access whose billing it may read. | Create an organization at `platform.claude.com`, or sign in to the account that has one. |
 | `account_limit` | Claude Console, Muse | Eight accounts are stored, so **Add Account** or **Connect Muse** added no more. | Remove an account, or disconnect a Muse account, in the **…** menu, then press the button again. |
-| `not_running` | Antigravity | MyUsage found no `hub_*.json` file whose process is alive, so Antigravity is not open. The card reads "Antigravity isn’t open." | Open Antigravity, then press **Refresh** or **Connect Antigravity**. |
+| `cli_missing` | Antigravity | MyUsage could not find `agy` at `~/.local/bin/agy`, `/opt/homebrew/bin/agy`, or `/usr/local/bin/agy`, or the installed version is older than `1.5.22`. | Install Antigravity CLI (`agy`) `1.5.22` or later, then press **Connect Antigravity** or **Refresh**. |
+| `cli_failed` | Antigravity | `agy` exited non-zero, produced an invalid OAuth link, overflowed the 4 MiB pipe cap, or profile setup failed. | Press **Connect Antigravity** or **Refresh** to try again. |
 | `challenge` | Claude Console, Muse | The service's network answered with a check for robots, not with data. It says nothing about your sign-in. | Press **Refresh** later. Opening the site in Chrome changes nothing MyUsage sends, because a refresh uses the sign-in MyUsage stored. |
 | `429` | Claude Console, Muse | The service asked MyUsage to slow down. The reads you did not ask for wait as long as the service says, at most 60 minutes. For Muse a 429 on its page or on a script file counts too. A read that gets the numbers ends the wait. | Nothing, or press **Refresh** later. |
 | `403` | Claude Console, Muse | The service refused the request itself, and not in the way it refuses a sign-in that has ended. It says nothing about your sign-in. | Press **Refresh** later. If it stays, MyUsage needs an update: compare the popover with the service's own page. |
 
-With `offline` a request did not reach the Console or Muse within 20 seconds, or Antigravity within 10. During an **Add Account** press each request has 10 seconds, and once 45 seconds have passed, not counting the time at the macOS prompt, the press checks no further sign-in or organization.
+With `offline` a request did not reach the Console or Muse within 20 seconds, or an Antigravity `agy` CLI call timed out (5 seconds for `--version`, 30 seconds for `usage --json`, 600 seconds for interactive login). During an **Add Account** press each request has 10 seconds, and once 45 seconds have passed, not counting the time at the macOS prompt, the press checks no further sign-in or organization.
 
 With `unexpected` the line adds `error=<name>` as in the table above. `keychain:locked` means macOS would have had to ask before it released the stored sign-in: the login keychain is locked, or a build signed ad hoc wrote the item and a later build may not read it. The card reads "The Keychain didn't release this sign-in." Unlock the login keychain and press **Refresh**, or press **Add Account** or **Connect Muse**, which read the sign-in from Chrome again and store it anew.
 
@@ -274,9 +275,9 @@ With one Chrome profile you can add the accounts one after the other: sign in to
 
 A press never removes an account. To drop one, choose **Remove …** in the **…** menu. With eight accounts, a press gives a free place to a new account before it adds back one you removed since the last press. When a sign-in has ended, sign in to that account in Chrome and press **Add Account**: the press says that the sign-in was renewed.
 
-### Another Muse account
+### Muse connection
 
-Sign in to the other account at `muse.ai` in another Chrome profile, then press **Connect Muse**: it reads every profile and adds the account beside the first. To drop one, choose its **Disconnect Muse (…)** in the **…** menu.
+Once Muse has fetched data, **Connect Muse** stays hidden until the sign-in ends or needs Keychain recovery. To drop a Muse account, choose its **Disconnect Muse (…)** item in the **…** menu.
 
 ## Develop and verify
 
@@ -292,7 +293,7 @@ The tests use synthetic responses and fakes for Chrome, the Keychain and the net
 - CodeRabbit: open **Personal Usage** on the official site and compare the rate, band count, date interval and each selected day's three outcomes.
 - Claude Console: open **Settings → Billing** at `platform.claude.com` and compare the balance, and each grant's name, remaining amount and end date.
 - Muse: open **Settings → General → Usage** in Muse and compare the plan, the used share and the reset date.
-- Antigravity: open Antigravity's Settings page with the limits and compare each group's weekly and five-hour share left and reset time.
+- Antigravity: run `agy usage --json` in a terminal (or compare with OpenUsage) and compare each group's weekly and five-hour share left and reset time.
 
 To see the popover in every state without a sign-in, draw them to PNG files:
 
@@ -326,4 +327,6 @@ The readers of Muse and of the Claude Console follow two providers of [CodexBar]
 
 MyUsage's Chrome cookie reader is adapted from [SweetCookieKit](https://github.com/steipete/SweetCookieKit) 0.6.0, Copyright (c) 2026 Peter Steinberger, which is MIT-licensed: where Chrome's profiles are, the copy of the cookie database, and the decryption of Chrome's cookies with the key from "Chrome Safe Storage".
 
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) has both notices.
+The Antigravity CLI runner, isolated per-profile `HOME` layout, Google OAuth link validation, and `agy usage --json` bucket mapper follow [OpenUsage](https://github.com/robinebers/openusage) `v0.8.2-beta.2` (commit `a22a1cf6`), which is MIT-licensed.
+
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) has all notices.

@@ -1250,6 +1250,174 @@ private final class DiagnosticSink {
         XCTAssertTrue(spoken.contains { $0.hasPrefix("Open Fake Dashboard") }, "\(spoken)")
     }
 
+    // MARK: Muse button hiding and Antigravity interactive CLI / manual refresh (#59)
+
+    // Value: protects=Muse has no addHint and hides Connect Muse whenever connected with cards and no needsPress
+    //   problem, while bringing Connect Muse back on signInEnded, keychainLocked, or cardless state; fails_when=the
+    //   button or add-account hint appears beside healthy Muse data; why_new=user ask (#59); seam=none; no_claim=drawn UI
+    func testMuseHidesConnectButtonAndAddHintWhenDataIsFetchedAndShowsItWhenRepairNeeded() async {
+        // Arrange
+        func museModel(_ snapshot: ProviderSnapshot) async -> ProviderModel {
+            let model = ProviderModel(source: ControlledSource(snapshot), text: MuseUsage.text, openInChrome: { _ in .opened },
+                                      openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in })
+            await model.restore().value
+            return model
+        }
+        let museCard = card("muse:1", title: "Free plan")
+
+        // Act
+        let offers = [
+            await museModel(ProviderSnapshot()).offersButton,
+            await museModel(ProviderSnapshot(cards: [museCard], problems: [:], connected: true)).offersButton,
+            await museModel(ProviderSnapshot(cards: [museCard], problems: ["muse:1": .offline], connected: true)).offersButton,
+            await museModel(ProviderSnapshot(cards: [museCard], problems: ["muse:1": .signInEnded], connected: true)).offersButton,
+            await museModel(ProviderSnapshot(cards: [museCard], problems: ["muse:1": .keychainLocked], connected: true)).offersButton,
+            await museModel(ProviderSnapshot(cards: [], problems: [:], connected: true)).offersButton
+        ]
+
+        // Assert
+        XCTAssertNil(MuseUsage.text.addHint)
+        XCTAssertEqual(offers, [true, false, false, true, true, true])
+    }
+
+    // Value: protects=Antigravity never triggers automatic reads on willOpen, scheduledRead, or didWake, and runs
+    //   only on manual refresh(); fails_when=Antigravity polls in the background against Google guidance;
+    //   why_new=manual-refresh-only policy (#59); seam=ControlledSource; no_claim=real NSBackgroundActivityScheduler
+    func testAntigravitySkipsAutomaticRefreshesAndRunsOnlyOnManualRefresh() async throws {
+        // Arrange
+        let clock = ManualClock()
+        let source = ControlledSource(connected(["antigravity:gemini"]), supportsInteractiveCodeSignIn: true)
+        let model = ProviderModel(source: source, text: AntigravityUsage.text, now: { clock.now },
+                                  openInChrome: { _ in .opened }, openSettings: { _ in true },
+                                  version: "9.9.9", recordDiagnostic: { _ in })
+        await model.restore().value
+
+        // Act
+        model.willOpen()
+        let scheduled = model.scheduledRead()
+        clock.advance(2 * 3_600)
+        let wake = model.didWake(interval: 30 * 60)
+        let manual = try XCTUnwrap(model.refresh())
+        await settle { source.pendingRefreshes == 1 }
+        source.finishRefresh(ProviderOutcome(snapshot: connected(["antigravity:gemini"])))
+        await manual.value
+
+        // Assert
+        XCTAssertNil(scheduled)
+        XCTAssertNil(wake)
+        XCTAssertEqual(source.calls, ["snapshot", "refresh:refresh"])
+    }
+
+    // Value: protects=Antigravity interactive OAuth paste state survives popover close/reopen (willOpen), opens or
+    //   copies the validated URL, validates bad input inline, and delivers the pasted code to the CLI;
+    //   fails_when=reopening the transient popover resets the paste UI or drops the code; why_new=interactive CLI
+    //   login UI (#59); seam=ControlledSource; no_claim=real NSPopover/NSPasteboard
+    func testInteractiveSignInSurvivesWillOpenValidatesInputAndSubmitsCode() async throws {
+        // Arrange
+        let authURL = URL(string: "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https://antigravity.google/oauth-callback")!
+        let source = ControlledSource(ProviderSnapshot(), supportsInteractiveCodeSignIn: true)
+        var opened: [URL] = []
+        var copied: [String] = []
+        let model = ProviderModel(source: source, text: AntigravityUsage.text, openInChrome: { _ in .opened },
+                                  openSettings: { _ in true },
+                                  openBrowserURL: { opened.append($0); return true },
+                                  copyToPasteboard: { copied.append($0) },
+                                  version: "9.9.9", recordDiagnostic: { _ in })
+        await model.restore().value
+
+        // Act: start interactive sign-in, receive OAuth URL, close/reopen popover via willOpen().
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+        await source.emitInteractiveAuthURL(authURL)
+        await settle { model.interactiveAuthURL == authURL }
+        model.willOpen()
+        model.openInteractiveAuthURL()
+        model.copyInteractiveAuthURL()
+        let activeAfterReopen = model.interactiveSignInActive
+        let urlAfterReopen = model.interactiveAuthURL
+
+        // Invalid multi-line paste shows inline error without completing stream.
+        model.interactiveCodeInput = "line1\nline2"
+        model.submitInteractiveCode()
+        let errorOnMultiline = model.interactiveCodeError
+
+        // Valid callback link submits and completes sign-in.
+        model.interactiveCodeInput = "  https://antigravity.google/oauth-callback?code=ok  "
+        model.submitInteractiveCode()
+        await settle { source.receivedInteractiveCodes == ["https://antigravity.google/oauth-callback?code=ok"] }
+        source.finishConnect(ProviderOutcome(snapshot: connected(["antigravity:gemini"]), result: .connected))
+        await press.value
+
+        // Assert
+        XCTAssertTrue(activeAfterReopen)
+        XCTAssertEqual(urlAfterReopen, authURL)
+        XCTAssertEqual(opened, [authURL])
+        XCTAssertEqual(copied, [authURL.absoluteString])
+        XCTAssertEqual(errorOnMultiline, "Paste a single-line code or callback link.")
+        XCTAssertFalse(model.interactiveSignInActive)
+        XCTAssertNil(model.interactiveAuthURL)
+        XCTAssertTrue(model.connected)
+    }
+
+    // Value: protects=Disconnect cancels an active interactive sign-in or running CLI refresh immediately before
+    //   calling source.remove (plan review R9 / O4); fails_when=Disconnect hangs waiting for a pasted code or runs
+    //   concurrently with an active CLI refresh; why_new=plan review R9 (#59); seam=ControlledSource; no_claim=real agy
+    func testRemoveCancelsActiveInteractiveSignInAndRunningCLIRefreshBeforeRemoving() async throws {
+        // Arrange 1: active interactive sign-in.
+        let s1 = ControlledSource(connected(["antigravity:gemini"]), supportsInteractiveCodeSignIn: true)
+        let m1 = ProviderModel(source: s1, text: AntigravityUsage.text, openInChrome: { _ in .opened },
+                               openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in })
+        await m1.restore().value
+        _ = m1.connect()
+        await settle { s1.pendingConnects == 1 }
+
+        // Act 1
+        await m1.remove("antigravity").value
+
+        // Arrange 2: running manual CLI refresh.
+        let s2 = ControlledSource(connected(["antigravity:gemini"]), supportsInteractiveCodeSignIn: true)
+        let m2 = ProviderModel(source: s2, text: AntigravityUsage.text, openInChrome: { _ in .opened },
+                               openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in })
+        await m2.restore().value
+        _ = try XCTUnwrap(m2.refresh())
+        await settle { s2.pendingRefreshes == 1 }
+
+        // Act 2
+        await m2.remove("antigravity").value
+
+        // Assert
+        XCTAssertFalse(m1.interactiveSignInActive)
+        XCTAssertEqual(s1.cancellations, 1)
+        XCTAssertEqual(s1.calls, ["snapshot", "connectInteractive", "remove:antigravity"])
+        XCTAssertEqual(s2.cancellations, 1)
+        XCTAssertEqual(s2.calls, ["snapshot", "refresh:refresh", "remove:antigravity"])
+    }
+
+    // Value: protects=when Antigravity CLI is missing, Connect offers the Install Antigravity CLI button opening the
+    //   official docs in the default browser (not Chrome-only); fails_when=cliMissing leaves no install link;
+    //   why_new=CLI install guidance (#59); seam=ControlledSource; no_claim=NSWorkspace
+    func testAntigravityCLIMissingOffersInstallLinkInDefaultBrowser() async {
+        // Arrange
+        let source = ControlledSource(ProviderSnapshot(), supportsInteractiveCodeSignIn: true)
+        var opened: [URL] = []
+        let model = ProviderModel(source: source, text: AntigravityUsage.text, openInChrome: { _ in .notInstalled },
+                                  openSettings: { _ in true }, openBrowserURL: { opened.append($0); return true },
+                                  version: "9.9.9", recordDiagnostic: { _ in })
+        await model.restore().value
+
+        // Act
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(),
+                                             result: .problem(.unavailable(status: AntigravityUsage.cliMissing))))
+        await press.value
+        await model.signIn().value
+
+        // Assert
+        XCTAssertEqual(model.offer, .signIn)
+        XCTAssertEqual(opened, [AntigravityUsage.text.signInURL])
+    }
+
     /// Lays the popover out off screen and returns the height it settles at.
     ///
     /// It is not `async`: SwiftUI measures the sections over a few turns of the run loop, and the run loop can

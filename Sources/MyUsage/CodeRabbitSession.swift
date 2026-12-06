@@ -1029,14 +1029,6 @@ struct URLSessionTransport: HTTPTransport {
     struct Rule: Equatable, Sendable {
         let host: String
         let methods: Set<String>
-        /// Whether plain `http` is allowed here, for the host `127.0.0.1` only. Antigravity's language server on
-        /// this Mac speaks plain `http` on its own port; no other provider sets this.
-        var allowsLoopbackHTTP = false
-
-        /// Whether a request with this URL scheme may go to this rule's host.
-        func permits(scheme: String) -> Bool {
-            scheme == "https" || (scheme == "http" && allowsLoopbackHTTP && host == "127.0.0.1")
-        }
     }
 
     /// What CodeRabbit's transport may do: read-only requests to its web app (session rule 7).
@@ -1063,8 +1055,6 @@ struct URLSessionTransport: HTTPTransport {
         configuration.httpCookieAcceptPolicy = .never
         configuration.urlCache = nil
         configuration.urlCredentialStorage = nil
-        // A provider that talks to this Mac's own loopback address never goes through a proxy, which would see its token.
-        if rules.contains(where: \.allowsLoopbackHTTP) { configuration.connectionProxyDictionary = [:] }
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = CodeRabbitSession.requestLimit
         configuration.timeoutIntervalForResource = CodeRabbitSession.readLimit
@@ -1076,11 +1066,10 @@ struct URLSessionTransport: HTTPTransport {
     }
 
     func send(_ request: URLRequest, timeout: TimeInterval, maxBytes: Int?) async throws -> HTTPReply {
-        // Session rule 7: only HTTPS requests to a listed host, with a method listed for it, ever leave the app. The
-        // one exception is plain http to 127.0.0.1 under a rule that allows it.
+        // Session rule 7: only HTTPS requests to a listed host, with a method listed for it, ever leave the app.
         let method = request.httpMethod ?? "GET"
-        guard let url = request.url, let scheme = url.scheme, let host = url.host,
-              rules.contains(where: { $0.host == host && $0.methods.contains(method) && $0.permits(scheme: scheme) }) else {
+        guard let url = request.url, url.scheme == "https", let host = url.host,
+              rules.contains(where: { $0.host == host && $0.methods.contains(method) }) else {
             throw URLError(.badURL)
         }
         var request = request

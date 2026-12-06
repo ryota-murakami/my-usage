@@ -110,17 +110,28 @@ import XCTest
         return (hub, consoleSource, museSource)
     }
 
-    /// Two Antigravity cards as a read draws them: the Gemini models at 41 % left and the Claude and GPT models
-    /// with a five-hour limit that is not used.
+    /// Two Antigravity cards as `agy usage --json` draws them: the Gemini models at 41 % left and the Claude and GPT
+    /// models with an unused five-hour limit (no reset countdown).
     private var antigravityCards: [QuotaCard] {
         let groups = [
             AntigravityUsage.Group(id: "gemini", name: "Gemini Models", buckets: [
-                AntigravityUsage.Bucket(window: .weekly, remaining: 0.41, resets: moment.addingTimeInterval(4 * 86_400 + 5 * 3_600)),
-                AntigravityUsage.Bucket(window: .fiveHour, remaining: 0.99, resets: moment.addingTimeInterval(3 * 3_600 + 12 * 60))]),
+                AntigravityUsage.Bucket(metricID: "gemini-weekly", window: .weekly, label: "Weekly", remaining: 0.41,
+                                        resets: moment.addingTimeInterval(4 * 86_400 + 5 * 3_600)),
+                AntigravityUsage.Bucket(metricID: "gemini-5h", window: .fiveHour, label: "5-hour", remaining: 0.99,
+                                        resets: moment.addingTimeInterval(3 * 3_600 + 12 * 60))]),
             AntigravityUsage.Group(id: "3p", name: "Claude and GPT models", buckets: [
-                AntigravityUsage.Bucket(window: .weekly, remaining: 0.5, resets: moment.addingTimeInterval(4 * 86_400 + 9 * 3_600)),
-                AntigravityUsage.Bucket(window: .fiveHour, remaining: 1, resets: nil)])]
+                AntigravityUsage.Bucket(metricID: "3p-weekly", window: .weekly, label: "Weekly", remaining: 0.5,
+                                        resets: moment.addingTimeInterval(4 * 86_400 + 9 * 3_600)),
+                AntigravityUsage.Bucket(metricID: "3p-5h", window: .fiveHour, label: "5-hour", remaining: 1, resets: nil)])]
         return groups.map { AntigravityUsage.card($0, now: moment) }
+    }
+
+    /// Three Antigravity cards including the optional Gemini 4 Argon weekly bucket.
+    private var antigravityCardsWithArgon: [QuotaCard] {
+        let argon = AntigravityUsage.Group(id: "argon", name: "Gemini 4 Argon", buckets: [
+            AntigravityUsage.Bucket(metricID: "gemini-argon-wtu-weekly", window: .weekly, label: "Argon Weekly",
+                                    remaining: 0.65, resets: moment.addingTimeInterval(5 * 86_400 + 2 * 3_600))])
+        return [antigravityCards[0], AntigravityUsage.card(argon, now: moment), antigravityCards[1]]
     }
 
     /// The three further providers, Antigravity last, on a screen of the given height.
@@ -329,15 +340,52 @@ import XCTest
         cardless.visibleHeight = 1_116
         try snapshot(ready, hub: cardless, named: "26-providers-muse-connected-without-a-card", in: folder)
 
-        // Act: Antigravity under the Console and Muse, with numbers, and with Antigravity closed since its last reading.
+        // Act: Antigravity under the Console and Muse, with numbers, CLI missing, interactive OAuth paste, and Argon Weekly.
         let withAntigravity = await makeHubWithAntigravity(console: consoleCards, muse: museCard, antigravity: antigravityCards)
         try snapshot(ready, hub: withAntigravity, named: "35-providers-with-antigravity", in: folder)
-        let closed = await makeHubWithAntigravity(console: consoleCards, muse: museCard, antigravity: antigravityCards,
-                                                  antigravityProblem: .unavailable(status: AntigravityUsage.notRunning))
-        try snapshot(ready, hub: closed, named: "36-antigravity-not-open", in: folder)
+        let missingCLI = await makeHubWithAntigravity(console: consoleCards, muse: museCard, antigravity: antigravityCards,
+                                                      antigravityProblem: .unavailable(status: AntigravityUsage.cliMissing))
+        try snapshot(ready, hub: missingCLI, named: "36-antigravity-cli-missing", in: folder)
+
+        // Interactive OAuth code-paste panel (Light & Dark) for design review.
+        let (baseForAuth, _, _) = await makeHub(console: [], muse: museCard)
+        let authSource = ControlledSource(ProviderSnapshot(), supportsInteractiveCodeSignIn: true)
+        let authProvider = await makeProvider(AntigravityUsage.text, authSource)
+        let authHub = ProviderHub(models: baseForAuth.models + [authProvider])
+        authHub.visibleHeight = 1_116
+        _ = authProvider.connect()
+        while authSource.pendingConnects == 0 { await Task.yield() }
+        await authSource.emitInteractiveAuthURL(
+            URL(string: "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https://antigravity.google/oauth-callback")!
+        )
+        while authProvider.interactiveAuthURL == nil { await Task.yield() }
+        try snapshot(ready, hub: authHub, named: "37-antigravity-awaiting-code", in: folder)
+        try snapshot(ready, hub: authHub, named: "38-antigravity-awaiting-code-dark", in: folder, dark: true)
+        authProvider.cancelInteractiveSignIn()
+
+        let withArgon = await makeHubWithAntigravity(console: [], muse: museCard, antigravity: antigravityCardsWithArgon)
+        try snapshot(ready, hub: withArgon, named: "39-antigravity-with-argon-weekly", in: folder)
+
+        // CodeRabbit week with trailing zero-review days (Nov 30 – Dec 7, reviews only on Nov 30 & Dec 1).
+        let trailingSession = ControlledSession(launchStatus: enrolled)
+        let trailingModel = makeModel(trailingSession)
+        let trailingDays = [("2026-11-30", 8, 14, 0), ("2026-12-01", 7, 17, 0), ("2026-12-02", 0, 0, 0),
+                            ("2026-12-03", 0, 0, 0), ("2026-12-04", 0, 0, 0), ("2026-12-05", 0, 0, 0),
+                            ("2026-12-06", 0, 0, 0), ("2026-12-07", 0, 0, 0)]
+        let trailingChart = ActivityReading(
+            period: "Nov 30, 2026 at 0:16 – Dec 7, 2026 at 0:16 (Asia/Tokyo)", timezone: "Asia/Tokyo",
+            days: trailingDays.map { UsageDay(date: $0.0, within: $0.1, limited: $0.2, credits: $0.3) }
+        )
+        await showReading(CodeRabbitUsage.UsageReading(
+            refill: .openEnded(hourly: 1, used: 84, observed: moment, observedText: "Dec 1, 2026 at 20:12"),
+            activity: trailingChart), on: trailingModel, session: trailingSession)
+        try snapshot(trailingModel, named: "40-coderabbit-trailing-zero-days", in: folder, dark: true)
+
+        // Classic theme verifying Muse connected shows neither Connect Muse button nor multi-account addHint.
+        try snapshot(trailingModel, hub: withArgon, named: "41-muse-connected-classic-no-button", in: folder, dark: true, theme: .classic)
 
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 36)
+        XCTAssertEqual(written.count, 41)
     }
 }
