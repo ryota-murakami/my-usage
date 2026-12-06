@@ -238,20 +238,85 @@ final class AntigravityCLITests: XCTestCase {
         try cli.markPending(active)
         try cli.create(profile: interrupted)
         try cli.markPending(interrupted)
+        // Mark the interrupted folder with a non-existent PID so recovery treats it as exited.
+        try Data("99999999\n".utf8).write(to: cli.home(interrupted).appending(path: AntigravityCLI.pendingMarkerName))
         try cli.create(profile: retired)
         let unrelated = cliRoot.appending(path: "notes.txt")
         try Data("keep".utf8).write(to: unrelated)
 
         // Act
-        cli.recoverInterruptedSignIns(activeProfileID: active)
+        let remaining = cli.recoverInterruptedSignIns(
+            activeProfileID: active, retiredProfileIDs: [retired], skipPruning: false
+        )
 
         // Assert
         let fm = FileManager.default
+        XCTAssertEqual(remaining, [])
         XCTAssertTrue(fm.fileExists(atPath: cli.home(active).path))
         XCTAssertFalse(fm.fileExists(atPath: cli.home(active).appending(path: AntigravityCLI.pendingMarkerName).path))
         XCTAssertFalse(fm.fileExists(atPath: cli.home(interrupted).path))
         XCTAssertFalse(fm.fileExists(atPath: cli.home(retired).path))
         XCTAssertTrue(fm.fileExists(atPath: unrelated.path))
+    }
+
+    // Value: protects=launch recovery preserves live-PID pending sign-ins (second instance safety) and preserves
+    //   all directories when stored profile preferences are corrupt; fails_when=a second app instance deletes an
+    //   active sign-in or corrupt preferences wipe every credential; why_new=Codex outside review (#2, #5);
+    //   seam=none; no_claim=none
+    func testRecoveryPreservesLivePendingOwnerAndSkipsPruningWhenPreferencesAreCorrupt() throws {
+        // Arrange: livePending carries our live PID; stalePending carries an exited PID (99999999).
+        let cli = makeCLI(executable: nil)
+        let livePending = UUID()
+        let unreferenced = UUID()
+        try cli.create(profile: livePending)
+        try cli.markPending(livePending) // writes getpid() -> alive!
+        try cli.create(profile: unreferenced)
+
+        // Act: first recover with activeProfileID nil (live pending + non-pending must BOTH survive);
+        // then recover with skipPruning=true for a retired ID (must also survive).
+        let afterNormal = cli.recoverInterruptedSignIns(activeProfileID: nil, retiredProfileIDs: [], skipPruning: false)
+        let afterCorrupt = cli.recoverInterruptedSignIns(activeProfileID: nil, retiredProfileIDs: [unreferenced], skipPruning: true)
+
+        // Assert
+        XCTAssertEqual(afterNormal, [])
+        XCTAssertEqual(afterCorrupt, [unreferenced])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cli.home(livePending).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cli.home(unreferenced).path))
+    }
+
+    // Value: protects=executable discovery rejects directories and world-writable files, dynamically picks up a
+    //   newly installed agy without app restart, and isSupportedVersion rejects negative semver parts (review fixes);
+    //   fails_when=a directory shadows agy, post-install Connect stays stuck on cli_missing, or "2.-1.0" passes;
+    //   why_new=pre-landing review (Native #1/#4/#9, Codex #1/#7); seam=fake agy script; no_claim=real agy binary
+    func testDynamicExecutableDiscoveryValidatesTargetsAndVersionRejectsNegatives() async throws {
+        // Arrange: a directory and a world-writable script precede a valid later-installed script.
+        let dirCandidate = sandboxRoot.appending(path: "dir-agy", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dirCandidate, withIntermediateDirectories: true)
+        let worldWritable = try makeScript("echo 1.5.25", named: "ww-agy.sh")
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: worldWritable.path)
+        let laterInstalled = sandboxRoot.appending(path: "later-agy.sh")
+        let cli = AntigravityCLI(
+            root: cliRoot,
+            resolveExecutable: { AntigravityCLI.defaultExecutable(in: [dirCandidate, worldWritable, laterInstalled]) },
+            versionTimeout: .seconds(5), usageTimeout: .seconds(5), loginTimeout: .seconds(5)
+        )
+        let profile = UUID()
+        try cli.create(profile: profile)
+
+        // Act 1: before laterInstalled exists, usage fails with .cliMissing.
+        var beforeInstall: Error?
+        do { _ = try await cli.usage(profile: profile) } catch { beforeInstall = error }
+
+        // Act 2: install valid 0700 script and retry without recreating AntigravityCLI.
+        _ = try makeScript("echo '\(Self.sampleUsageJSON)'", named: "later-agy.sh")
+        let afterInstall = try await cli.usage(profile: profile)
+
+        // Assert
+        XCTAssertEqual(beforeInstall as? AntigravityCLIError, .cliMissing)
+        XCTAssertEqual(AntigravityUsage.groups(from: afterInstall)?.map(\.id), ["gemini", "3p"])
+        XCTAssertFalse(AntigravityCLI.isSupportedVersion(Data("2.-1.0\n".utf8)))
+        XCTAssertFalse(AntigravityCLI.isSupportedVersion(Data("1.6.-99\n".utf8)))
+        XCTAssertTrue(AntigravityCLI.isSupportedVersion(Data("1.5.22\n".utf8)))
     }
 
     // Value: protects=deleting a profile directory externally does not jam Disconnect or Re-sign-in (plan review R7 / O2);

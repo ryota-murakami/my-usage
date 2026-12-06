@@ -128,7 +128,10 @@ import SwiftUI
         // a development run disables it so `swift run` never invokes agy or touches installed profiles.
         let antigravityCLI: AntigravityCLIRunner = installed ? AntigravityCLI() : DisabledAntigravityCLI()
         if installed {
-            antigravityCLI.recoverInterruptedSignIns(activeProfileID: AntigravityProfile.load(from: defaults)?.id)
+            // Run filesystem cleanup off the main actor so startup stays responsive even on slow volumes.
+            Task.detached(priority: .utility) {
+                AntigravityQuota.recoverInterruptedSignIns(defaults: defaults, cli: antigravityCLI)
+            }
         }
         let antigravity = ProviderModel(
             source: AntigravityQuota(defaults: defaults, cli: antigravityCLI),
@@ -166,9 +169,10 @@ import SwiftUI
         guard let button = item?.button else { return }
         let providers = hub.models.map { provider in
             (name: provider.text.name,
-             snapshot: ProviderSnapshot(cards: provider.cards, problems: provider.problems, connected: provider.connected))
+             snapshot: ProviderSnapshot(cards: provider.cards, problems: provider.problems, connected: provider.connected),
+             wholeProvider: provider.text.removesWholeProvider)
         }
-        let look = MenuBarIcon.look(codeRabbit: model.state, providers: providers,
+        let look = MenuBarIcon.look(codeRabbit: model.state, sections: providers,
                                     badgesWhenASignInEnds: appearance.badgesIcon)
         // A dot, not AppKit's dimming of the item, which made it look disabled (owner, 2026-12-03). The image is
         // swapped only when the look changes, because the models announce every step of a read.
@@ -372,13 +376,21 @@ enum MenuBarIcon {
     ///   several cards names each account whose sign-in ended by its card's title.
     static func look(codeRabbit: UsageState, providers: [(name: String, snapshot: ProviderSnapshot)],
                      badgesWhenASignInEnds: Bool) -> Look {
+        look(codeRabbit: codeRabbit,
+             sections: providers.map { (name: $0.name, snapshot: $0.snapshot, wholeProvider: false) },
+             badgesWhenASignInEnds: badgesWhenASignInEnds)
+    }
+
+    static func look(codeRabbit: UsageState,
+                     sections: [(name: String, snapshot: ProviderSnapshot, wholeProvider: Bool)],
+                     badgesWhenASignInEnds: Bool) -> Look {
         let plain = Look(badged: false, toolTip: "MyUsage")
         guard badgesWhenASignInEnds else { return plain }
         var ended = codeRabbit == .signInExpired ? ["CodeRabbit"] : []
-        for (name, snapshot) in providers {
+        for (name, snapshot, wholeProvider) in sections {
             let endedCards = snapshot.cards.filter { snapshot.problems[$0.id] == .signInEnded }
-            // With several accounts the tooltip says which one ended; with one, the service's name says it.
-            if snapshot.cards.count > 1 {
+            // Whole-provider sections (such as Antigravity model groups) name the service once rather than per card.
+            if !wholeProvider, snapshot.cards.count > 1 {
                 ended += endedCards.map { "\(name) (\($0.title))" }
             } else if !endedCards.isEmpty {
                 ended.append(name)

@@ -285,6 +285,9 @@ enum ProviderOffer: Equatable {
 
     private var task: Task<Void, Never>?
     private var press: Task<Void, Never>?
+    /// Active removal task so a subsequent connect or refresh waits for Disconnect to finish first.
+    private var removal: Task<Void, Never>?
+    private var removalGeneration = 0
     private var lastReadEnded: Date?
     /// True only while `onShowRequested` runs: the popover it reopens keeps the notice of the press.
     private var reopening = false
@@ -410,11 +413,12 @@ enum ProviderOffer: Equatable {
     /// transient popover closes and reopens.
     private func startInteractiveSignIn() -> Task<Void, Never> {
         let running = task
+        let pendingRemoval = removal
         interactiveGeneration += 1
         let attempt = interactiveGeneration
         pressing = true
         busy = true
-        pressWaits = running != nil
+        pressWaits = running != nil || pendingRemoval != nil
         interactiveSignInActive = true
         interactiveAuthURL = nil
         submittingInteractiveCode = false
@@ -430,6 +434,7 @@ enum ProviderOffer: Equatable {
         interactiveCodeContinuation = captured
 
         let started = Task { [weak self, source] in
+            await pendingRemoval?.value
             await running?.value
             guard let self, self.interactiveGeneration == attempt else { return }
             defer {
@@ -452,7 +457,11 @@ enum ProviderOffer: Equatable {
                 },
                 pastedCode: stream
             )
-            guard self.interactiveGeneration == attempt else { return }
+            // If Cancel raced after credentials were already committed to disk, keep the UI reconciled with disk state.
+            guard self.interactiveGeneration == attempt else {
+                if !self.interactiveSignInActive { self.show(outcome.snapshot) }
+                return
+            }
             self.show(outcome.snapshot)
             if !outcome.events.isEmpty { self.log(outcome.events, trigger: .signIn, since: begun) }
             if outcome.result != nil { self.lastReadEnded = self.now() }
@@ -530,11 +539,13 @@ enum ProviderOffer: Equatable {
     /// - Returns: The press. Await it to observe when its result was applied.
     private func startPress(forWatch: Bool) -> Task<Void, Never> {
         let running = task
+        let pendingRemoval = removal
         // The click shows at once: a press that waits for a running read would otherwise look like no press.
         pressing = true
         busy = true
-        pressWaits = running != nil
+        pressWaits = running != nil || pendingRemoval != nil
         let started = Task { [weak self, source] in
+            await pendingRemoval?.value
             await running?.value
             guard let self else { return }
             defer { self.press = nil }
@@ -684,8 +695,10 @@ enum ProviderOffer: Equatable {
         // One read at a time: a press reads everything a refresh would, so a refresh joins it.
         if let press { return press }
         if let task { return task }
+        let pendingRemoval = removal
         busy = true
         let started = Task { [weak self, source] in
+            await pendingRemoval?.value
             guard let self else { return }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.refresh(trigger, now: self.now()) { [weak self] snapshot in
@@ -718,12 +731,17 @@ enum ProviderOffer: Equatable {
         // Cancel an in-flight manual CLI refresh too so its subprocess stops before the profile folder is removed.
         let runningRefresh = task
         if source.supportsInteractiveCodeSignIn { runningRefresh?.cancel() }
-        return Task { [weak self, source] in
+        let priorRemoval = removal
+        removalGeneration += 1
+        let token = removalGeneration
+        let started = Task { [weak self, source] in
+            await priorRemoval?.value
             await runningPress?.value
             if source.supportsInteractiveCodeSignIn { await runningRefresh?.value }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.remove(id)
             guard let self else { return }
+            if self.removalGeneration == token { self.removal = nil }
             self.show(outcome.snapshot)
             self.offer = nil
             if let kept = outcome.kept {
@@ -737,6 +755,8 @@ enum ProviderOffer: Equatable {
                 self.notice = ""
             }
         }
+        removal = started
+        return started
     }
 
     /// Opens the provider's sign-in page (or CLI install guide for interactive CLI providers). Called by the section's

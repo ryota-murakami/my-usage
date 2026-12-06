@@ -124,6 +124,30 @@ import XCTest
         XCTAssertEqual(look, MenuBarIcon.Look(badged: true, toolTip: "MyUsage\nSign-in ended: Muse"))
     }
 
+    // Value: protects=a whole-provider multi-card section such as Antigravity is named once in the menu bar tooltip
+    //   instead of repeating every model group (pre-landing review Native #12); fails_when=tooltip reads
+    //   "Antigravity (Gemini Models) and Antigravity (Claude and GPT models)"; why_new=pre-landing review;
+    //   seam=MenuBarIcon.look; no_claim=AppKit tooltip rendering
+    func testAWholeProviderWithMultipleModelCardsIsNamedOnceInTheTooltip() {
+        // Arrange
+        let antigravity = ProviderSnapshot(
+            cards: [card("antigravity:gemini", title: "Gemini Models"),
+                    card("antigravity:3p", title: "Claude and GPT models")],
+            problems: ["antigravity:gemini": .signInEnded, "antigravity:3p": .signInEnded],
+            connected: true
+        )
+
+        // Act
+        let look = MenuBarIcon.look(
+            codeRabbit: .ready,
+            sections: [(name: "Antigravity", snapshot: antigravity, wholeProvider: true)],
+            badgesWhenASignInEnds: true
+        )
+
+        // Assert
+        XCTAssertEqual(look, MenuBarIcon.Look(badged: true, toolTip: "MyUsage\nSign-in ended: Antigravity"))
+    }
+
     // Value: protects=every ended sign-in is named, in the order of the popover's sections; fails_when=one is left
     //   out or the list reads wrongly; why_new=the tooltip is new (#3); seam=MenuBarIcon.look; no_claim=other
     //   languages (the app is in English)

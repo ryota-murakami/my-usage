@@ -31,20 +31,23 @@ enum AntigravityCLIError: Error, Equatable, Sendable {
 protocol AntigravityCLIRunner: Sendable {
     /// Creates the `0700` isolated `HOME` directory for a new sign-in profile.
     func create(profile: UUID) throws
-    /// Marks a profile directory as an unfinished sign-in so an interrupted launch cleans it up.
+    /// Marks a profile directory as an unfinished sign-in owned by the current process so an interrupted launch
+    /// cleans it up without disturbing another live instance.
     func markPending(_ profile: UUID) throws
     /// Removes the unfinished marker once the profile has been persisted.
     func accept(_ profile: UUID) throws
     /// Stops any active `agy` subprocess using `profile` and deletes its isolated directory.
-    /// An already-absent directory or root counts as removed.
+    /// Only a confirmed `ENOENT` counts as already removed; permission errors throw ``AntigravityCLIError/profileRemoveFailed``.
     func remove(profile: UUID) throws
     /// Checks `agy --version` (>= 1.5.22) and runs `agy acp --login --disable-telemetry` inside `profile`.
     func signIn(profile: UUID, prompt: @escaping @Sendable (URL) async -> Void,
                 pastedCode: AsyncStream<String>) async throws -> Data
     /// Runs `agy usage --json` inside `profile` and returns stdout bytes.
     func usage(profile: UUID) async throws -> Data
-    /// Cleans up unfinished or orphaned profile directories at launch and accepts an active pending profile.
-    func recoverInterruptedSignIns(activeProfileID: UUID?)
+    /// Cleans up unfinished pending sign-ins (whose owning process exited) and previously retired profiles, returning
+    /// any retired profile IDs that still failed to delete.
+    @discardableResult
+    func recoverInterruptedSignIns(activeProfileID: UUID?, retiredProfileIDs: [UUID], skipPruning: Bool) -> [UUID]
 }
 
 /// Thread-safe registry of running `agy` child processes, keyed by canonical profile directory URL.
@@ -60,6 +63,14 @@ private final class AntigravityProcessRegistry: @unchecked Sendable {
         defer { lock.unlock() }
         return try body(&processes)
     }
+}
+
+/// Sendable liveness probe for one running `Process` so `waitForCode` avoids capturing non-`Sendable` `Process`
+/// directly in a `@Sendable` task group closure.
+private final class ProcessProbe: @unchecked Sendable {
+    private let process: Process
+    init(_ process: Process) { self.process = process }
+    var isRunning: Bool { process.isRunning }
 }
 
 /// Runs Google's official `agy` CLI in a private per-profile `HOME` directory, matching OpenUsage `v0.8.2-beta.2`
@@ -79,43 +90,75 @@ struct AntigravityCLI: AntigravityCLIRunner {
     private static let registry = AntigravityProcessRegistry()
 
     let root: URL
-    let executable: URL?
+    private let resolveExecutable: @Sendable () -> URL?
     let versionTimeout: Duration
     let usageTimeout: Duration
     let loginTimeout: Duration
 
-    /// Creates a CLI runner targeting the given profile root and executable.
-    ///
-    /// - Parameters:
-    ///   - root: Parent directory holding UUID profile homes. Defaults to Application Support for MyUsage.
-    ///   - executable: Path to the `agy` binary. Defaults to checking `~/.local/bin/agy`, `/opt/homebrew/bin/agy`,
-    ///     and `/usr/local/bin/agy` in order.
-    ///   - versionTimeout: Deadline for `agy --version`.
-    ///   - usageTimeout: Deadline for `agy usage --json`.
-    ///   - loginTimeout: Deadline for interactive `agy acp --login --disable-telemetry`.
+    /// Creates a CLI runner that resolves `agy` dynamically on every invocation so installing or moving `agy`
+    /// after launch recovers without restarting MyUsage.
     init(
         root: URL = URL.applicationSupportDirectory
             .appending(path: CodeRabbitSession.installedBundleIdentifier)
             .appending(path: "Antigravity"),
-        executable: URL? = AntigravityCLI.defaultExecutable(),
+        resolveExecutable: @escaping @Sendable () -> URL? = { AntigravityCLI.defaultExecutable() },
         versionTimeout: Duration = .seconds(5),
         usageTimeout: Duration = .seconds(30),
         loginTimeout: Duration = .seconds(600)
     ) {
         self.root = root.standardizedFileURL
-        self.executable = executable
+        self.resolveExecutable = resolveExecutable
         self.versionTimeout = versionTimeout
         self.usageTimeout = usageTimeout
         self.loginTimeout = loginTimeout
     }
 
-    /// Searches the three standard installation paths OpenUsage checks for `agy`.
+    /// Convenience initializer pinning a fixed executable URL (primarily for tests with fake `agy` scripts).
+    init(
+        root: URL = URL.applicationSupportDirectory
+            .appending(path: CodeRabbitSession.installedBundleIdentifier)
+            .appending(path: "Antigravity"),
+        executable: URL?,
+        versionTimeout: Duration = .seconds(5),
+        usageTimeout: Duration = .seconds(30),
+        loginTimeout: Duration = .seconds(600)
+    ) {
+        self.init(
+            root: root,
+            resolveExecutable: { executable.flatMap { Self.isTrustedExecutable($0) ? $0 : nil } },
+            versionTimeout: versionTimeout,
+            usageTimeout: usageTimeout,
+            loginTimeout: loginTimeout
+        )
+    }
+
+    /// Searches the three standard installation paths OpenUsage checks for `agy`, validating each resolved target.
     static func defaultExecutable() -> URL? {
-        [
+        defaultExecutable(in: [
             FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/bin/agy"),
             URL(filePath: "/opt/homebrew/bin/agy"),
             URL(filePath: "/usr/local/bin/agy")
-        ].first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        ])
+    }
+
+    /// Returns the first candidate whose resolved path is a trusted, non-world-writable executable regular file.
+    static func defaultExecutable(in candidates: [URL]) -> URL? {
+        candidates.first { isTrustedExecutable($0) }
+    }
+
+    /// Verifies that `candidate` resolves to an existing executable regular file owned by the current user or root
+    /// and not writable by others (rejecting directories and world-writable binaries).
+    static func isTrustedExecutable(_ candidate: URL) -> Bool {
+        let fm = FileManager.default
+        let resolved = candidate.resolvingSymlinksInPath()
+        guard let attributes = try? fm.attributesOfItem(atPath: resolved.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let owner = attributes[.ownerAccountID] as? UInt32, owner == getuid() || owner == 0,
+              let mode = attributes[.posixPermissions] as? Int, mode & 0o002 == 0,
+              fm.isExecutableFile(atPath: resolved.path) else {
+            return false
+        }
+        return true
     }
 
     /// Terminates every active `agy` child process started by MyUsage. Called on normal app termination.
@@ -200,17 +243,23 @@ struct AntigravityCLI: AntigravityCLIRunner {
     func markPending(_ profile: UUID) throws {
         do {
             try checkHome(home(profile))
-            try Data().write(to: pendingMarker(profile), options: .withoutOverwriting)
+            // Stamp the owning PID so a second app instance never prunes an active in-progress sign-in.
+            try Data("\(getpid())\n".utf8).write(to: pendingMarker(profile), options: .withoutOverwriting)
         } catch {
             throw AntigravityCLIError.profileCreateFailed
         }
     }
 
     func accept(_ profile: UUID) throws {
+        // Verify the profile directory first so a missing profile never looks like a missing pending marker.
         do {
             try checkHome(home(profile))
+        } catch {
+            throw AntigravityCLIError.signInExpired
+        }
+        do {
             try FileManager.default.removeItem(at: pendingMarker(profile))
-        } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile {
+        } catch let error where Self.isNotFoundError(error) {
             return
         } catch {
             throw AntigravityCLIError.failed
@@ -218,24 +267,37 @@ struct AntigravityCLI: AntigravityCLIRunner {
     }
 
     func remove(profile: UUID) throws {
-        try Self.registry.withLock { running in
-            let directory = home(profile)
+        let directory = home(profile)
+        // Stop active processes under the registry lock, then do disk removal outside the lock.
+        Self.registry.withLock { running in
             for process in running.removeValue(forKey: directory) ?? [] { Self.stop(process) }
-            // Treat an absent root or already-deleted profile directory as removed so recovery buttons never jam.
-            if !FileManager.default.fileExists(atPath: root.path) { return }
-            do {
-                try checkRoot()
-                try FileManager.default.removeItem(at: directory)
-            } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile {
-                return
-            } catch {
-                throw AntigravityCLIError.profileRemoveFailed
-            }
+        }
+        let fm = FileManager.default
+        // Confirm root existence via attributesOfItem (not fileExists, which returns false on EACCES).
+        do {
+            _ = try fm.attributesOfItem(atPath: root.path)
+        } catch let error where Self.isNotFoundError(error) {
+            return
+        } catch {
+            throw AntigravityCLIError.profileRemoveFailed
+        }
+        do {
+            try checkRoot()
+            try fm.removeItem(at: directory)
+        } catch let error where Self.isNotFoundError(error) {
+            return
+        } catch {
+            throw AntigravityCLIError.profileRemoveFailed
         }
     }
 
-    func recoverInterruptedSignIns(activeProfileID: UUID?) {
+    @discardableResult
+    func recoverInterruptedSignIns(activeProfileID: UUID?, retiredProfileIDs: [UUID], skipPruning: Bool) -> [UUID] {
+        // If stored profile metadata exists but failed to decode, keep every directory intact rather than pruning blind.
+        guard !skipPruning else { return retiredProfileIDs }
         let fm = FileManager.default
+        var remainingRetired: [UUID] = []
+        let retiredSet = Set(retiredProfileIDs)
         do {
             try checkRoot()
             for name in try fm.contentsOfDirectory(atPath: root.path) {
@@ -243,19 +305,50 @@ struct AntigravityCLI: AntigravityCLIRunner {
                       (try? fm.attributesOfItem(atPath: home(id).path)[.type] as? FileAttributeType) == .typeDirectory else {
                     continue
                 }
+                let markerURL = pendingMarker(id)
+                let hasPendingMarker = (try? fm.attributesOfItem(atPath: markerURL.path)[.type] as? FileAttributeType) == .typeRegular
                 if id == activeProfileID {
-                    if (try? fm.attributesOfItem(atPath: pendingMarker(id).path)[.type] as? FileAttributeType) == .typeRegular {
-                        try? accept(id)
-                    }
-                } else {
-                    // Any UUID directory other than the persisted active profile is either an interrupted sign-in
-                    // or a retired profile left behind by a crash after saving its replacement.
-                    try? remove(profile: id)
+                    if hasPendingMarker { try? accept(id) }
+                    continue
+                }
+                if retiredSet.contains(id) {
+                    if (try? remove(profile: id)) == nil { remainingRetired.append(id) }
+                } else if hasPendingMarker, !Self.isPendingOwnerAlive(markerURL) {
+                    // Only prune unreferenced directories explicitly marked pending whose owning process has exited.
+                    let inUseHere = Self.registry.withLock { $0[home(id)]?.isEmpty == false }
+                    if !inUseHere { try? remove(profile: id) }
                 }
             }
+            // Retry any retired IDs whose directories might still exist or need removal confirmation.
+            for id in retiredProfileIDs where id != activeProfileID && !remainingRetired.contains(id) {
+                if (try? remove(profile: id)) == nil { remainingRetired.append(id) }
+            }
         } catch {
-            return
+            return retiredProfileIDs
         }
+        return remainingRetired
+    }
+
+    private static func isPendingOwnerAlive(_ markerURL: URL) -> Bool {
+        guard let text = try? String(contentsOf: markerURL, encoding: .utf8),
+              let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              pid > 0 else {
+            return false
+        }
+        // kill(pid, 0) returns 0 or EPERM when a live process owns the PID; ESRCH means it has exited.
+        return kill(pid, 0) == 0 || errno == EPERM
+    }
+
+    private static func isNotFoundError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain {
+            return nsError.code == CocoaError.fileNoSuchFile.rawValue
+                || nsError.code == CocoaError.fileReadNoSuchFile.rawValue
+        }
+        if nsError.domain == NSPOSIXErrorDomain {
+            return nsError.code == Int(ENOENT)
+        }
+        return false
     }
 
     // MARK: CLI execution
@@ -275,11 +368,13 @@ struct AntigravityCLI: AntigravityCLIRunner {
         )
     }
 
-    /// Whether `agy --version` stdout names a three-part semver `>= 1.5.22`.
+    /// Whether `agy --version` stdout names a three-part non-negative semver `>= 1.5.22`.
     static func isSupportedVersion(_ data: Data) -> Bool {
         let parts = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             .split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3, let major = Int(parts[0]), let minor = Int(parts[1]), let patch = Int(parts[2]) else {
+        guard parts.count == 3,
+              parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }),
+              let major = Int(parts[0]), let minor = Int(parts[1]), let patch = Int(parts[2]) else {
             return false
         }
         return (major, minor, patch) >= minimumVersion
@@ -290,8 +385,11 @@ struct AntigravityCLI: AntigravityCLIRunner {
         pastedCode: AsyncStream<String>? = nil, prompt: @escaping @Sendable (URL) async -> Void = { _ in }
     ) async throws -> Data {
         if Task.isCancelled { throw AntigravityCLIError.cancelled }
-        guard let executable else { throw AntigravityCLIError.cliMissing }
+        guard let executable = resolveExecutable() else { throw AntigravityCLIError.cliMissing }
         let directory = home(profile)
+        // Validate profile directory integrity before taking the process-registry lock.
+        do { try checkHome(directory) } catch { throw AntigravityCLIError.signInExpired }
+
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -303,21 +401,24 @@ struct AntigravityCLI: AntigravityCLIRunner {
             "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
             "AGY_CLI_DISABLE_AUTO_UPDATE": "true"
         ]
-        let input = Pipe()
+        let input: Pipe? = pastedCode == nil ? nil : Pipe()
         let output = Pipe()
         let errors = Pipe()
-        process.standardInput = pastedCode == nil ? FileHandle.nullDevice : input
+        process.standardInput = input ?? FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = errors
-        for handle in [output.fileHandleForReading, errors.fileHandleForReading, input.fileHandleForWriting] {
-            guard fcntl(handle.fileDescriptor, F_SETFL, O_NONBLOCK) == 0 else { throw AntigravityCLIError.failed }
+        var nonBlockingHandles = [output.fileHandleForReading, errors.fileHandleForReading]
+        if let input {
+            nonBlockingHandles.append(input.fileHandleForWriting)
+            guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+                throw AntigravityCLIError.failed
+            }
         }
-        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
-            throw AntigravityCLIError.failed
+        for handle in nonBlockingHandles {
+            guard fcntl(handle.fileDescriptor, F_SETFL, O_NONBLOCK) == 0 else { throw AntigravityCLIError.failed }
         }
 
         try Self.registry.withLock { running in
-            do { try checkHome(directory) } catch { throw AntigravityCLIError.signInExpired }
             do { try process.run() } catch { throw AntigravityCLIError.cliMissing }
             running[directory, default: []].append(process)
         }
@@ -339,10 +440,10 @@ struct AntigravityCLI: AntigravityCLIRunner {
             try Self.drain(output.fileHandleForReading, into: &stdout)
             try Self.drain(errors.fileHandleForReading, into: &stderr)
             if exited { break }
-            if let pastedCode, !sentCode, let url = try AntigravityLogin.authorizationURL(in: stdout) {
+            if let pastedCode, let input, !sentCode, let url = try AntigravityLogin.authorizationURL(in: stdout) {
                 await prompt(url)
-                let code = try await Self.waitForCode(pastedCode, process: process, deadline: deadline)
-                try Self.writeAll(Data((code + "\n").utf8), to: input.fileHandleForWriting, deadline: deadline)
+                let code = try await Self.waitForCode(pastedCode, probe: ProcessProbe(process), deadline: deadline)
+                try await Self.writeAll(Data((code + "\n").utf8), to: input.fileHandleForWriting, deadline: deadline)
                 do { try input.fileHandleForWriting.close() } catch { throw AntigravityCLIError.failed }
                 sentCode = true
             }
@@ -362,7 +463,14 @@ struct AntigravityCLI: AntigravityCLIRunner {
     private static func stop(_ process: Process) {
         guard process.isRunning else { return }
         let pid = process.processIdentifier
-        guard kill(pid, SIGKILL) == 0 else { return }
+        // Guard against pid <= 0 so kill() can never signal MyUsage's own process group or all user processes.
+        guard pid > 0 else { return }
+        let pgid = getpgid(pid)
+        if pgid == pid {
+            _ = kill(-pgid, SIGKILL)
+        } else {
+            guard kill(pid, SIGKILL) == 0 else { return }
+        }
         // Process.waitUntilExit can stall a worker run loop; waitid(WNOWAIT) waits for exit and leaves reaping to Foundation.
         var info = siginfo_t()
         while waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) == -1 && errno == EINTR {}
@@ -379,29 +487,30 @@ struct AntigravityCLI: AntigravityCLIRunner {
         }
     }
 
-    /// Writes the full payload to a non-blocking stdin pipe before `deadline`, handling partial writes and `EAGAIN`.
-    private static func writeAll(_ payload: Data, to handle: FileHandle, deadline: ContinuousClock.Instant) throws {
+    /// Writes the full payload to a non-blocking stdin pipe before `deadline`, suspending cleanly on `EAGAIN`.
+    private static func writeAll(_ payload: Data, to handle: FileHandle, deadline: ContinuousClock.Instant) async throws {
         var offset = 0
-        try payload.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            while offset < payload.count {
-                guard ContinuousClock.now < deadline else { throw AntigravityCLIError.timedOut }
-                let written = write(handle.fileDescriptor, base.advanced(by: offset), payload.count - offset)
-                if written > 0 {
-                    offset += written
-                } else if written < 0 && errno == EINTR {
-                    continue
-                } else if written < 0 && errno == EAGAIN {
-                    usleep(10_000)
-                } else {
-                    throw AntigravityCLIError.failed
-                }
+        while offset < payload.count {
+            if Task.isCancelled { throw AntigravityCLIError.cancelled }
+            guard ContinuousClock.now < deadline else { throw AntigravityCLIError.timedOut }
+            let written: Int = payload.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return 0 }
+                return write(handle.fileDescriptor, base.advanced(by: offset), payload.count - offset)
+            }
+            if written > 0 {
+                offset += written
+            } else if written < 0 && errno == EINTR {
+                continue
+            } else if written < 0 && errno == EAGAIN {
+                do { try await Task.sleep(for: .milliseconds(10)) } catch { throw AntigravityCLIError.cancelled }
+            } else {
+                throw AntigravityCLIError.failed
             }
         }
     }
 
     private static func waitForCode(
-        _ input: AsyncStream<String>, process: Process, deadline: ContinuousClock.Instant
+        _ input: AsyncStream<String>, probe: ProcessProbe, deadline: ContinuousClock.Instant
     ) async throws -> String {
         try await withThrowingTaskGroup(of: String.self) { tasks in
             defer { tasks.cancelAll() }
@@ -416,7 +525,7 @@ struct AntigravityCLI: AntigravityCLIRunner {
                 return code
             }
             tasks.addTask {
-                while process.isRunning {
+                while probe.isRunning {
                     guard ContinuousClock.now < deadline else { throw AntigravityCLIError.timedOut }
                     do { try await Task.sleep(for: .milliseconds(200)) } catch { throw AntigravityCLIError.cancelled }
                 }
@@ -438,5 +547,6 @@ struct DisabledAntigravityCLI: AntigravityCLIRunner {
     func signIn(profile: UUID, prompt: @escaping @Sendable (URL) async -> Void,
                 pastedCode: AsyncStream<String>) async throws -> Data { throw AntigravityCLIError.cliMissing }
     func usage(profile: UUID) async throws -> Data { throw AntigravityCLIError.cliMissing }
-    func recoverInterruptedSignIns(activeProfileID: UUID?) {}
+    @discardableResult
+    func recoverInterruptedSignIns(activeProfileID: UUID?, retiredProfileIDs: [UUID], skipPruning: Bool) -> [UUID] { [] }
 }

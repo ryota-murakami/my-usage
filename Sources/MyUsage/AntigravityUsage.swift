@@ -12,6 +12,11 @@ struct AntigravityProfile: Codable, Equatable, Sendable {
     static func load(from defaults: UserDefaults) -> AntigravityProfile? {
         defaults.data(forKey: AntigravityQuota.profileKey).flatMap { try? JSONDecoder().decode(Self.self, from: $0) }
     }
+
+    /// True when preferences contain an entry under ``AntigravityQuota/profileKey`` that failed to decode.
+    static func hasCorruptProfile(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: AntigravityQuota.profileKey) != nil && load(from: defaults) == nil
+    }
 }
 
 /// Validates the Google OAuth URL, logged-in email and pasted callback code/URL exchanged with `agy acp --login`.
@@ -250,9 +255,11 @@ enum AntigravityUsage {
 
         private static func resetDate(_ text: String) throws -> Date? {
             let timestamp = #/([0-9]{4})-([0-9]{2})-([0-9]{2})T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])/#
+            var gregorian = Calendar(identifier: .gregorian)
+            gregorian.timeZone = TimeZone(secondsFromGMT: 0)!
             guard let match = text.wholeMatch(of: timestamp),
                   DateComponents(year: Int(match.1), month: Int(match.2), day: Int(match.3))
-                    .isValidDate(in: Calendar(identifier: .gregorian)),
+                    .isValidDate(in: gregorian),
                   let date = Quota.timestamp(text) else {
                 throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "invalid reset_time"))
             }
@@ -276,18 +283,23 @@ enum AntigravityUsage {
 actor AntigravityQuota: QuotaSource {
     /// Preference key holding the active ``AntigravityProfile`` JSON.
     static let profileKey = "antigravity-profile-v1"
-    /// Preference key holding the last cards and any refresh problem.
-    static let readingKey = "antigravity-reading-v1"
-    /// Preference key written by 1.9.0 (hub-server reader), cleared on CLI connect or disconnect.
+    /// Preference key holding the last CLI cards bound to their owning profile UUID (distinct from v1.9.0's hub cache).
+    static let readingKey = "antigravity-cli-reading-v1"
+    /// Preference key tracking retired or failed-cleanup profile UUIDs until deletion succeeds.
+    static let retiredProfilesKey = "antigravity-retired-profiles-v1"
+    /// Preference keys written by 1.9.0 (hub-server reader), cleared on CLI connect or disconnect.
     static let legacyConnectedKey = "antigravity-connected-v1"
+    static let legacyReadingKey = "antigravity-reading-v1"
 
     private struct StoredReading: Codable, Equatable {
+        var profileID: UUID
         var cards: [QuotaCard] = []
         var problem: QuotaProblem?
     }
 
     private let defaults: UserDefaults
     private let cli: AntigravityCLIRunner
+    private let clock: @Sendable () -> Date
     /// Incremented on Disconnect so an in-flight connect or refresh drops its result.
     private var generation = 0
 
@@ -296,24 +308,36 @@ actor AntigravityQuota: QuotaSource {
     /// - Parameters:
     ///   - defaults: Preferences holding the profile metadata and last reading.
     ///   - cli: Official `agy` CLI runner (or ``DisabledAntigravityCLI`` in dev runs).
-    init(defaults: UserDefaults, cli: AntigravityCLIRunner) {
+    ///   - clock: Supplies the post-fetch timestamp for newly decoded cards; defaults to ``Date/init()``.
+    init(defaults: UserDefaults, cli: AntigravityCLIRunner, clock: @escaping @Sendable () -> Date = { Date() }) {
         self.defaults = defaults
         self.cli = cli
+        self.clock = clock
+    }
+
+    /// Runs startup recovery for abandoned pending profiles and previously retired profile directories.
+    static func recoverInterruptedSignIns(defaults: UserDefaults, cli: AntigravityCLIRunner) {
+        let active = AntigravityProfile.load(from: defaults)?.id
+        let skipPruning = AntigravityProfile.hasCorruptProfile(in: defaults)
+        let retired = loadRetiredProfiles(from: defaults)
+        let remaining = cli.recoverInterruptedSignIns(
+            activeProfileID: active, retiredProfileIDs: retired, skipPruning: skipPruning
+        )
+        saveRetiredProfiles(remaining, to: defaults)
     }
 
     func snapshot() async -> ProviderSnapshot { current() }
 
-    /// Fallback for non-interactive callers: immediately cancels without creating an orphan profile.
+    /// Non-interactive fallback: immediately returns the current snapshot without touching disk or launching `agy`.
     func connect(now: Date) async -> ProviderOutcome {
-        let empty = AsyncStream<String> { $0.finish() }
-        return await connectInteractive(now: now, prompt: { _ in }, pastedCode: empty)
+        ProviderOutcome(snapshot: current())
     }
 
     /// Runs OpenUsage's interactive `agy acp --login --disable-telemetry` + `agy usage --json` flow in a fresh
     /// isolated profile directory.
     ///
     /// Persists the replacement profile and cards before retiring an earlier profile so a crash never loses both
-    /// sign-ins; launch recovery prunes any leftover directory not matching ``profileKey``.
+    /// sign-ins; retired or failed-cleanup UUIDs are tracked until deletion succeeds.
     func connectInteractive(
         now: Date,
         prompt: @escaping @Sendable (URL) async -> Void,
@@ -329,30 +353,37 @@ actor AntigravityQuota: QuotaSource {
             let loginOutput = try await cli.signIn(profile: candidateID, prompt: prompt, pastedCode: pastedCode)
             let email = AntigravityLogin.email(in: loginOutput)
             let usageData = try await cli.usage(profile: candidateID)
+            let fetchedAt = max(now, clock())
             guard generation == started, !Task.isCancelled else {
-                try? cli.remove(profile: candidateID)
+                removeOrTrackRetired(candidateID)
                 return ProviderOutcome(snapshot: current())
             }
             guard let groups = AntigravityUsage.groups(from: usageData) else {
-                try? cli.remove(profile: candidateID)
+                removeOrTrackRetired(candidateID)
                 let problem = QuotaProblem.formatChanged(rule: ProviderRule.antigravityResponse.rawValue)
                 let result = ConnectResult.problem(problem)
                 return ProviderOutcome(snapshot: current(), events: [result.event], result: result)
             }
             let previous = storedProfile()
-            // Persist the new profile and cards first so launch recovery always has one durable usable profile.
+            // Persist the new profile, cards, and any retired predecessor before attempting directory cleanup.
             save(profile: AntigravityProfile(id: candidateID, email: email))
-            save(reading: StoredReading(cards: groups.map { AntigravityUsage.card($0, now: now) }, problem: nil))
+            save(reading: StoredReading(profileID: candidateID,
+                                        cards: groups.map { AntigravityUsage.card($0, now: fetchedAt) },
+                                        problem: nil))
+            if let previous, previous.id != candidateID {
+                trackRetired(previous.id)
+            }
             defaults.removeObject(forKey: Self.legacyConnectedKey)
+            defaults.removeObject(forKey: Self.legacyReadingKey)
+            defaults.synchronize()
             try? cli.accept(candidateID)
             if let previous, previous.id != candidateID {
-                // Best-effort immediate cleanup; if it fails now, launch recovery deletes any UUID != activeProfileID.
-                try? cli.remove(profile: previous.id)
+                removeOrTrackRetired(previous.id)
             }
             return ProviderOutcome(snapshot: current(), events: [ProviderEvent(account: nil, code: .ready, detail: nil)],
                                    result: .connected)
         } catch let error as AntigravityCLIError {
-            if created { try? cli.remove(profile: candidateID) }
+            if created { removeOrTrackRetired(candidateID) }
             if error == .cancelled || generation != started {
                 return ProviderOutcome(snapshot: current())
             }
@@ -360,7 +391,7 @@ actor AntigravityQuota: QuotaSource {
             let result = ConnectResult.problem(problem)
             return ProviderOutcome(snapshot: current(), events: [result.event], result: result)
         } catch {
-            if created { try? cli.remove(profile: candidateID) }
+            if created { removeOrTrackRetired(candidateID) }
             if Task.isCancelled || generation != started {
                 return ProviderOutcome(snapshot: current())
             }
@@ -400,10 +431,12 @@ actor AntigravityQuota: QuotaSource {
             problem = .unavailable(status: AntigravityUsage.cliFailed)
         }
         guard generation == started else { return ProviderOutcome(snapshot: current()) }
-        var stored = storedReading()
+        var stored = storedReading(for: profile.id)
         let event: ProviderEvent
         if let groups {
-            stored = StoredReading(cards: groups.map { AntigravityUsage.card($0, now: now) }, problem: nil)
+            stored = StoredReading(profileID: profile.id,
+                                   cards: groups.map { AntigravityUsage.card($0, now: now) },
+                                   problem: nil)
             event = ProviderEvent(account: nil, code: .ready, detail: nil)
         } else if let problem {
             // Keep the last cards visible and dimmed with the refresh problem.
@@ -416,11 +449,17 @@ actor AntigravityQuota: QuotaSource {
         return ProviderOutcome(snapshot: current(), events: [event])
     }
 
-    /// Stops any active subprocess, removes the isolated CLI profile folder, and forgets stored preferences.
-    ///
-    /// Deletes the folder before clearing preferences so a failed folder removal leaves Disconnect available.
+    /// Stops any active subprocess, removes the isolated CLI profile folder plus any leftover retired folders,
+    /// and forgets stored preferences only once every folder deletion succeeds.
     func remove(_ id: String) async -> RemovalOutcome {
         generation += 1
+        var remainingRetired: [UUID] = []
+        for retiredID in Self.loadRetiredProfiles(from: defaults) {
+            if (try? cli.remove(profile: retiredID)) == nil {
+                remainingRetired.append(retiredID)
+            }
+        }
+        Self.saveRetiredProfiles(remainingRetired, to: defaults)
         if let profile = storedProfile() {
             do {
                 try cli.remove(profile: profile.id)
@@ -431,9 +470,17 @@ actor AntigravityQuota: QuotaSource {
                 )
             }
         }
+        guard remainingRetired.isEmpty else {
+            return RemovalOutcome(
+                snapshot: current(),
+                kept: ProviderEvent(account: nil, code: .unexpected, detail: "error=antigravity:profile_remove")
+            )
+        }
         defaults.removeObject(forKey: Self.profileKey)
         defaults.removeObject(forKey: Self.readingKey)
+        defaults.removeObject(forKey: Self.retiredProfilesKey)
         defaults.removeObject(forKey: Self.legacyConnectedKey)
+        defaults.removeObject(forKey: Self.legacyReadingKey)
         return RemovalOutcome(snapshot: current())
     }
 
@@ -460,17 +507,52 @@ actor AntigravityQuota: QuotaSource {
         if let data = try? JSONEncoder().encode(profile) { defaults.set(data, forKey: Self.profileKey) }
     }
 
-    private func storedReading() -> StoredReading {
-        defaults.data(forKey: Self.readingKey).flatMap { try? JSONDecoder().decode(StoredReading.self, from: $0) } ?? StoredReading()
+    private func storedReading(for profileID: UUID) -> StoredReading {
+        guard let data = defaults.data(forKey: Self.readingKey),
+              let decoded = try? JSONDecoder().decode(StoredReading.self, from: data),
+              decoded.profileID == profileID else {
+            return StoredReading(profileID: profileID)
+        }
+        return decoded
     }
 
     private func save(reading: StoredReading) {
         if let data = try? JSONEncoder().encode(reading) { defaults.set(data, forKey: Self.readingKey) }
     }
 
+    private func trackRetired(_ id: UUID) {
+        var list = Self.loadRetiredProfiles(from: defaults)
+        if !list.contains(id) {
+            list.append(id)
+            Self.saveRetiredProfiles(list, to: defaults)
+        }
+    }
+
+    private func removeOrTrackRetired(_ id: UUID) {
+        if (try? cli.remove(profile: id)) != nil {
+            var list = Self.loadRetiredProfiles(from: defaults)
+            list.removeAll { $0 == id }
+            Self.saveRetiredProfiles(list, to: defaults)
+        } else {
+            trackRetired(id)
+        }
+    }
+
+    private static func loadRetiredProfiles(from defaults: UserDefaults) -> [UUID] {
+        (defaults.stringArray(forKey: retiredProfilesKey) ?? []).compactMap(UUID.init(uuidString:))
+    }
+
+    private static func saveRetiredProfiles(_ ids: [UUID], to defaults: UserDefaults) {
+        if ids.isEmpty {
+            defaults.removeObject(forKey: retiredProfilesKey)
+        } else {
+            defaults.set(ids.map(\.uuidString), forKey: retiredProfilesKey)
+        }
+    }
+
     private func current() -> ProviderSnapshot {
-        guard storedProfile() != nil else { return ProviderSnapshot() }
-        let reading = storedReading()
+        guard let profile = storedProfile() else { return ProviderSnapshot() }
+        let reading = storedReading(for: profile.id)
         var problems: [String: QuotaProblem] = [:]
         if let problem = reading.problem { for card in reading.cards { problems[card.id] = problem } }
         return ProviderSnapshot(cards: reading.cards, problems: problems, connected: true)

@@ -107,8 +107,10 @@ private final class FakeAntigravityCLI: AntigravityCLIRunner, @unchecked Sendabl
         return try result.get()
     }
 
-    func recoverInterruptedSignIns(activeProfileID: UUID?) {
+    @discardableResult
+    func recoverInterruptedSignIns(activeProfileID: UUID?, retiredProfileIDs: [UUID], skipPruning: Bool) -> [UUID] {
         lock.withLock { calls.append("recover") }
+        return []
     }
 }
 
@@ -370,7 +372,7 @@ final class AntigravityQuotaTests: XCTestCase {
         let defaults = freshAntigravityDefaults()
         defaults.set(true, forKey: AntigravityQuota.legacyConnectedKey)
         let cli = FakeAntigravityCLI()
-        let quota = AntigravityQuota(defaults: defaults, cli: cli)
+        let quota = AntigravityQuota(defaults: defaults, cli: cli, clock: { self.now })
         let promptedURLs = URLRecorder()
 
         // Act
@@ -398,7 +400,7 @@ final class AntigravityQuotaTests: XCTestCase {
         // Arrange
         let defaults = freshAntigravityDefaults()
         let cli = FakeAntigravityCLI()
-        let quota = AntigravityQuota(defaults: defaults, cli: cli)
+        let quota = AntigravityQuota(defaults: defaults, cli: cli, clock: { self.now })
         _ = await quota.connectInteractive(now: now, prompt: { _ in }, pastedCode: stream(emitting: "code-1"))
         let callsAfterConnect = cli.calls.count
 
@@ -426,7 +428,7 @@ final class AntigravityQuotaTests: XCTestCase {
         // Arrange
         let defaults = freshAntigravityDefaults()
         let cli = FakeAntigravityCLI()
-        let quota = AntigravityQuota(defaults: defaults, cli: cli)
+        let quota = AntigravityQuota(defaults: defaults, cli: cli, clock: { self.now })
         _ = await quota.connectInteractive(now: now, prompt: { _ in }, pastedCode: stream(emitting: "code-1"))
         let firstProfile = try XCTUnwrap(AntigravityProfile.load(from: defaults))
         cli.removeErrorForProfile = firstProfile.id
@@ -519,6 +521,57 @@ final class AntigravityQuotaTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(snapshot, ProviderSnapshot())
+    }
+
+    // Value: protects=failed retirement tracks the old UUID so Disconnect retries deleting it and refuses to clear
+    //   preferences until deletion succeeds, while post-login cards stamp the fetch completion clock (review fixes);
+    //   fails_when=retired folders leak or card timestamps lag by browser login time; why_new=pre-landing review;
+    //   seam=FakeAntigravityCLI; no_claim=real disk errors
+    func testFailedRetirementIsRetriedOnDisconnectAndCardsStampPostFetchTime() async throws {
+        // Arrange
+        let defaults = freshAntigravityDefaults()
+        let cli = FakeAntigravityCLI()
+        let clock = ManualClock(now)
+        let quota = AntigravityQuota(defaults: defaults, cli: cli, clock: { clock.now })
+        _ = await quota.connectInteractive(now: now, prompt: { _ in }, pastedCode: stream(emitting: "code-1"))
+        let firstID = try XCTUnwrap(AntigravityProfile.load(from: defaults)?.id)
+        cli.removeErrorForProfile = firstID
+        clock.advance(420) // 7 minutes spent in browser OAuth
+
+        // Act
+        let reconnected = await quota.connectInteractive(now: now, prompt: { _ in }, pastedCode: stream(emitting: "code-2"))
+        let keptDisconnect = await quota.remove("antigravity")
+        cli.removeErrorForProfile = nil
+        let cleanDisconnect = await quota.remove("antigravity")
+
+        // Assert: newly fetched cards carry the post-fetch timestamp (now + 420), not pre-login now.
+        XCTAssertEqual(reconnected.snapshot.cards.first?.retrieved, now.addingTimeInterval(420))
+        XCTAssertNotNil(keptDisconnect.kept)
+        XCTAssertFalse(cleanDisconnect.snapshot.connected)
+        XCTAssertNil(cleanDisconnect.kept)
+        XCTAssertTrue(cli.removedProfiles.contains(firstID))
+    }
+
+    // Value: protects=non-interactive connect fallback does not touch disk or run agy, and cached readings with a
+    //   mismatched profile UUID or legacy v1.9.0 key are never paired with a CLI profile (review fixes);
+    //   fails_when=downgrade/re-upgrade pairs desktop cards with a CLI profile or connect(now:) spawns agy;
+    //   why_new=pre-landing review; seam=FakeAntigravityCLI; no_claim=none
+    func testNonInteractiveConnectIsNoOpAndMismatchedReadingIsIgnored() async throws {
+        // Arrange
+        let defaults = freshAntigravityDefaults()
+        let cli = FakeAntigravityCLI()
+        let quota = AntigravityQuota(defaults: defaults, cli: cli)
+        let profile = AntigravityProfile(id: UUID(), email: "a@example.invalid")
+        defaults.set(try JSONEncoder().encode(profile), forKey: AntigravityQuota.profileKey)
+        defaults.set(Data(#"{"cards":[],"problem":null}"#.utf8), forKey: AntigravityQuota.legacyReadingKey)
+
+        // Act
+        let fallback = await quota.connect(now: now)
+
+        // Assert
+        XCTAssertEqual(cli.calls, [])
+        XCTAssertTrue(fallback.snapshot.connected)
+        XCTAssertEqual(fallback.snapshot.cards, [])
     }
 }
 

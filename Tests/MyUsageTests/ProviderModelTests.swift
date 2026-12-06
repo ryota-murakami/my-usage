@@ -1422,6 +1422,31 @@ private final class DiagnosticSink {
         XCTAssertEqual(opened, [AntigravityUsage.text.signInURL])
     }
 
+    // Value: protects=Cancel racing a committed interactive sign-in reconciles the UI snapshot so saved credentials
+    //   remain visible and removable in the … menu (review fixes: Native #3, Codex #6); fails_when=UI shows
+    //   disconnected while credentials were already persisted on disk; why_new=pre-landing review;
+    //   seam=ControlledSource; no_claim=real disk persistence
+    func testCancelRacingACommittedInteractiveSignInReconcilesPersistedCards() async {
+        // Arrange
+        let source = ControlledSource(ProviderSnapshot(), supportsInteractiveCodeSignIn: true)
+        let model = ProviderModel(source: source, text: AntigravityUsage.text, openInChrome: { _ in .opened },
+                                  openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in })
+        await model.restore().value
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+
+        // Act: simulate the sign-in committing right as Cancel fires (source returns connected snapshot).
+        source.finishConnect(ProviderOutcome(snapshot: connected(["antigravity:gemini"]), result: .connected))
+        model.cancelInteractiveSignIn()
+        await press.value
+
+        // Assert
+        XCTAssertFalse(model.interactiveSignInActive)
+        XCTAssertTrue(model.connected)
+        XCTAssertEqual(model.cards.map(\.id), ["antigravity:gemini"])
+        XCTAssertEqual(model.removals.map(\.title), ["Disconnect Antigravity"])
+    }
+
     /// Lays the popover out off screen and returns the height it settles at.
     ///
     /// It is not `async`: SwiftUI measures the sections over a few turns of the run loop, and the run loop can
