@@ -342,17 +342,19 @@ import XCTest
 
         // Act: Antigravity under the Console and Muse, with numbers, CLI missing, interactive OAuth paste, and Argon Weekly.
         let withAntigravity = await makeHubWithAntigravity(console: consoleCards, muse: museCard, antigravity: antigravityCards)
+        withAntigravity.visibleHeight = nil
         try snapshot(ready, hub: withAntigravity, named: "35-providers-with-antigravity", in: folder)
         let missingCLI = await makeHubWithAntigravity(console: consoleCards, muse: museCard, antigravity: antigravityCards,
                                                       antigravityProblem: .unavailable(status: AntigravityUsage.cliMissing))
+        missingCLI.visibleHeight = nil
         try snapshot(ready, hub: missingCLI, named: "36-antigravity-cli-missing", in: folder)
 
-        // Interactive OAuth code-paste panel (Light & Dark) for design review.
+        // Interactive OAuth code-paste panel (Light & Dark) for design review, uncapped so the full section is visible.
         let (baseForAuth, _, _) = await makeHub(console: [], muse: museCard)
         let authSource = ControlledSource(ProviderSnapshot(), supportsInteractiveCodeSignIn: true)
         let authProvider = await makeProvider(AntigravityUsage.text, authSource)
         let authHub = ProviderHub(models: baseForAuth.models + [authProvider])
-        authHub.visibleHeight = 1_116
+        authHub.visibleHeight = nil
         _ = authProvider.connect()
         while authSource.pendingConnects == 0 { await Task.yield() }
         await authSource.emitInteractiveAuthURL(
@@ -364,6 +366,7 @@ import XCTest
         authProvider.cancelInteractiveSignIn()
 
         let withArgon = await makeHubWithAntigravity(console: [], muse: museCard, antigravity: antigravityCardsWithArgon)
+        withArgon.visibleHeight = nil
         try snapshot(ready, hub: withArgon, named: "39-antigravity-with-argon-weekly", in: folder)
 
         // CodeRabbit week with trailing zero-review days (Nov 30 – Dec 7, reviews only on Nov 30 & Dec 1).

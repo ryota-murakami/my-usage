@@ -1335,6 +1335,7 @@ private final class DiagnosticSink {
         model.copyInteractiveAuthURL()
         let activeAfterReopen = model.interactiveSignInActive
         let urlAfterReopen = model.interactiveAuthURL
+        let busyWhileWaitingForPaste = model.busy
 
         // Invalid multi-line paste shows inline error without completing stream.
         model.interactiveCodeInput = "line1\nline2"
@@ -1344,6 +1345,7 @@ private final class DiagnosticSink {
         // Valid callback link submits and completes sign-in.
         model.interactiveCodeInput = "  https://antigravity.google/oauth-callback?code=ok  "
         model.submitInteractiveCode()
+        let busyWhileSubmitting = model.busy
         await settle { source.receivedInteractiveCodes == ["https://antigravity.google/oauth-callback?code=ok"] }
         source.finishConnect(ProviderOutcome(snapshot: connected(["antigravity:gemini"]), result: .connected))
         await press.value
@@ -1351,6 +1353,8 @@ private final class DiagnosticSink {
         // Assert
         XCTAssertTrue(activeAfterReopen)
         XCTAssertEqual(urlAfterReopen, authURL)
+        XCTAssertFalse(busyWhileWaitingForPaste)
+        XCTAssertTrue(busyWhileSubmitting)
         XCTAssertEqual(opened, [authURL])
         XCTAssertEqual(copied, [authURL.absoluteString])
         XCTAssertEqual(errorOnMultiline, "Paste a single-line code or callback link.")

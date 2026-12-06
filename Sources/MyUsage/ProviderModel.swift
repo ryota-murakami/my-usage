@@ -446,6 +446,8 @@ enum ProviderOffer: Equatable {
                     await MainActor.run { [weak self] in
                         guard let self, self.interactiveGeneration == attempt, self.interactiveSignInActive else { return }
                         self.interactiveAuthURL = url
+                        // Waiting for the user to sign in and paste the code is idle, not a live refresh.
+                        self.busy = false
                     }
                 },
                 pastedCode: stream
@@ -475,6 +477,7 @@ enum ProviderOffer: Equatable {
         }
         interactiveCodeError = ""
         submittingInteractiveCode = true
+        busy = true
         interactiveCodeContinuation = nil
         continuation.yield(validated)
         continuation.finish()
