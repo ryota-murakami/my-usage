@@ -174,15 +174,29 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
     private var stored: ProviderSnapshot
     private var refreshWaiters: [CheckedContinuation<ProviderOutcome, Never>] = []
     private var connectWaiters: [CheckedContinuation<ProviderOutcome, Never>] = []
+    private var interactivePrompts: [@Sendable (URL) async -> Void] = []
+    private var interactiveCodes: [String] = []
+    private var cancelledCount = 0
     private var log: [String] = []
     private var keptSignIn: ProviderEvent?
     private var currentStamp: String?
+    private let interactiveSignIn: Bool
 
-    init(_ stored: ProviderSnapshot = ProviderSnapshot()) { self.stored = stored }
+    init(_ stored: ProviderSnapshot = ProviderSnapshot(), supportsInteractiveCodeSignIn: Bool = false) {
+        self.stored = stored
+        self.interactiveSignIn = supportsInteractiveCodeSignIn
+    }
 
-    /// Every call so far, in order: `refresh:<trigger>`, `connect`, `remove:<id>`, `snapshot`. A token read is left
-    /// out: every press takes one, and it reads no cookie.
+    nonisolated var supportsInteractiveCodeSignIn: Bool { interactiveSignIn }
+
+    /// Every call so far, in order: `refresh:<trigger>`, `connect`, `connectInteractive`, `remove:<id>`, `snapshot`.
     var calls: [String] { lock.withLock { log } }
+
+    /// Codes yielded to `connectInteractive(now:prompt:pastedCode:)` so far.
+    var receivedInteractiveCodes: [String] { lock.withLock { interactiveCodes } }
+
+    /// How many `connectInteractive` or `refresh` calls observed task cancellation.
+    var cancellations: Int { lock.withLock { cancelledCount } }
 
     /// Sets the token ``signInStamp()`` returns, so a test can act as Chrome writing its cookie files while the
     /// model waits for a sign-in.
@@ -208,12 +222,56 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
         }
     }
 
-    func refresh(_ trigger: ReadTrigger, now: Date) async -> ProviderOutcome {
-        await withCheckedContinuation { continuation in
-            lock.withLock {
-                log.append("refresh:\(trigger.rawValue)")
-                refreshWaiters.append(continuation)
+    func connectInteractive(
+        now: Date,
+        prompt: @escaping @Sendable (URL) async -> Void,
+        pastedCode: AsyncStream<String>
+    ) async -> ProviderOutcome {
+        let reader = Task {
+            for await code in pastedCode {
+                lock.withLock { interactiveCodes.append(code) }
             }
+        }
+        defer { reader.cancel() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.withLock {
+                    log.append("connectInteractive")
+                    interactivePrompts.append(prompt)
+                    connectWaiters.append(continuation)
+                }
+            }
+        } onCancel: {
+            let waiter = lock.withLock { () -> CheckedContinuation<ProviderOutcome, Never>? in
+                cancelledCount += 1
+                guard !connectWaiters.isEmpty else { return nil }
+                return connectWaiters.removeFirst()
+            }
+            waiter?.resume(returning: ProviderOutcome(snapshot: lock.withLock { stored }))
+        }
+    }
+
+    /// Emits an OAuth URL to the oldest waiting `connectInteractive` call.
+    func emitInteractiveAuthURL(_ url: URL) async {
+        let prompt = lock.withLock { interactivePrompts.first }
+        await prompt?(url)
+    }
+
+    func refresh(_ trigger: ReadTrigger, now: Date) async -> ProviderOutcome {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.withLock {
+                    log.append("refresh:\(trigger.rawValue)")
+                    refreshWaiters.append(continuation)
+                }
+            }
+        } onCancel: {
+            let waiter = lock.withLock { () -> CheckedContinuation<ProviderOutcome, Never>? in
+                cancelledCount += 1
+                guard !refreshWaiters.isEmpty else { return nil }
+                return refreshWaiters.removeFirst()
+            }
+            waiter?.resume(returning: ProviderOutcome(snapshot: lock.withLock { stored }))
         }
     }
 

@@ -432,4 +432,149 @@ final class CodeRabbitUsageTests: XCTestCase {
         XCTAssertEqual(reading.activity.days[3], UsageDay(date: "2026-11-24", within: 0, limited: 0, credits: 0))
         XCTAssertTrue(reading.activity.isValid)
     }
+
+    // MARK: Zero-review days across full window (#59)
+
+    /// Rewrites top-level fields of a history fixture in the same tRPC envelope.
+    private func historyData(_ name: String, changing change: (inout [String: Any]) -> Void) throws -> Data {
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: try fixture(name)) as? [String: Any])
+        var result = try XCTUnwrap(root["result"] as? [String: Any])
+        var data = try XCTUnwrap(result["data"] as? [String: Any])
+        change(&data)
+        result["data"] = data
+        root["result"] = result
+        return try JSONSerialization.data(withJSONObject: root)
+    }
+
+    // Value: protects=trailing days with zero reviews after the last active day still appear on the chart across the
+    //   declared window (Nov 30 – Dec 7 with activity only on Nov 30 & Dec 1 -> 8 bars); fails_when=the chart
+    //   truncates at the last active day; why_new=user-reported CodeRabbit bug (#59); seam=none; no_claim=live API
+    func testTrailingZeroReviewDaysAppearAcrossTheFullWindow() throws {
+        // Arrange: matches the real Nov 30 – Dec 7, 2026 Asia/Tokyo window with reviews only on Nov 30 and Dec 1.
+        let body = try historyData("history_open_ended") { data in
+            data["windowStart"] = "2026-11-29T15:16:00.000Z"
+            data["windowEnd"] = "2026-12-06T15:16:00.000Z"
+            data["bucketTimeZone"] = "Asia/Tokyo"
+            data["days"] = [
+                ["day": "2026-11-30", "total_decisions": 22, "within_capacity_decisions": 8,
+                 "blocked_decisions": 14, "credit_continuations": 0, "fail_open_decisions": 0],
+                ["day": "2026-12-01", "total_decisions": 24, "within_capacity_decisions": 7,
+                 "blocked_decisions": 17, "credit_continuations": 0, "fail_open_decisions": 0]
+            ]
+            data["events"] = [
+                ["created_at": "2026-12-01T11:12:00.000Z", "bucket_label": "60+",
+                 "reviews_per_hour": 1, "rolling_seven_day_attempts": 84]
+            ]
+            data["transitions"] = []
+        }
+
+        // Act
+        let reading = try CodeRabbitUsage.reading(from: body, locale: enUS)
+
+        // Assert
+        XCTAssertEqual(reading.activity.days.map(\.date), [
+            "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03",
+            "2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07"
+        ])
+        XCTAssertEqual(reading.activity.days.map(\.total), [22, 24, 0, 0, 0, 0, 0, 0])
+        XCTAssertTrue(reading.activity.isValid)
+    }
+
+    // Value: protects=leading zero-review days before the first active day also appear on the chart;
+    //   fails_when=days before days.first are dropped; why_new=window-wide zero-day fill (#59); seam=none; no_claim=none
+    func testLeadingZeroReviewDaysAppearBeforeTheFirstActiveDay() throws {
+        // Arrange: only the last day of the window has reviews.
+        let body = try history("history_bounded") { days in
+            days = Array(days.suffix(1))
+        }
+
+        // Act
+        let reading = try CodeRabbitUsage.reading(from: body, locale: enUS)
+
+        // Assert
+        XCTAssertEqual(reading.activity.days.map(\.date), [
+            "2026-11-21", "2026-11-22", "2026-11-23", "2026-11-24",
+            "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-28"
+        ])
+        XCTAssertEqual(reading.activity.days.map(\.total), [0, 0, 0, 0, 0, 0, 0, 10])
+    }
+
+    // Value: protects=an empty server days array in a quiet week renders all zero-count days across the window and
+    //   keeps refill as .noActivity; fails_when=empty days throws activity format error; why_new=empty days (#59);
+    //   seam=none; no_claim=none
+    func testEmptyServerDaysArrayExpandsToZeroCountDaysWithNoActivity() throws {
+        // Arrange
+        let body = try history("history_no_activity") { days in days.removeAll() }
+
+        // Act
+        let reading = try CodeRabbitUsage.reading(from: body, locale: enUS)
+
+        // Assert
+        XCTAssertEqual(reading.refill, .noActivity)
+        XCTAssertEqual(reading.activity.days.map(\.date), [
+            "2026-11-21", "2026-11-22", "2026-11-23", "2026-11-24",
+            "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-28"
+        ])
+        XCTAssertEqual(reading.activity.days.map(\.total), [0, 0, 0, 0, 0, 0, 0, 0])
+        XCTAssertTrue(reading.activity.isValid)
+    }
+
+    // Value: protects=the window expansion accepts up to 366 inclusive day buckets (matching ActivityReading.isValid)
+    //   and rejects 367 days as activity format error; fails_when=off-by-one span cap drops day 366 or accepts 367;
+    //   why_new=inclusive 366-day bound (#59); seam=none; no_claim=none
+    func testWindowExpansionAccepts366InclusiveBucketsAndRejects367() throws {
+        // Arrange: 2026-01-01 through 2027-01-01 is 366 days (span 365); through 2027-01-02 is 367 days (span 366).
+        let exactCap = try historyData("history_no_activity") { data in
+            data["windowStart"] = "2026-01-01T00:00:00.000Z"
+            data["windowEnd"] = "2027-01-01T00:00:00.000Z"
+            data["bucketTimeZone"] = "UTC"
+            data["days"] = []
+        }
+        let overCap = try historyData("history_no_activity") { data in
+            data["windowStart"] = "2026-01-01T00:00:00.000Z"
+            data["windowEnd"] = "2027-01-02T00:00:00.000Z"
+            data["bucketTimeZone"] = "UTC"
+            data["days"] = []
+        }
+
+        // Act
+        let reading = try CodeRabbitUsage.reading(from: exactCap, locale: enUS)
+
+        // Assert
+        XCTAssertEqual(reading.activity.days.count, 366)
+        XCTAssertThrowsError(try CodeRabbitUsage.reading(from: overCap, locale: enUS)) { error in
+            XCTAssertEqual(error as? CodeRabbitUsage.FormatError, CodeRabbitUsage.FormatError(rule: "activity"))
+        }
+    }
+
+    // Value: protects=reversed window timestamps and server day entries outside windowStart...windowEnd fail the
+    //   activity rule instead of fabricating bogus zero days (plan review R11 / O6); fails_when=out-of-window rows
+    //   or inverted windows pass decoding; why_new=plan review R11 (#59); seam=none; no_claim=none
+    func testReversedWindowAndOutOfWindowServerDaysFailTheActivityRule() throws {
+        // Arrange
+        let reversed = try historyData("history_no_activity") { data in
+            data["windowStart"] = "2026-11-28T09:51:12.345Z"
+            data["windowEnd"] = "2026-11-21T09:51:12.345Z"
+            data["days"] = []
+        }
+        let beforeWindow = try historyData("history_no_activity") { data in
+            data["days"] = [
+                ["day": "2026-11-20", "total_decisions": 0, "within_capacity_decisions": 0,
+                 "blocked_decisions": 0, "credit_continuations": 0, "fail_open_decisions": 0]
+            ]
+        }
+        let afterWindow = try historyData("history_no_activity") { data in
+            data["days"] = [
+                ["day": "2026-11-29", "total_decisions": 0, "within_capacity_decisions": 0,
+                 "blocked_decisions": 0, "credit_continuations": 0, "fail_open_decisions": 0]
+            ]
+        }
+
+        // Act & Assert
+        for body in [reversed, beforeWindow, afterWindow] {
+            XCTAssertThrowsError(try CodeRabbitUsage.reading(from: body, locale: enUS)) { error in
+                XCTAssertEqual(error as? CodeRabbitUsage.FormatError, CodeRabbitUsage.FormatError(rule: "activity"))
+            }
+        }
+    }
 }

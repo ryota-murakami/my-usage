@@ -48,7 +48,7 @@ enum MuseUsage {
     static let text = ProviderText(
         name: "Muse", logName: "muse", subtitle: "Weekly usage", button: "Connect Muse",
         invitation: "MyUsage can show your weekly Muse usage. It reads your muse.ai sign-in from Google Chrome when you press Connect Muse.",
-        addHint: "To add another account, sign in to it in another Chrome profile, then press Connect Muse.",
+        addHint: nil,
         signInTitle: "Sign In to Muse", signInURL: URL(string: "https://muse.ai")!,
         // A card's title is its plan; the section's own name stands for a sign-in without a card.
         removeTitle: { title in title.isEmpty || title == "Muse" ? "Disconnect Muse" : "Disconnect Muse (\(title))" },

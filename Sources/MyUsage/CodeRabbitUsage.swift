@@ -204,7 +204,8 @@ enum CodeRabbitUsage {
     /// - The current record is `events[0]`, unless there is no event or the last transition's `changed_at` is
     ///   later than its `created_at`; then it is the last transition. With neither, the refill is
     ///   ``Refill/noActivity``, or ``Refill/bandUnknown`` when a day counts a decision.
-    /// - A day missing between two days of the history is drawn as a day without reviews.
+    /// - Every calendar day in `windowStart` through `windowEnd` in `bucketTimeZone` is drawn, with zero counts
+    ///   for days the history leaves out; a day outside that window or a reversed window fails `activity`.
     /// - When there is an event, its `created_at` as a calendar date in `bucketTimeZone` must be the newest day
     ///   whose `total_decisions` is above zero (`current_record_date`), whichever record wins. A transition is never
     ///   held to this check and is dated by `changed_at`.
@@ -222,13 +223,23 @@ enum CodeRabbitUsage {
         guard let zone = TimeZone(identifier: payload.bucketTimeZone) else { throw FormatError(rule: "time_zone") }
         let windowStart = try timestamp(payload.windowStart)
         let windowEnd = try timestamp(payload.windowEnd)
+        guard windowStart <= windowEnd else { throw FormatError(rule: "activity") }
+        let windowStartDay = calendarDate(windowStart, in: zone)
+        let windowEndDay = calendarDate(windowEnd, in: zone)
 
         let days = try payload.days.map(usageDay)
         let period = "\(format(windowStart, in: zone, locale: locale)) – \(format(windowEnd, in: zone, locale: locale)) (\(payload.bucketTimeZone))"
-        guard ActivityReading(period: period, timezone: payload.bucketTimeZone, days: days).isValid else {
-            throw FormatError(rule: "activity")
+        // Validate any days the server returned before expanding the window, and reject days outside it so a
+        // stray date never fabricates months of zero activity.
+        if !days.isEmpty {
+            guard ActivityReading(period: period, timezone: payload.bucketTimeZone, days: days).isValid,
+                  days.allSatisfy({ $0.date >= windowStartDay && $0.date <= windowEndDay }) else {
+                throw FormatError(rule: "activity")
+            }
         }
-        let activity = ActivityReading(period: period, timezone: payload.bucketTimeZone, days: try withMissingDays(days))
+        let activity = ActivityReading(period: period, timezone: payload.bucketTimeZone,
+                                       days: try withMissingDays(days, from: windowStartDay, to: windowEndDay))
+        guard activity.isValid else { throw FormatError(rule: "activity") }
 
         // The event is held to the order check even when a newer transition becomes the current record.
         let newestEvent = payload.events.first
@@ -371,13 +382,20 @@ enum CodeRabbitUsage {
         return UsageDay(date: day.day, within: within, limited: day.blockedDecisions, credits: day.creditContinuations)
     }
 
-    /// Inserts a day without reviews for every calendar day that the history leaves out between two days it names.
+    /// Fills every calendar day in `startLabel...endLabel` that the history leaves out as a day without reviews.
     ///
-    /// The live shape of a missing day is unknown (#8). A gap would move every later bar to the wrong date, so the
-    /// missing day is drawn empty instead of failing the read. Called by ``reading(from:locale:)`` once the days
-    /// passed ``ActivityReading/isValid``, so their labels are real dates in increasing order.
-    /// - Throws: ``FormatError`` `activity` when the days would then pass 366.
-    private static func withMissingDays(_ days: [UsageDay]) throws -> [UsageDay] {
+    /// CodeRabbit's history omits days with zero reviews, including leading and trailing quiet days and an entirely
+    /// quiet week (`days: []`). Expanding across the declared window keeps every bar aligned to its date and shows
+    /// zero-review days on the chart. Called by ``reading(from:locale:)`` once non-empty server days passed
+    /// ``ActivityReading/isValid`` and the window bounds check.
+    ///
+    /// - Parameters:
+    ///   - days: Validated days reported by the server, all within `startLabel...endLabel`.
+    ///   - startLabel: The `YYYY-MM-DD` label of `windowStart` in `bucketTimeZone`.
+    ///   - endLabel: The `YYYY-MM-DD` label of `windowEnd` in `bucketTimeZone`.
+    /// - Returns: Contiguous daily buckets from `startLabel` through `endLabel` inclusive.
+    /// - Throws: ``FormatError`` `activity` when the window is invalid or spans more than 366 inclusive days.
+    private static func withMissingDays(_ days: [UsageDay], from startLabel: String, to endLabel: String) throws -> [UsageDay] {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "UTC")!
         func date(_ label: String) -> Date? {
@@ -385,11 +403,12 @@ enum CodeRabbitUsage {
             guard parts.count == 3 else { return nil }
             return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
         }
-        guard let first = days.first.flatMap({ date($0.date) }), let last = days.last.flatMap({ date($0.date) }) else {
-            return days
+        guard let first = date(startLabel), let last = date(endLabel), first <= last else {
+            throw FormatError(rule: "activity")
         }
         let span = calendar.dateComponents([.day], from: first, to: last).day ?? 0
-        guard span < 366 else { throw FormatError(rule: "activity") }
+        // 366 inclusive buckets (0...365) are accepted; 367 or more fail the activity rule.
+        guard span >= 0, span < 366 else { throw FormatError(rule: "activity") }
         let named = Dictionary(uniqueKeysWithValues: days.map { ($0.date, $0) })
         return (0...span).compactMap { offset in
             guard let moment = calendar.date(byAdding: .day, value: offset, to: first) else { return nil }

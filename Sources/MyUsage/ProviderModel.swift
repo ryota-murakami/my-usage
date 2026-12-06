@@ -117,6 +117,17 @@ protocol QuotaSource: Sendable {
     /// Keychain, so that ``ProviderModel`` may watch for the owner's sign-in after a press found none. `nil` means
     /// there is nothing to watch, so the model keeps the old "sign in, then press again" step.
     func signInStamp() async -> String?
+    /// Whether the provider's Connect press uses an interactive browser + pasted-code CLI login (Antigravity) rather
+    /// than reading Chrome's cookie store.
+    nonisolated var supportsInteractiveCodeSignIn: Bool { get }
+
+    /// Interactive CLI sign-in flow: opens/emits a validated browser URL via `prompt`, consumes one pasted code or
+    /// callback URL from `pastedCode`, and returns the resulting snapshot and events.
+    func connectInteractive(
+        now: Date,
+        prompt: @escaping @Sendable (URL) async -> Void,
+        pastedCode: AsyncStream<String>
+    ) async -> ProviderOutcome
 }
 
 extension QuotaSource {
@@ -128,6 +139,16 @@ extension QuotaSource {
 
     /// A source that does not read Chrome has no stamp, so by default there is nothing to watch.
     func signInStamp() async -> String? { nil }
+
+    nonisolated var supportsInteractiveCodeSignIn: Bool { false }
+
+    func connectInteractive(
+        now: Date,
+        prompt: @escaping @Sendable (URL) async -> Void,
+        pastedCode: AsyncStream<String>
+    ) async -> ProviderOutcome {
+        await connect(now: now)
+    }
 }
 
 /// The words and the address of one provider's section.
@@ -164,6 +185,11 @@ struct ProviderText: Sendable {
     /// Whether the … menu offers one item that forgets the whole provider whatever the number of its cards, for a
     /// provider whose cards are not accounts, such as Antigravity's groups of models.
     var removesWholeProvider = false
+    /// Whether launch, 30-minute timer, wake and popover-open trigger refreshes automatically. Antigravity sets this
+    /// to `false` to match OpenUsage and Google's manual-refresh guidance.
+    var refreshesAutomatically = true
+    /// Progress line shown while a Connect press is running.
+    var pressProgress = "Reading your sign-in from Chrome…"
 }
 
 /// The colour a further provider's section draws its gauges in: blue for the Claude Console, violet for Muse, as
@@ -227,6 +253,16 @@ enum ProviderOffer: Equatable {
     /// waiting line and a Cancel button in place of the provider's button, and the account appears without a second
     /// press.
     @Published private(set) var waitingForSignIn = false
+    /// True while an interactive CLI login (such as Antigravity's `agy acp --login`) is running.
+    @Published private(set) var interactiveSignInActive = false
+    /// Validated Google OAuth URL emitted by the interactive CLI login; survives popover close/reopen.
+    @Published private(set) var interactiveAuthURL: URL?
+    /// True after the owner submits a pasted code/link while the CLI finishes sign-in and fetches initial usage.
+    @Published private(set) var submittingInteractiveCode = false
+    /// Text bound to the popover's pasted code/callback URL field during interactive CLI sign-in.
+    @Published var interactiveCodeInput = ""
+    /// Inline validation error for an empty or multi-line paste; cleared on next valid submit or cancel.
+    @Published private(set) var interactiveCodeError = ""
     /// The moment countdowns are computed against: set when the popover opens and after each read.
     @Published private(set) var clock: Date
 
@@ -238,6 +274,8 @@ enum ProviderOffer: Equatable {
     private let now: () -> Date
     private let openInChrome: (URL) async -> ChromeOpening
     private let openSettings: (URL) -> Bool
+    private let openBrowserURL: (URL) -> Bool
+    private let copyToPasteboard: (String) -> Void
     private let version: String
     private let recordDiagnostic: (UsageReadDiagnostic) -> Void
     /// How often the sign-in watch reads Chrome's cookie-file token.
@@ -247,11 +285,18 @@ enum ProviderOffer: Equatable {
 
     private var task: Task<Void, Never>?
     private var press: Task<Void, Never>?
+    /// Active removal task so a subsequent connect or refresh waits for Disconnect to finish first.
+    private var removal: Task<Void, Never>?
+    private var removalGeneration = 0
     private var lastReadEnded: Date?
     /// True only while `onShowRequested` runs: the popover it reopens keeps the notice of the press.
     private var reopening = false
     /// The watch that waits for the owner's sign-in after a press found none; `nil` when none runs.
     private var signInWatch: Task<Void, Never>?
+    /// Continuation feeding the pasted OAuth code/URL to an active interactive CLI sign-in.
+    private var interactiveCodeContinuation: AsyncStream<String>.Continuation?
+    /// Counts interactive sign-ins so a cancelled login's late callbacks cannot overwrite a newer attempt.
+    private var interactiveGeneration = 0
 
     /// - Parameters:
     ///   - source: The owner of the provider's sign-ins.
@@ -259,12 +304,20 @@ enum ProviderOffer: Equatable {
     ///   - now: The clock; tests pin it.
     ///   - openInChrome: Opens a URL in Google Chrome and reports how that went.
     ///   - openSettings: Opens a pane of System Settings and says whether macOS took the request.
+    ///   - openBrowserURL: Opens an OAuth URL in the default browser; tests inject a stub.
+    ///   - copyToPasteboard: Copies a link to the pasteboard; tests inject a stub.
     ///   - version: The app version for the log line.
     ///   - recordDiagnostic: Receives one diagnostic per logged event.
     init(source: QuotaSource, text: ProviderText,
          now: @escaping () -> Date = Date.init,
          openInChrome: @escaping (URL) async -> ChromeOpening = UsageModel.openInChrome,
          openSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+         openBrowserURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+         copyToPasteboard: @escaping (String) -> Void = { text in
+             let pasteboard = NSPasteboard.general
+             pasteboard.clearContents()
+             pasteboard.setString(text, forType: .string)
+         },
          version: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
          recordDiagnostic: @escaping (UsageReadDiagnostic) -> Void = { $0.log() },
          signInPollInterval: TimeInterval = 2,
@@ -275,6 +328,8 @@ enum ProviderOffer: Equatable {
         self.now = now
         self.openInChrome = openInChrome
         self.openSettings = openSettings
+        self.openBrowserURL = openBrowserURL
+        self.copyToPasteboard = copyToPasteboard
         self.version = version
         self.recordDiagnostic = recordDiagnostic
         self.signInPollInterval = signInPollInterval
@@ -288,11 +343,18 @@ enum ProviderOffer: Equatable {
     /// section with no other card shows no such line.
     var retrieved: Date? { cards.filter { problems[$0.id] == nil }.map(\.retrieved).min() }
 
-    /// The line under the provider's button while its press runs: that it waits for a running refresh, then that
-    /// it reads the sign-in from Chrome; `nil` while no press runs. ``ProviderSection`` draws it beside a spinner.
+    /// The line under the provider's button while its press runs: that it waits for a running refresh, then the
+    /// provider's own progress text; `nil` while no press runs. ``ProviderSection`` draws it beside a spinner.
     var pressProgress: String? {
         guard pressing else { return nil }
-        return pressWaits ? "Waiting for the refresh to finish…" : "Reading your sign-in from Chrome…"
+        return pressWaits ? "Waiting for the refresh to finish…" : text.pressProgress
+    }
+
+    /// Whether the Continue button of an active interactive CLI sign-in can be pressed.
+    var canSubmitInteractiveCode: Bool {
+        interactiveCodeContinuation != nil
+            && !interactiveCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !submittingInteractiveCode
     }
 
     /// Whether the section draws the provider's own button: always before a sign-in is stored, always for a
@@ -343,7 +405,129 @@ enum ProviderOffer: Equatable {
         // A watch from a press that found no sign-in is already reading Chrome for this provider, so a re-press
         // joins it rather than starting a second read.
         if let signInWatch { return signInWatch }
+        if source.supportsInteractiveCodeSignIn { return startInteractiveSignIn() }
         return startPress(forWatch: false)
+    }
+
+    /// Starts an interactive CLI OAuth login (used by Antigravity) whose code-paste UI stays active across
+    /// transient popover closes and reopens.
+    private func startInteractiveSignIn() -> Task<Void, Never> {
+        let running = task
+        let pendingRemoval = removal
+        interactiveGeneration += 1
+        let attempt = interactiveGeneration
+        pressing = true
+        busy = true
+        pressWaits = running != nil || pendingRemoval != nil
+        interactiveSignInActive = true
+        interactiveAuthURL = nil
+        submittingInteractiveCode = false
+        interactiveCodeInput = ""
+        interactiveCodeError = ""
+        notice = ""
+        offer = nil
+
+        var captured: AsyncStream<String>.Continuation?
+        let stream = AsyncStream<String> { continuation in
+            captured = continuation
+        }
+        interactiveCodeContinuation = captured
+
+        let started = Task { [weak self, source] in
+            await pendingRemoval?.value
+            await running?.value
+            guard let self, self.interactiveGeneration == attempt else { return }
+            defer {
+                if self.interactiveGeneration == attempt {
+                    self.press = nil
+                    self.clearInteractiveState()
+                }
+            }
+            self.pressWaits = false
+            let begun = DispatchTime.now().uptimeNanoseconds
+            let outcome = await source.connectInteractive(
+                now: self.now(),
+                prompt: { [weak self] url in
+                    await MainActor.run { [weak self] in
+                        guard let self, self.interactiveGeneration == attempt, self.interactiveSignInActive else { return }
+                        self.interactiveAuthURL = url
+                        // Waiting for the user to sign in and paste the code is idle, not a live refresh.
+                        self.busy = false
+                    }
+                },
+                pastedCode: stream
+            )
+            // If Cancel raced after credentials were already committed to disk, keep the UI reconciled with disk state.
+            guard self.interactiveGeneration == attempt else {
+                if !self.interactiveSignInActive { self.show(outcome.snapshot) }
+                return
+            }
+            self.show(outcome.snapshot)
+            if !outcome.events.isEmpty { self.log(outcome.events, trigger: .signIn, since: begun) }
+            if outcome.result != nil { self.lastReadEnded = self.now() }
+            self.clearInteractiveState()
+            self.settle(outcome.result)
+            if outcome.result != nil {
+                self.reopening = true
+                self.onShowRequested?()
+                self.reopening = false
+            }
+        }
+        press = started
+        return started
+    }
+
+    /// Sends the pasted authorization code or callback URL to the running interactive CLI sign-in.
+    func submitInteractiveCode() {
+        guard interactiveSignInActive, let continuation = interactiveCodeContinuation else { return }
+        guard let validated = AntigravityLogin.validatedCode(interactiveCodeInput) else {
+            interactiveCodeError = "Paste a single-line code or callback link."
+            return
+        }
+        interactiveCodeError = ""
+        submittingInteractiveCode = true
+        busy = true
+        interactiveCodeContinuation = nil
+        continuation.yield(validated)
+        continuation.finish()
+    }
+
+    /// Stops an in-progress interactive CLI sign-in, terminating its child process and clearing the paste UI.
+    func cancelInteractiveSignIn() {
+        guard interactiveSignInActive || press != nil else { return }
+        interactiveGeneration += 1
+        interactiveCodeContinuation?.finish()
+        interactiveCodeContinuation = nil
+        press?.cancel()
+        press = nil
+        clearInteractiveState()
+        notice = ""
+        offer = nil
+    }
+
+    /// Opens the validated OAuth authorization URL in the default browser.
+    func openInteractiveAuthURL() {
+        guard let url = interactiveAuthURL else { return }
+        if !openBrowserURL(url) { notice = "Couldn’t open your browser." }
+    }
+
+    /// Copies the validated OAuth authorization URL to the system pasteboard.
+    func copyInteractiveAuthURL() {
+        guard let url = interactiveAuthURL else { return }
+        copyToPasteboard(url.absoluteString)
+    }
+
+    private func clearInteractiveState() {
+        interactiveCodeContinuation?.finish()
+        interactiveCodeContinuation = nil
+        interactiveSignInActive = false
+        interactiveAuthURL = nil
+        submittingInteractiveCode = false
+        interactiveCodeInput = ""
+        interactiveCodeError = ""
+        pressing = false
+        pressWaits = false
+        busy = task != nil
     }
 
     /// Reads the sign-ins from Chrome as the section's press: it waits for a running refresh, and while it runs a
@@ -355,11 +539,13 @@ enum ProviderOffer: Equatable {
     /// - Returns: The press. Await it to observe when its result was applied.
     private func startPress(forWatch: Bool) -> Task<Void, Never> {
         let running = task
+        let pendingRemoval = removal
         // The click shows at once: a press that waits for a running read would otherwise look like no press.
         pressing = true
         busy = true
-        pressWaits = running != nil
+        pressWaits = running != nil || pendingRemoval != nil
         let started = Task { [weak self, source] in
+            await pendingRemoval?.value
             await running?.value
             guard let self else { return }
             defer { self.press = nil }
@@ -473,23 +659,29 @@ enum ProviderOffer: Equatable {
     @discardableResult func refresh() -> Task<Void, Never>? { read(.refresh) }
 
     /// One read by the schedule, at launch or after the Mac woke.
-    @discardableResult func scheduledRead() -> Task<Void, Never>? { read(.scheduled) }
+    @discardableResult func scheduledRead() -> Task<Void, Never>? {
+        guard text.refreshesAutomatically else { return nil }
+        return read(.scheduled)
+    }
 
     /// Starts a visit: the notice of the last visit and the step it offered go, and a reading older than a
-    /// minute is read again.
+    /// minute is read again (only for providers that refresh automatically).
     func willOpen() {
         clock = now()
-        // The popover that comes back after a press shows what that press came to.
-        guard !reopening else { return }
+        // The popover that comes back after a press shows what that press came to, and an interactive CLI sign-in
+        // must survive the popover closing while the owner signs in in their browser.
+        guard !reopening, !interactiveSignInActive else { return }
         notice = ""
         // The offered step belongs to that sentence: alone it would be a button that nothing explains.
         offer = nil
+        guard text.refreshesAutomatically else { return }
         if let lastReadEnded, now().timeIntervalSince(lastReadEnded) < Self.freshness { return }
         read(.popover)
     }
 
     /// One catch-up read after the Mac wakes, when the last read is older than `interval`.
     @discardableResult func didWake(interval: TimeInterval) -> Task<Void, Never>? {
+        guard text.refreshesAutomatically else { return nil }
         if let lastReadEnded, now().timeIntervalSince(lastReadEnded) < interval { return nil }
         return read(.scheduled)
     }
@@ -503,8 +695,10 @@ enum ProviderOffer: Equatable {
         // One read at a time: a press reads everything a refresh would, so a refresh joins it.
         if let press { return press }
         if let task { return task }
+        let pendingRemoval = removal
         busy = true
         let started = Task { [weak self, source] in
+            await pendingRemoval?.value
             guard let self else { return }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.refresh(trigger, now: self.now()) { [weak self] snapshot in
@@ -531,12 +725,23 @@ enum ProviderOffer: Equatable {
     /// too, the section says so, one log line names the Keychain's status, and the popover is asked back on
     /// screen in case the Keychain's prompt closed it.
     @discardableResult func remove(_ id: String) -> Task<Void, Never> {
-        let running = press
-        return Task { [weak self, source] in
-            await running?.value
+        // Cancel an interactive CLI login right away so Disconnect never stalls waiting for a pasted code.
+        let runningPress = press
+        if interactiveSignInActive { cancelInteractiveSignIn() }
+        // Cancel an in-flight manual CLI refresh too so its subprocess stops before the profile folder is removed.
+        let runningRefresh = task
+        if source.supportsInteractiveCodeSignIn { runningRefresh?.cancel() }
+        let priorRemoval = removal
+        removalGeneration += 1
+        let token = removalGeneration
+        let started = Task { [weak self, source] in
+            await priorRemoval?.value
+            await runningPress?.value
+            if source.supportsInteractiveCodeSignIn { await runningRefresh?.value }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.remove(id)
             guard let self else { return }
+            if self.removalGeneration == token { self.removal = nil }
             self.show(outcome.snapshot)
             self.offer = nil
             if let kept = outcome.kept {
@@ -550,11 +755,18 @@ enum ProviderOffer: Equatable {
                 self.notice = ""
             }
         }
+        removal = started
+        return started
     }
 
-    /// Opens the provider's sign-in page in Google Chrome. Called by the section's Sign In button.
+    /// Opens the provider's sign-in page (or CLI install guide for interactive CLI providers). Called by the section's
+    /// offered Sign In / Install button.
     @discardableResult func signIn() -> Task<Void, Never> {
-        Task { [weak self] in
+        if source.supportsInteractiveCodeSignIn {
+            if !openBrowserURL(text.signInURL) { notice = "Couldn’t open your browser." }
+            return Task {}
+        }
+        return Task { [weak self] in
             guard let self else { return }
             switch await self.openInChrome(self.text.signInURL) {
             case .opened: break
@@ -611,6 +823,9 @@ enum ProviderOffer: Equatable {
             notice = ""
         case .problem(let problem):
             notice = Self.pressCaption(for: problem, provider: text.name, button: text.button)
+            if case .unavailable(let status) = problem, status == AntigravityUsage.cliMissing {
+                offer = .signIn
+            }
         case .signInEnded:
             notice = "The \(text.name) sign-in in Chrome has ended. Sign in again in Chrome, then press \(text.button)."
             offer = .signIn

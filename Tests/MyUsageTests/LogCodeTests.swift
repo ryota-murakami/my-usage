@@ -79,7 +79,8 @@ final class LogCodeTests: XCTestCase {
                        ConnectResult.overLimit(count: 1).event.detail,
                        QuotaProblem.unavailable(status: "challenge").logDetail,
                        QuotaProblem.unavailable(status: "429").logDetail,
-                       QuotaProblem.unavailable(status: AntigravityUsage.notRunning).logDetail]
+                       QuotaProblem.unavailable(status: AntigravityUsage.cliMissing).logDetail,
+                       QuotaProblem.unavailable(status: AntigravityUsage.cliFailed).logDetail]
 
         // Act
         let missing = written.compactMap { $0 }.filter { detail in
@@ -88,7 +89,7 @@ final class LogCodeTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(written, ["status=billing_denied", "status=no_api_organization", "status=account_limit",
-                                 "status=challenge", "status=429", "status=not_running"])
+                                 "status=challenge", "status=429", "status=cli_missing", "status=cli_failed"])
         XCTAssertEqual(missing, [], "README.md has no table row for these statuses")
     }
 
