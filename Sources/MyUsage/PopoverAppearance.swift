@@ -115,6 +115,19 @@ import SwiftUI
             }
         }
 
+        /// Returns whether `value` is a bare ASCII percentage such as `"9% used"` or `"41% left"`.
+        private static func isPurePercentageValue(_ value: String) -> Bool {
+            let digits: Substring
+            if value.hasSuffix("% used") {
+                digits = value.dropLast("% used".count)
+            } else if value.hasSuffix("% left") {
+                digits = value.dropLast("% left".count)
+            } else {
+                return false
+            }
+            return (1...3).contains(digits.count) && digits.allSatisfy { $0.isASCII && $0.isNumber }
+        }
+
         /// Syncs pure percentage meter values (`"9% used"`, `"41% left"`) with the active gauge mode while leaving
         /// money or token balances (`"$124.75 left"`, `"1.5B tokens left"`) unchanged.
         ///
@@ -126,9 +139,7 @@ import SwiftUI
         ///   - usedPercent: The row's consumed share (`0...100`).
         /// - Returns: The mode-appropriate display text.
         func displayedMeterValue(_ value: String, usedPercent: Double) -> String {
-            guard value.range(of: #"^\d{1,3}% (used|left)$"#, options: .regularExpression) != nil else {
-                return value
-            }
+            guard Self.isPurePercentageValue(value) else { return value }
             return percentLabel(usedPercent: usedPercent)
         }
     }
@@ -431,10 +442,10 @@ struct UsageGauge: View {
                     .fill(Color.popoverWell)
                     .overlay(Capsule().strokeBorder(Color.popoverWellRim(for: colorScheme), lineWidth: 0.5))
                 // Keep the fill mounted so toggling 0% <-> 100% glides smoothly across the track while any
-                // non-zero share stays visible as at least a 6 pt dot.
+                // non-zero share stays visible as at least a 6 pt dot without overflowing narrow widths.
                 Capsule()
                     .fill(tint)
-                    .frame(width: share > 0 ? max(6, proxy.size.width * share) : 0)
+                    .frame(width: share > 0 ? min(proxy.size.width, max(6, proxy.size.width * share)) : 0)
                     .opacity(share > 0 ? 1 : 0)
                     .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0), value: share)
             }
