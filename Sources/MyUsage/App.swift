@@ -136,7 +136,11 @@ import SwiftUI
         let antigravity = ProviderModel(
             source: AntigravityQuota(defaults: defaults, cli: antigravityCLI),
             text: AntigravityUsage.text)
-        return ProviderHub(models: [console, muse, antigravity])
+        let vercel = ProviderModel(
+            source: VercelSession(defaults: defaults, secrets: secrets,
+                                  transport: URLSessionTransport(allowing: VercelUsage.rules)),
+            text: VercelUsage.text)
+        return ProviderHub(models: [console, muse, antigravity, vercel])
     }
 
     /// Quits the normal way on SIGTERM, which `pkill -x MyUsage` sends before a new build takes the app's place.

@@ -65,6 +65,7 @@ import SwiftUI
         static let badgesIcon = "popover-dims-icon-v1"
         static let showsLinks = "popover-shows-links-v1"
         static let activityFolded = "popover-activity-folded-v1"
+        static let sectionOrder = "popover-section-order-v1"
     }
 
     @Published var theme: Theme { didSet { defaults?.set(theme.rawValue, forKey: Key.theme) } }
@@ -79,9 +80,11 @@ import SwiftUI
     @Published var badgesIcon: Bool { didSet { defaults?.set(badgesIcon, forKey: Key.badgesIcon) } }
     /// Whether each section shows its link to the service's own page, as CodeRabbit's Open Personal Usage.
     @Published var showsLinks: Bool { didSet { defaults?.set(showsLinks, forKey: Key.showsLinks) } }
-    /// Whether the CodeRabbit section's Daily activity chart is folded away to its title, so that all three sections
+    /// Whether the CodeRabbit section's Daily activity chart is folded away to its title, so that all sections
     /// fit on a smaller screen. Unfolded by default.
     @Published var activityFolded: Bool { didSet { defaults?.set(activityFolded, forKey: Key.activityFolded) } }
+    /// Persisted top-level section order (CodeRabbit + further providers), reordered via vertical DnD or actions.
+    @Published var sectionOrder: [String] { didSet { defaults?.set(sectionOrder, forKey: Key.sectionOrder) } }
 
     private let defaults: UserDefaults?
 
@@ -99,6 +102,39 @@ import SwiftUI
         badgesIcon = defaults?.object(forKey: Key.badgesIcon) as? Bool ?? true
         showsLinks = defaults?.object(forKey: Key.showsLinks) as? Bool ?? true
         activityFolded = defaults?.object(forKey: Key.activityFolded) as? Bool ?? false
+        let savedOrder = defaults?.stringArray(forKey: Key.sectionOrder) ?? SectionOrder.defaultIDs
+        sectionOrder = SectionOrder.reconcile(saved: savedOrder, available: SectionOrder.defaultIDs)
+    }
+
+    /// Returns `available` reconciled against the owner's saved ``sectionOrder``.
+    func orderedSections(available: [String]) -> [String] {
+        SectionOrder.reconcile(saved: sectionOrder, available: available)
+    }
+
+    /// Moves one section up (`-1`) or down (`+1`) within `available` and persists the resulting order.
+    func moveSection(_ id: String, by delta: Int, available: [String]) {
+        let current = orderedSections(available: available)
+        let next = SectionOrder.moved(id: id, by: delta, in: current)
+        guard next != current else { return }
+        sectionOrder = next
+    }
+
+    /// Swaps `fromIndex` and `toIndex` inside `available` during a live drag gesture and persists the result.
+    func swapSections(from fromIndex: Int, to toIndex: Int, available: [String]) {
+        var current = orderedSections(available: available)
+        guard current.indices.contains(fromIndex), current.indices.contains(toIndex), fromIndex != toIndex else { return }
+        current.swapAt(fromIndex, toIndex)
+        sectionOrder = current
+    }
+
+    /// Restores the default section order (`CodeRabbit`, `Claude Console`, `Muse`, `Antigravity`, `Vercel`).
+    func resetSectionOrder(available: [String]) {
+        sectionOrder = SectionOrder.reconcile(saved: SectionOrder.defaultIDs, available: available)
+    }
+
+    /// Whether the active section order differs from the default order.
+    func hasCustomSectionOrder(available: [String]) -> Bool {
+        orderedSections(available: available) != SectionOrder.reconcile(saved: SectionOrder.defaultIDs, available: available)
     }
 }
 
@@ -146,16 +182,20 @@ struct BehindWindowBlur: NSViewRepresentable {
 extension View {
     /// Draws a section on its surface for the theme: a translucent card in Liquid Glass, flat in Classic.
     ///
-    /// - Parameter theme: The owner's theme.
-    func sectionSurface(_ theme: PopoverAppearance.Theme) -> some View {
-        modifier(SectionSurface(theme: theme))
+    /// - Parameters:
+    ///   - theme: The owner's theme.
+    ///   - dragging: Whether this section is currently lifted during a vertical reorder drag.
+    func sectionSurface(_ theme: PopoverAppearance.Theme, dragging: Bool = false) -> some View {
+        modifier(SectionSurface(theme: theme, dragging: dragging))
     }
 }
 
 /// The surface of one section. Used by ``PopoverView`` for CodeRabbit and by ``ProviderSection``.
 struct SectionSurface: ViewModifier {
     let theme: PopoverAppearance.Theme
+    var dragging: Bool = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The corner of a Liquid Glass card. 12 read as boxy and cramped beside the popover's own round corner
     /// (owner, 2026-12-04: "border-radiusが足りなくて窮屈でカクカク").
@@ -171,21 +211,100 @@ struct SectionSurface: ViewModifier {
     func body(content: Content) -> some View {
         switch theme {
         case .classic:
+            let dragShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            let dark = colorScheme == .dark
             content
+                .background(
+                    ZStack {
+                        if dragging {
+                            dragShape.fill(Color(nsColor: .windowBackgroundColor).opacity(dark ? 0.96 : 0.98))
+                        }
+                        dragShape.fill(
+                            dragging
+                                ? (dark ? Color.white.opacity(0.06) : Color.black.opacity(0.03))
+                                : Color.clear
+                        )
+                    }
+                )
+                .overlay(
+                    dragShape.strokeBorder(
+                        dragging ? Color.accentColor.opacity(0.45) : Color.clear,
+                        lineWidth: 1
+                    )
+                )
+                .scaleEffect(dragging && !reduceMotion ? 1.012 : 1.0)
+                .shadow(
+                    color: dragging ? .black.opacity(dark ? 0.42 : 0.16) : .clear,
+                    radius: dragging ? 12 : 0,
+                    y: dragging ? 5 : 0
+                )
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: dragging)
         case .liquidGlass:
             let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+            let dark = colorScheme == .dark
             content
                 // In Dark mode the card sits just above the background, so the rim draws its edge more than the
-                // fill does (owner, 2026-12-04: "前面パネルの色もうちょいBGに近づけて").
-                .background(shape.fill(colorScheme == .dark ? Color.white.opacity(0.03) : Color.white.opacity(0.6)))
-                // The light rim of glass: brighter at the top, as light falls on it.
-                .overlay(shape.strokeBorder(LinearGradient(
-                    colors: colorScheme == .dark ? [Color.white.opacity(0.18), Color.white.opacity(0.06)]
-                                                 : [Color.white.opacity(0.95), Color.white.opacity(0.45)],
-                    startPoint: .top, endPoint: .bottom), lineWidth: 1))
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.3 : 0.07), radius: 8, y: 2)
+                // fill does (owner, 2026-12-04: "前面パネルの色もうちょいBGに近づけて"). While dragged, back the
+                // lifted card with an opaque elevated ground so underlying cards never bleed through.
+                .background(
+                    ZStack {
+                        if dragging {
+                            shape.fill(Color(nsColor: .windowBackgroundColor).opacity(dark ? 0.96 : 0.97))
+                        }
+                        shape.fill(
+                            dark
+                                ? Color.white.opacity(dragging ? 0.06 : 0.032)
+                                : Color.white.opacity(dragging ? 0.72 : 0.62)
+                        )
+                    }
+                )
+                // The light rim of glass: brighter at the top, as light falls on it; subtly accented while dragged.
+                .overlay(
+                    shape.strokeBorder(
+                        dragging
+                            ? LinearGradient(
+                                colors: [Color.accentColor.opacity(0.55), Color.accentColor.opacity(0.22)],
+                                startPoint: .top, endPoint: .bottom
+                            )
+                            : LinearGradient(
+                                colors: dark
+                                    ? [Color.white.opacity(0.18), Color.white.opacity(0.06)]
+                                    : [Color.white.opacity(0.95), Color.white.opacity(0.45)],
+                                startPoint: .top, endPoint: .bottom
+                            ),
+                        lineWidth: 1
+                    )
+                )
+                // Layered elevation in Light mode (tight contact shadow + ambient lift); clean contact shadow in Dark.
+                .shadow(
+                    color: .black.opacity(dark ? (dragging ? 0.42 : 0.28) : (dragging ? 0.09 : 0.045)),
+                    radius: dragging ? 14 : (dark ? 6 : 2),
+                    y: dragging ? 6 : 1
+                )
+                .shadow(
+                    color: dark ? .clear : .black.opacity(dragging ? 0.08 : 0.055),
+                    radius: dragging ? 18 : 8,
+                    y: dragging ? 8 : 3
+                )
+                .scaleEffect(dragging && !reduceMotion ? 1.015 : 1.0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: dragging)
                 .padding(.horizontal, Self.sideMargin).padding(.vertical, Self.halfGap)
         }
+    }
+}
+
+/// One-device-pixel structural separator used in Classic theme so section boundaries feel crisp, not heavy.
+struct ClassicHairline: View {
+    var horizontalInset: CGFloat = 0
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Rectangle()
+            .fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08))
+            .frame(height: 1 / max(1, displayScale))
+            .padding(.horizontal, horizontalInset)
+            .accessibilityHidden(true)
     }
 }
 
@@ -195,10 +314,14 @@ extension Color {
     /// It exists because the hierarchical styles (`.quaternary`, `.thinMaterial`) turn near black over the frosted
     /// popover in Dark mode, so tracks read as holes and the selected day as a black box. A tint of the text colour
     /// is a little lighter than the card in Dark mode and a little darker in Light mode, on screen and in drawn
-    /// images alike. Used by ``UsageGauge``, ``GlassPillButtonStyle`` and `DailyActivityView`.
+    /// images alike. Used by ``UsageGauge``, ``GlassPillButtonStyle``, `DailyActivityView`, and `SpendBarLineChartView`.
     static let popoverWell = Color.primary.opacity(0.1)
     /// The outline of a pill button, a step stronger than its fill. Used by ``GlassPillButtonStyle``.
     static let popoverPillRim = Color.primary.opacity(0.14)
+    /// Subtle pure-black (Light) or pure-white (Dark) 1px outline for recessed wells and tracks (never tinted neutral).
+    static func popoverWellRim(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
+    }
 }
 
 /// A usage gauge as wide as its row: the share used, in the provider's colour, orange or red when it warns.
@@ -209,12 +332,15 @@ struct UsageGauge: View {
     /// The share used, 0 to 100. Values outside are drawn at the nearest end.
     let usedPercent: Double
     let tint: Color
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         GeometryReader { proxy in
             let share = min(100, max(0, usedPercent)) / 100
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.popoverWell)
+                Capsule()
+                    .fill(Color.popoverWell)
+                    .overlay(Capsule().strokeBorder(Color.popoverWellRim(for: colorScheme), lineWidth: 0.5))
                 // A share above zero stays visible as a dot, as CodeRabbit's bar does.
                 if share > 0 {
                     Capsule().fill(tint).frame(width: max(6, proxy.size.width * share))
@@ -226,7 +352,7 @@ struct UsageGauge: View {
     }
 }
 
-/// The link from a section to the service's own page: a glass pill in Liquid Glass, a text link in Classic.
+/// The link from a section to the service's own page: a glass pill in Liquid Glass, a polished subtle link in Classic.
 ///
 /// Shown only while ``PopoverAppearance/showsLinks`` is on. Used by ``PopoverView`` and ``ProviderSection``.
 struct ServiceLink: View {
@@ -238,43 +364,201 @@ struct ServiceLink: View {
         switch theme {
         case .classic:
             Button(action: action) { label }
-                .buttonStyle(.link).font(.system(size: 12))
+                .buttonStyle(ClassicLinkButtonStyle())
         case .liquidGlass:
             Button(action: action) { label }
-                .buttonStyle(GlassPillButtonStyle())
+                .buttonStyle(GlassPillButtonStyle(trailingIcon: true))
         }
     }
 
     private var label: some View {
-        HStack(spacing: 3) { Text(title); Image(systemName: "arrow.up.right") }
+        HStack(spacing: 4) {
+            Text(title)
+            Image(systemName: "arrow.up.right")
+                .font(.system(size: 10.5, weight: .semibold))
+        }
+    }
+}
+
+/// Polished link-button style for Classic theme: subtle hover tint, optical hit target, and `scale(0.96)` press.
+struct ClassicLinkButtonStyle: ButtonStyle {
+    var alignTrailing: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        ClassicLink(label: configuration.label, pressed: configuration.isPressed, alignTrailing: alignTrailing)
+    }
+
+    private struct ClassicLink<Label: View>: View {
+        let label: Label
+        let pressed: Bool
+        let alignTrailing: Bool
+        @State private var hovered = false
+        @Environment(\.isEnabled) private var enabled
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        var body: some View {
+            label
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(enabled ? Color.accentColor : Color.secondary)
+                .padding(.vertical, 3)
+                .padding(.horizontal, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(hovered && enabled ? Color.accentColor.opacity(0.10) : Color.clear)
+                )
+                .scaleEffect(pressed && enabled && !reduceMotion ? 0.96 : 1.0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: pressed)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .onHover { hovered = $0 }
+                // Pull the aligned outer edge flush with the popover's 17pt margin while keeping hover padding clean.
+                .padding(alignTrailing ? .trailing : .leading, -6)
+        }
     }
 }
 
 /// The pill of Liquid Glass's quieter buttons: the links to each service and a section's button beside its cards.
 ///
-/// It exists so that **Add Account** and **Open Claude Console ↗** in one row share one shape, and so that the pill
-/// is drawn with ``Color/popoverWell`` rather than a material that turns black over the frosted background. Used
-/// by ``ServiceLink`` and ``ProviderSection``.
+/// Applies optical icon-side padding (2 pt less on the icon side when `trailingIcon` is true), subtle hover lift,
+/// and tactile `scale(0.96)` press feedback. Used by ``ServiceLink`` and ``ProviderSection``.
 struct GlassPillButtonStyle: ButtonStyle {
+    var trailingIcon: Bool = false
+
     func makeBody(configuration: Configuration) -> some View {
-        GlassPill(label: configuration.label, pressed: configuration.isPressed)
+        GlassPill(label: configuration.label, pressed: configuration.isPressed, trailingIcon: trailingIcon)
     }
 
     /// The drawn pill. A view of its own, because only a view can read whether the button is enabled.
     private struct GlassPill<Label: View>: View {
         let label: Label
         let pressed: Bool
+        let trailingIcon: Bool
+        @State private var hovered = false
         @Environment(\.isEnabled) private var enabled
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
         var body: some View {
             label
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(enabled ? .primary : .secondary)
-                .padding(.horizontal, 12).padding(.vertical, 5)
-                // A press deepens the fill, as a system button darkens while it is held.
-                .background(Capsule().fill(pressed ? Color.primary.opacity(0.18) : Color.popoverWell))
-                .overlay(Capsule().strokeBorder(Color.popoverPillRim, lineWidth: 1))
+                // Optical alignment: slightly tighter padding on the trailing icon side so icon + text look centered.
+                .padding(.leading, 12)
+                .padding(.trailing, trailingIcon ? 10 : 12)
+                .padding(.vertical, 5)
+                // A press deepens the fill; hover gently lifts brightness for responsive feedback.
+                .background(
+                    Capsule().fill(
+                        pressed
+                            ? Color.primary.opacity(0.18)
+                            : (hovered && enabled ? Color.primary.opacity(0.14) : Color.popoverWell)
+                    )
+                )
+                .overlay(
+                    Capsule().strokeBorder(
+                        hovered && enabled ? Color.primary.opacity(0.20) : Color.popoverPillRim,
+                        lineWidth: 1
+                    )
+                )
+                .scaleEffect(pressed && enabled && !reduceMotion ? 0.96 : 1.0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: pressed)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
                 .contentShape(Capsule())
+                .onHover { hovered = $0 }
+        }
+    }
+}
+
+/// Cross-fades two SF Symbols with `opacity`, `scale(0.25 -> 1)`, and `blur(4 -> 0)` on state change.
+///
+/// Follows `/make-interfaces-feel-better` contextual icon animation rules: bounce is strictly `0`, initial render
+/// does not animate, and Reduce Motion falls back to an immediate swap.
+struct ContextualSwapIcon: View {
+    let active: Bool
+    let activeName: String
+    let inactiveName: String
+    var font: Font = .system(size: 10.5, weight: .semibold)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let transition: Animation? = reduceMotion ? nil : .spring(duration: 0.3, bounce: 0)
+        ZStack {
+            Image(systemName: inactiveName)
+                .font(font)
+                .opacity(active ? 0 : 1)
+                .scaleEffect(active && !reduceMotion ? 0.25 : 1)
+                .blur(radius: active && !reduceMotion ? 4 : 0)
+            Image(systemName: activeName)
+                .font(font)
+                .opacity(active ? 1 : 0)
+                .scaleEffect(active || reduceMotion ? 1 : 0.25)
+                .blur(radius: active || reduceMotion ? 0 : 4)
+        }
+        .animation(transition, value: active)
+    }
+}
+
+/// Tactile 6-dot drag grip placed in each section header for OpenUsage-style vertical DnD reordering.
+///
+/// Renders a crisp 2x3 dot grid (never confused with a menu icon), expands its hit area to `24x22` without
+/// colliding with adjacent buttons, updates the pointer cursor on hover/drag, and exposes VoiceOver Move Up /
+/// Move Down actions so keyboard and screen-reader users can reorder every section.
+struct ReorderHandle: View {
+    let sectionName: String
+    let canMoveUp: Bool
+    let canMoveDown: Bool
+    let dragging: Bool
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+
+    @State private var hovered = false
+    @State private var cursorPushed = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: 2.2) {
+            ForEach(0..<3, id: \.self) { _ in
+                HStack(spacing: 2.2) {
+                    Circle().frame(width: 2, height: 2)
+                    Circle().frame(width: 2, height: 2)
+                }
+            }
+        }
+        .foregroundStyle(dragging ? Color.accentColor : Color.secondary.opacity(hovered ? 0.92 : 0.42))
+        .frame(width: 22, height: 22)
+        .background(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(dragging ? Color.accentColor.opacity(0.14) : (hovered ? Color.popoverWell : Color.clear))
+        )
+        .contentShape(Rectangle())
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: dragging)
+        .onHover { inside in
+            hovered = inside
+            if inside, !cursorPushed {
+                NSCursor.openHand.push()
+                cursorPushed = true
+            } else if !inside, cursorPushed {
+                NSCursor.pop()
+                cursorPushed = false
+            }
+        }
+        .onDisappear {
+            if cursorPushed {
+                NSCursor.pop()
+                cursorPushed = false
+            }
+            hovered = false
+        }
+        .help("Drag to reorder \(sectionName)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Reorder \(sectionName)")
+        .accessibilityHint("Drag vertically or use Move Up and Move Down actions.")
+        .accessibilityIdentifier("MyUsage.reorder.\(sectionName.lowercased().replacingOccurrences(of: " ", with: "_"))")
+        .accessibilityAction(named: "Move Up") {
+            if canMoveUp { onMoveUp() }
+        }
+        .accessibilityAction(named: "Move Down") {
+            if canMoveDown { onMoveDown() }
         }
     }
 }

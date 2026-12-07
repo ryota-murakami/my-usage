@@ -1040,6 +1040,7 @@ struct URLSessionTransport: HTTPTransport {
     static let defaultMaxBytes = 8 * 1024 * 1024
 
     private let session: URLSession
+    private let delegate: ChunkedTransportDelegate
     private let rules: [Rule]
 
     /// - Parameters:
@@ -1048,6 +1049,8 @@ struct URLSessionTransport: HTTPTransport {
     ///   - rules: The hosts and methods this transport may use. The default is CodeRabbit's.
     init(protocolClasses: [AnyClass]? = nil, allowing rules: [Rule] = URLSessionTransport.codeRabbitRules) {
         self.rules = rules
+        let delegate = ChunkedTransportDelegate()
+        self.delegate = delegate
         let configuration = URLSessionConfiguration.ephemeral
         if let protocolClasses { configuration.protocolClasses = protocolClasses }
         configuration.httpCookieStorage = nil
@@ -1057,8 +1060,10 @@ struct URLSessionTransport: HTTPTransport {
         configuration.urlCredentialStorage = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = CodeRabbitSession.requestLimit
-        configuration.timeoutIntervalForResource = CodeRabbitSession.readLimit
-        session = URLSession(configuration: configuration, delegate: RedirectRefuser(), delegateQueue: nil)
+        // Per-request wall-clock limits are enforced by send(_:timeout:maxBytes:) via TaskGroup; keep URLSession's
+        // resource ceiling above the longest caller timeout (Vercel's 40s FOCUS stream) so it never truncates early.
+        configuration.timeoutIntervalForResource = max(CodeRabbitSession.readLimit, VercelSession.chargesRequestLimit + 20)
+        session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     }
 
     func send(_ request: URLRequest, timeout: TimeInterval) async throws -> HTTPReply {
@@ -1081,19 +1086,8 @@ struct URLSessionTransport: HTTPTransport {
         return try await withThrowingTaskGroup(of: HTTPReply.self) { group in
             // A request without its own limit still has the default one.
             let maxBytes = maxBytes ?? Self.defaultMaxBytes
-            group.addTask { [session] in
-                // The body is read as it arrives, so an oversized one is never held whole.
-                let (bytes, response) = try await session.bytes(for: outgoing)
-                guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-                var body = Data()
-                for try await byte in bytes {
-                    body.append(byte)
-                    if body.count > maxBytes {
-                        bytes.task.cancel()
-                        throw TransportError.tooLarge
-                    }
-                }
-                return Self.reply(from: http, body: body)
+            group.addTask { [session, delegate] in
+                try await delegate.fetch(outgoing, using: session, maxBytes: maxBytes)
             }
             group.addTask {
                 try await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
@@ -1127,11 +1121,94 @@ struct URLSessionTransport: HTTPTransport {
     }
 }
 
-/// Refuses every redirect, so the request's headers, the session cookie among them, never travel to another URL.
-/// The 3xx response itself is delivered to the caller.
-private final class RedirectRefuser: NSObject, URLSessionTaskDelegate {
+/// Refuses every redirect and accumulates response chunks while enforcing `maxBytes` per task.
+///
+/// Replaces byte-by-byte `URLSession.AsyncBytes` iteration so multi-megabyte JSONL billing responses
+/// (such as Vercel FOCUS v1.3 charges) arrive in milliseconds while still aborting immediately past `maxBytes`.
+private final class ChunkedTransportDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct Transfer {
+        let maxBytes: Int
+        var response: HTTPURLResponse?
+        var body = Data()
+        var continuation: CheckedContinuation<HTTPReply, Error>
+    }
+
+    private let lock = NSLock()
+    private var transfers: [Int: Transfer] = [:]
+
+    func fetch(_ request: URLRequest, using session: URLSession, maxBytes: Int) async throws -> HTTPReply {
+        let task = session.dataTask(with: request)
+        let id = task.taskIdentifier
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                // Register before resuming so even an immediate test URLProtocol reply finds its transfer.
+                lock.withLock {
+                    transfers[id] = Transfer(maxBytes: maxBytes, continuation: continuation)
+                }
+                if Task.isCancelled {
+                    cancel(id: id, task: task)
+                    return
+                }
+                task.resume()
+            }
+        } onCancel: {
+            self.cancel(id: id, task: task)
+        }
+    }
+
+    private func cancel(id: Int, task: URLSessionDataTask) {
+        let pending: CheckedContinuation<HTTPReply, Error>? = lock.withLock {
+            transfers.removeValue(forKey: id)?.continuation
+        }
+        task.cancel()
+        pending?.resume(throwing: CancellationError())
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        // Refuse every redirect so Authorization headers and session cookies never leave the allow-listed host.
         completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let http = response as? HTTPURLResponse
+        lock.withLock {
+            transfers[dataTask.taskIdentifier]?.response = http
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let id = dataTask.taskIdentifier
+        let overflow: CheckedContinuation<HTTPReply, Error>? = lock.withLock {
+            // Remove before mutating so `Data` keeps unique storage and avoids O(n^2) copy-on-write per chunk.
+            guard var transfer = transfers.removeValue(forKey: id) else { return nil }
+            if data.count > transfer.maxBytes - transfer.body.count {
+                return transfer.continuation
+            }
+            transfer.body.append(data)
+            transfers[id] = transfer
+            return nil
+        }
+        if let overflow {
+            dataTask.cancel()
+            overflow.resume(throwing: TransportError.tooLarge)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let id = task.taskIdentifier
+        let finished: Transfer? = lock.withLock {
+            transfers.removeValue(forKey: id)
+        }
+        guard let finished else { return }
+        if let error {
+            finished.continuation.resume(throwing: error)
+        } else if let http = finished.response {
+            finished.continuation.resume(returning: URLSessionTransport.reply(from: http, body: finished.body))
+        } else {
+            finished.continuation.resume(throwing: URLError(.badServerResponse))
+        }
     }
 }

@@ -160,6 +160,7 @@ final class ClaudeConsoleTests: XCTestCase {
             switch line {
             case .meter(let label, _, _, _, _): return label
             case .amount(let label, let value): return "\(label) \(value)"
+            case .spendChart(let chart): return chart.totalLabel
             }
         }
 

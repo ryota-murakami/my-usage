@@ -10,12 +10,114 @@ enum MeterKind: String, Codable, Sendable {
     case credit
 }
 
+/// Semantic palette key for one spend-chart series, resolved to SwiftUI `Color` in `SpendChartView.swift`.
+enum SpendSeriesColor: String, Codable, Equatable, Sendable {
+    case blue, teal, green, purple, orange, pink, indigo, yellow
+}
+
+/// One vendor or service slice inside a single day's stacked bar.
+struct SpendSegment: Equatable, Codable, Sendable {
+    let label: String
+    let amount: Double
+    let color: SpendSeriesColor
+}
+
+/// One calendar day (`YYYY-MM-DD`) in a daily spend bar-and-line chart.
+struct SpendDay: Equatable, Codable, Sendable, Identifiable {
+    let date: String
+    let segments: [SpendSegment]
+    var id: String { date }
+    var total: Double { segments.reduce(0) { $0 + $1.amount } }
+}
+
+/// One legend item summarizing a vendor or service color and billing-cycle total.
+struct SpendLegendItem: Equatable, Codable, Sendable, Identifiable {
+    let label: String
+    let total: Double
+    let color: SpendSeriesColor
+    /// Distinct internal identity so a folded tail row can never collide with a vendor literally named "Other".
+    var seriesID: String? = nil
+    var id: String { seriesID ?? label }
+}
+
+/// Auto-scaled daily spend bar-and-line chart data rendered by `SpendBarLineChartView`.
+///
+/// Used by Vercel Marketplace (which has no quota upper bound), Vercel Pro daily usage, and Vercel AI Gateway
+/// colored spend history.
+struct SpendChart: Equatable, Codable, Sendable {
+    let periodLabel: String
+    let totalLabel: String
+    let currency: String
+    let days: [SpendDay]
+    let legend: [SpendLegendItem]
+    let lineColor: SpendSeriesColor
+    let emptyMessage: String?
+
+    /// Returns the selected day for `date`, defaulting to the highest-spend day (breaking ties by latest date).
+    func selectedDay(for date: String?) -> SpendDay? {
+        if let date, let chosen = days.first(where: { $0.date == date }) { return chosen }
+        return days.max { ($0.total, $0.date) < ($1.total, $1.date) }
+    }
+
+    /// Computes a human-friendly positive Y-axis ceiling in currency units for `maxSpend`.
+    ///
+    /// Keeps small amounts (such as `$0.06` AI Gateway spend) legible by flooring at `$0.10` and scaling cleanly
+    /// through nice `1 / 1.5 / 2 / 2.5 / 3 / 5 / 7.5 / 10` multiples of each decade.
+    static func niceCeiling(for maxSpend: Double) -> Double {
+        guard maxSpend.isFinite, maxSpend > 0 else { return 1.0 }
+        let clamped = max(0.01, maxSpend)
+        let magnitude = pow(10.0, floor(log10(clamped)))
+        let steps: [Double] = [1.0, 1.5, 2.0, 2.5, 3.0, 5.0, 7.5, 10.0]
+        let chosen = steps.first { $0 * magnitude >= clamped } ?? 10.0
+        let exact = ((chosen * magnitude) * 100).rounded() / 100
+        return max(0.10, exact)
+    }
+
+    /// Formats a dollar/currency value cleanly for chart totals and day breakdowns (`$12.30`, `$0.06`, `-$4.00`).
+    ///
+    /// Bounds conversion so malformed huge floats can never trap on `Double -> Int` overflow.
+    static func formatMoney(_ amount: Double, currency: String = "USD") -> String {
+        guard amount.isFinite else { return Quota.money(minor: 0, exponent: 2, currency: currency) }
+        let bounded = min(max(amount, -1_000_000_000_000.0), 1_000_000_000_000.0)
+        let minor = Int(exactly: (bounded * 100).rounded()) ?? 0
+        return Quota.money(minor: minor, exponent: 2, currency: currency)
+    }
+
+    /// Compact Y-axis tick label (`$0`, `$0.5`, `$5`, `$15`, `€10`, `$1.2k`) using the chart's currency.
+    static func axisLabel(_ value: Double, currency: String = "USD") -> String {
+        let prefix: String
+        switch currency.uppercased() {
+        case "USD": prefix = "$"
+        case "EUR": prefix = "€"
+        case "GBP": prefix = "£"
+        case "JPY": prefix = "¥"
+        default: prefix = "\(currency.uppercased()) "
+        }
+        guard value.isFinite, value > 0 else { return "\(prefix)0" }
+        if value >= 1_000 {
+            let k = value / 1_000
+            return abs(k - k.rounded()) < 1e-6
+                ? "\(prefix)\(Int(k.rounded()))k"
+                : String(format: "%@%.1fk", prefix, k)
+        }
+        if abs(value - value.rounded()) < 1e-6 {
+            return "\(prefix)\(Int(value.rounded()))"
+        }
+        if abs(value * 10 - (value * 10).rounded()) < 1e-6 {
+            return String(format: "%@%.1f", prefix, value)
+        }
+        return String(format: "%@%.2f", prefix, value)
+    }
+}
+
 /// One row of a provider card. ``ProviderSection`` draws it.
 enum QuotaLine: Equatable, Codable, Sendable {
     /// label | bar (the used share) | value | countdown to `ends`.
     case meter(label: String, usedPercent: Double, value: String, ends: Date?, kind: MeterKind)
     /// label | value.
     case amount(label: String, value: String)
+    /// Auto-scaled daily spend bar-and-line chart (`SpendBarLineChartView`).
+    case spendChart(SpendChart)
 }
 
 /// One account's last reading in the form the popover draws: a title, a plan badge and rows.
@@ -119,6 +221,12 @@ enum ProviderRule: String, CaseIterable {
     case museResponse = "muse_response"
     /// Antigravity's reply has no group with a weekly or five-hour limit.
     case antigravityResponse = "antigravity_response"
+    /// Vercel's team lookup reply is missing a valid team id or slug.
+    case vercelTeam = "vercel_team"
+    /// Vercel's FOCUS v1.3 billing charges stream contained malformed JSONL or invalid cost values.
+    case vercelCharges = "vercel_charges"
+    /// Vercel AI Gateway's credits reply did not contain valid numeric balance and total_used values.
+    case vercelCredits = "vercel_credits"
 }
 
 /// Formats and colour rules shared by every provider card.

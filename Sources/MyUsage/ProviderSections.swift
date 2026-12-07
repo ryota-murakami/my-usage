@@ -5,36 +5,68 @@ import SwiftUI
 /// ``PopoverView`` places one per model of ``ProviderHub``. While the provider holds no sign-in it shows one
 /// sentence and the provider's button; afterwards it shows one card per account, each allowance with a gauge as
 /// wide as the card, and the link to the service's own page while the owner wants links.
-struct ProviderSection: View {
+struct ProviderSection<DragHandle: View>: View {
     @ObservedObject var model: ProviderModel
     @ObservedObject var appearance: PopoverAppearance
+    var dragging: Bool = false
+    private let dragHandle: DragHandle
     @State private var copiedAuthLink = false
+    @Environment(\.displayScale) private var displayScale
+
+    init(
+        model: ProviderModel,
+        appearance: PopoverAppearance,
+        dragging: Bool = false,
+        @ViewBuilder dragHandle: () -> DragHandle
+    ) {
+        self.model = model
+        self.appearance = appearance
+        self.dragging = dragging
+        self.dragHandle = dragHandle()
+    }
+
+    init(model: ProviderModel, appearance: PopoverAppearance) where DragHandle == EmptyView {
+        self.model = model
+        self.appearance = appearance
+        self.dragging = false
+        self.dragHandle = EmptyView()
+    }
 
     var body: some View {
         // In Liquid Glass two accounts, and an account and the buttons, stand further apart than a card's own rows.
-        VStack(alignment: .leading, spacing: appearance.theme == .liquidGlass ? 12 : 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                // Liquid Glass marks each section with its colour, as the design does.
-                if appearance.theme == .liquidGlass {
-                    Circle().fill(model.text.accent.color).frame(width: 7, height: 7)
-                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] }
-                        .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: appearance.theme == .liquidGlass ? 12 : 9) {
+            HStack(alignment: .center, spacing: 6) {
+                // Liquid Glass marks each section with its colour; Classic keeps a quieter accent dot for scanability.
+                Circle()
+                    .fill(model.text.accent.color.opacity(appearance.theme == .liquidGlass ? 1 : 0.85))
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(model.text.name).font(.headline)
+                    Text(model.text.subtitle).font(.caption).foregroundStyle(.secondary)
                 }
-                Text(model.text.name).font(.headline)
-                Text(model.text.subtitle).font(.caption).foregroundStyle(.secondary)
-                Spacer()
+                Spacer(minLength: 4)
                 // The press reports its own progress under the button.
                 if model.busy, !model.pressing {
                     ProgressView().controlSize(.mini).accessibilityLabel("Reading \(model.text.name)")
                 }
+                dragHandle
             }
-            if model.cards.isEmpty, model.notice.isEmpty, !model.pressing, !model.waitingForSignIn, !model.interactiveSignInActive {
+            if model.cards.isEmpty, model.notice.isEmpty, !model.pressing, !model.waitingForSignIn,
+               !model.interactiveSignInActive, !model.tokenSignInActive {
                 Text(model.text.invitation)
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("MyUsage.\(model.id).invitation")
             }
-            ForEach(model.cards) { card in
+            ForEach(Array(model.cards.enumerated()), id: \.element.id) { index, card in
+                if index > 0 {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.09))
+                        .frame(height: 1 / displayScale)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
+                }
                 QuotaCardView(card: card, problem: model.problems[card.id], clock: model.clock,
                               provider: model.text.name, button: model.text.button, accent: model.text.accent)
             }
@@ -44,11 +76,13 @@ struct ProviderSection: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("MyUsage.\(model.id).notice")
             }
-            // While a press waits for Chrome sign-in or an interactive CLI OAuth paste, that UI replaces the button.
+            // While a press waits for Chrome sign-in, CLI OAuth paste, or API token entry, that UI replaces the button.
             if model.waitingForSignIn {
                 waitingRow
             } else if model.interactiveSignInActive {
                 interactiveSignInPanel
+            } else if model.tokenSignInActive {
+                tokenSignInPanel
             } else {
                 buttons
             }
@@ -56,11 +90,11 @@ struct ProviderSection: View {
             if showsLink, !linkSharesTheButtonRow { dashboardLink }
             if let retrieved = model.retrieved {
                 Text("Retrieved \(retrieved.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
             }
         }
-        .padding(.horizontal, 17).padding(.vertical, appearance.theme == .liquidGlass ? SectionSurface.insideEdge : 10)
-        .sectionSurface(appearance.theme)
+        .padding(.horizontal, 17).padding(.vertical, appearance.theme == .liquidGlass ? SectionSurface.insideEdge : 12)
+        .sectionSurface(appearance.theme, dragging: dragging)
         .accessibilityIdentifier("MyUsage.\(model.id)")
     }
 
@@ -100,11 +134,8 @@ struct ProviderSection: View {
                         model.openInteractiveAuthURL()
                     }
                     .accessibilityIdentifier("MyUsage.\(model.id).openBrowser")
-                    interactiveLinkButton(copiedAuthLink ? "Copied" : "Copy Link", systemImage: copiedAuthLink ? "checkmark" : "doc.on.doc") {
-                        model.copyInteractiveAuthURL()
-                        copiedAuthLink = true
-                    }
-                    .accessibilityIdentifier("MyUsage.\(model.id).copyLink")
+                    copyLinkButton
+                        .accessibilityIdentifier("MyUsage.\(model.id).copyLink")
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Code or callback link")
@@ -146,14 +177,87 @@ struct ProviderSection: View {
         .accessibilityIdentifier("MyUsage.\(model.id).interactiveSignIn")
     }
 
+    /// Copy Link pill with contextual opacity+scale+blur icon cross-fade (`doc.on.doc` -> `checkmark`).
+    @ViewBuilder private var copyLinkButton: some View {
+        let label = HStack(spacing: 4) {
+            Text(copiedAuthLink ? "Copied" : "Copy Link")
+            ContextualSwapIcon(active: copiedAuthLink, activeName: "checkmark", inactiveName: "doc.on.doc")
+        }
+        switch appearance.theme {
+        case .liquidGlass:
+            Button {
+                model.copyInteractiveAuthURL()
+                copiedAuthLink = true
+            } label: { label }
+            .buttonStyle(GlassPillButtonStyle(trailingIcon: true))
+        case .classic:
+            Button {
+                model.copyInteractiveAuthURL()
+                copiedAuthLink = true
+            } label: { label }
+            .controlSize(.small)
+        }
+    }
+
+    /// Inline masked API-token paste panel for token-authenticated providers (Vercel). Survives popover close/reopen.
+    @ViewBuilder private var tokenSignInPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if model.submittingToken {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(model.pressProgress ?? "Verifying \(model.text.name) token…")
+                }
+                .font(.callout)
+                Button("Cancel") { model.cancelTokenSignIn() }
+                    .accessibilityIdentifier("MyUsage.\(model.id).cancelToken")
+            } else {
+                Text("Create a Vercel API token scoped to Laststance, then paste it below.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                interactiveLinkButton(model.text.signInTitle, systemImage: "arrow.up.right") {
+                    model.openTokenSettings()
+                }
+                .accessibilityIdentifier("MyUsage.\(model.id).openTokenSettings")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(model.text.name) API token")
+                        .font(.caption).foregroundStyle(.secondary)
+                    SecureField("Paste token", text: $model.tokenInput)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                        .background(Color.popoverWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.popoverPillRim, lineWidth: 1))
+                        .onSubmit { model.submitToken() }
+                        .accessibilityLabel("\(model.text.name) API token")
+                        .accessibilityIdentifier("MyUsage.\(model.id).tokenField")
+                }
+                if !model.tokenError.isEmpty {
+                    Text(model.tokenError)
+                        .font(.caption).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    Button("Continue") { model.submitToken() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!model.canSubmitToken)
+                        .accessibilityIdentifier("MyUsage.\(model.id).submitToken")
+                    Button("Cancel") { model.cancelTokenSignIn() }
+                        .accessibilityIdentifier("MyUsage.\(model.id).cancelToken")
+                }
+            }
+        }
+        .accessibilityIdentifier("MyUsage.\(model.id).tokenSignIn")
+    }
+
     @ViewBuilder private func interactiveLinkButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
         let label = HStack(spacing: 4) {
             Text(title)
             Image(systemName: systemImage)
+                .font(.system(size: 10.5, weight: .semibold))
         }
         switch appearance.theme {
         case .liquidGlass:
-            Button(action: action) { label }.buttonStyle(GlassPillButtonStyle())
+            Button(action: action) { label }.buttonStyle(GlassPillButtonStyle(trailingIcon: true))
         case .classic:
             Button(action: action) { label }.controlSize(.small)
         }
@@ -218,7 +322,8 @@ struct ProviderSection: View {
     /// Whether the link is drawn in the row of the quiet button beside the cards. While the section waits for a
     /// sign-in that row is not drawn, so the link has a row of its own.
     private var linkSharesTheButtonRow: Bool {
-        model.offersButton && model.connected && !model.cards.isEmpty && !model.waitingForSignIn && !model.interactiveSignInActive
+        model.offersButton && model.connected && !model.cards.isEmpty
+            && !model.waitingForSignIn && !model.interactiveSignInActive && !model.tokenSignInActive
     }
 
     private var dashboardLink: some View {
@@ -254,6 +359,7 @@ extension ProviderAccent {
         case .blue: return .blue
         case .violet: return .purple
         case .green: return .green
+        case .teal: return .teal
         }
     }
 }
@@ -311,7 +417,7 @@ struct QuotaCardView: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Text("Last reading \(card.retrieved.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(card.lines.enumerated()), id: \.offset) { _, line in
@@ -368,6 +474,8 @@ struct QuotaCardView: View {
             .font(.system(size: 12))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(label), \(value)")
+        case .spendChart(let chart):
+            SpendBarLineChartView(chart: chart, dimmed: problem != nil)
         }
     }
 

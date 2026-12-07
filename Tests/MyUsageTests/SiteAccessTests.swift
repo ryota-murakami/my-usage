@@ -480,7 +480,29 @@ final class SiteAccessTests: XCTestCase {
         XCTAssertEqual(refusal as? TransportError, .tooLarge)
     }
 
-    // Value: protects=the allow-lists the app ships with: the Console and CodeRabbit may only read, Muse may
+    // Value: protects=a caller-supplied maxBytes above the 8 MB default (such as Vercel's 64 MB FOCUS stream) reads
+    //   a >8 MB response smoothly via chunked streaming while still refusing bodies past its own limit;
+    //   fails_when=URLSessionTransport clamps every request to 8 MB or drops chunks; why_new=chunked transport;
+    //   seam=none; no_claim=real downloads (URL protocol stand-in)
+    func testCallerMaxBytesAboveDefaultStreamsMoreThanEightMegabytesAndEnforcesItsOwnCap() async throws {
+        // Arrange
+        let transport = URLSessionTransport(protocolClasses: [CannedProtocol.self], allowing: VercelUsage.rules)
+        let request = URLRequest(url: try XCTUnwrap(URL(string: "https://api.vercel.com/v1/billing/charges")))
+        let nineMegabytes = 9 * 1024 * 1024
+
+        // Act
+        CannedProtocol.answer(body: Data(repeating: 0x6A, count: nineMegabytes))
+        let allowed = try await transport.send(request, timeout: 30, maxBytes: 10 * 1024 * 1024)
+        var refusal: Error?
+        do { _ = try await transport.send(request, timeout: 30, maxBytes: nineMegabytes - 1) }
+        catch { refusal = error }
+
+        // Assert
+        XCTAssertEqual(allowed.body.count, 9_437_184)
+        XCTAssertEqual(refusal as? TransportError, .tooLarge)
+    }
+
+    // Value: protects=the allow-lists the app ships with: the Console, CodeRabbit and Vercel may only read, Muse may
     //   also post, each at its own host; fails_when=a provider's list gains a host or a method;
     //   why_new=the transport tests above build their lists themselves; seam=none; no_claim=that the
     //   transport enforces a list (the tests above)
@@ -489,12 +511,14 @@ final class SiteAccessTests: XCTestCase {
         typealias Rule = URLSessionTransport.Rule
 
         // Act
-        let lists = [ClaudeConsole.rules, MuseUsage.rules, URLSessionTransport.codeRabbitRules]
+        let lists = [ClaudeConsole.rules, MuseUsage.rules, URLSessionTransport.codeRabbitRules, VercelUsage.rules]
 
         // Assert
         XCTAssertEqual(lists, [[Rule(host: "platform.claude.com", methods: ["GET"])],
                                [Rule(host: "muse.ai", methods: ["GET", "POST"])],
-                               [Rule(host: "app.coderabbit.ai", methods: ["GET"])]])
+                               [Rule(host: "app.coderabbit.ai", methods: ["GET"])],
+                               [Rule(host: "api.vercel.com", methods: ["GET"]),
+                                Rule(host: "ai-gateway.vercel.sh", methods: ["GET"])]])
     }
 
     // MARK: Where sign-ins are kept

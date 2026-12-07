@@ -155,15 +155,111 @@ import XCTest
         await pressed.value
     }
 
+    /// Synthetic Vercel cards matching live Laststance Pro + Marketplace (Neon/Upstash) + AI Gateway Free tier.
+    private var vercelCards: [QuotaCard] {
+        let start = Date(timeIntervalSince1970: 1_795_593_600) // Nov 25 PST
+        let end = Date(timeIntervalSince1970: 1_798_185_600)   // Dec 25 PST
+        let team = VercelUsage.TeamInfo(
+            id: "team_laststance_fake", slug: "laststance", name: "Laststance", plan: "pro",
+            periodStart: start, periodEnd: end, includedCreditUSD: 20.0
+        )
+        let d1 = Date(timeIntervalSince1970: 1_795_680_000)
+        let d2 = Date(timeIntervalSince1970: 1_795_766_400)
+        let d3 = Date(timeIntervalSince1970: 1_795_852_800)
+        let charges: [VercelUsage.FocusCharge] = [
+            .init(billedCost: 20.0, effectiveCost: 20.0, chargeCategory: "Purchase",
+                  serviceProviderName: "Vercel", publisherName: "Vercel", serviceCategory: nil,
+                  xServiceCategory: nil, serviceName: "Pro Plan", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: start, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 3.10, chargeCategory: "Usage",
+                  serviceProviderName: "Vercel", publisherName: "Vercel", serviceCategory: nil,
+                  xServiceCategory: nil, serviceName: "Fluid Active CPU", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: d1, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 5.40, chargeCategory: "Usage",
+                  serviceProviderName: "Vercel", publisherName: "Vercel", serviceCategory: nil,
+                  xServiceCategory: nil, serviceName: "Fluid Active CPU", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: d2, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 3.80, chargeCategory: "Usage",
+                  serviceProviderName: "Vercel", publisherName: "Vercel", serviceCategory: nil,
+                  xServiceCategory: nil, serviceName: "Fast Data Transfer", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: d3, billingCurrency: "USD"),
+            .init(billedCost: 2.60, effectiveCost: 2.60, chargeCategory: "Usage",
+                  serviceProviderName: "Neon", publisherName: "Neon", serviceCategory: "Databases",
+                  xServiceCategory: nil, serviceName: "Neon Compute", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: d1, billingCurrency: "USD"),
+            .init(billedCost: 1.90, effectiveCost: 1.90, chargeCategory: "Usage",
+                  serviceProviderName: "Neon", publisherName: "Neon", serviceCategory: "Databases",
+                  xServiceCategory: nil, serviceName: "Neon Compute", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: d3, billingCurrency: "USD"),
+            .init(billedCost: 1.25, effectiveCost: 1.25, chargeCategory: "Usage",
+                  serviceProviderName: "Upstash", publisherName: "Upstash", serviceCategory: "Databases",
+                  xServiceCategory: nil, serviceName: "Upstash Redis", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: d2, billingCurrency: "USD"),
+            .init(billedCost: 0.75, effectiveCost: 0.75, chargeCategory: "Usage",
+                  serviceProviderName: "Upstash", publisherName: "Upstash", serviceCategory: "Databases",
+                  xServiceCategory: nil, serviceName: "Upstash Redis", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: d3, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 0.28, chargeCategory: "Usage",
+                  serviceProviderName: "Anthropic", publisherName: "Vercel",
+                  serviceCategory: "AI and Machine Learning", xServiceCategory: "AI Gateway",
+                  serviceName: "AI Gateway", skuID: "ai_gateway_claude", chargeDescription: nil,
+                  chargePeriodStart: d2, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 0.42, chargeCategory: "Usage",
+                  serviceProviderName: "OpenAI", publisherName: "Vercel",
+                  serviceCategory: "AI and Machine Learning", xServiceCategory: "AI Gateway",
+                  serviceName: "AI Gateway", skuID: "ai_gateway_openai", chargeDescription: nil,
+                  chargePeriodStart: d3, billingCurrency: "USD")
+        ]
+        let summary = VercelUsage.summarize(charges, periodStart: start, periodEnd: end, now: moment)
+        let credits = VercelUsage.AIGatewayCredits(balance: 4.30, totalUsed: 0.70)
+        return VercelUsage.cards(team: team, summary: summary, aiCredits: credits,
+                                 installedIntegrations: ["Neon", "Upstash"], now: moment)
+    }
+
+    /// Synthetic Vercel cards with AI Gateway Paid credits and calm $0 Marketplace state.
+    private var vercelPaidCards: [QuotaCard] {
+        let start = Date(timeIntervalSince1970: 1_795_593_600)
+        let end = Date(timeIntervalSince1970: 1_798_185_600)
+        let team = VercelUsage.TeamInfo(
+            id: "team_laststance_fake", slug: "laststance", name: "Laststance", plan: "pro",
+            periodStart: start, periodEnd: end, includedCreditUSD: 20.0
+        )
+        let d2 = Date(timeIntervalSince1970: 1_795_766_400)
+        let d3 = Date(timeIntervalSince1970: 1_795_852_800)
+        let charges: [VercelUsage.FocusCharge] = [
+            .init(billedCost: 25.0, effectiveCost: 25.0, chargeCategory: "Purchase",
+                  serviceProviderName: "Vercel", publisherName: "Vercel",
+                  serviceCategory: "AI and Machine Learning", xServiceCategory: "AI Gateway",
+                  serviceName: "AI Gateway Credits", skuID: "ai_gateway_credits", chargeDescription: nil,
+                  chargePeriodStart: d2, billingCurrency: "USD"),
+            .init(billedCost: 3.10, effectiveCost: 3.10, chargeCategory: "Usage",
+                  serviceProviderName: "Anthropic", publisherName: "Vercel",
+                  serviceCategory: "AI and Machine Learning", xServiceCategory: "AI Gateway",
+                  serviceName: "AI Gateway", skuID: "ai_gateway_claude", chargeDescription: nil,
+                  chargePeriodStart: d2, billingCurrency: "USD"),
+            .init(billedCost: 4.40, effectiveCost: 4.40, chargeCategory: "Usage",
+                  serviceProviderName: "OpenAI", publisherName: "Vercel",
+                  serviceCategory: "AI and Machine Learning", xServiceCategory: "AI Gateway",
+                  serviceName: "AI Gateway", skuID: "ai_gateway_openai", chargeDescription: nil,
+                  chargePeriodStart: d3, billingCurrency: "USD")
+        ]
+        let summary = VercelUsage.summarize(charges, periodStart: start, periodEnd: end, now: moment)
+        let credits = VercelUsage.AIGatewayCredits(balance: 17.50, totalUsed: 7.50)
+        return VercelUsage.cards(team: team, summary: summary, aiCredits: credits,
+                                 installedIntegrations: ["Neon", "Upstash"], now: moment)
+    }
+
     /// Draws the popover for a model, and for the further providers of `hub`, into `<folder>/<name>.png`.
     private func snapshot(_ model: UsageModel, hub: ProviderHub? = nil, named name: String, in folder: URL,
-                          dark: Bool = false, theme: PopoverAppearance.Theme = .liquidGlass) throws {
+                          dark: Bool = false, theme: PopoverAppearance.Theme = .liquidGlass,
+                          sectionOrder: [String] = []) throws {
         _ = NSApplication.shared
         // A look that saves nothing. The frosted blur needs a live window behind it, so the images draw the tint.
         let appearance = PopoverAppearance(defaults: nil)
         appearance.theme = theme
         appearance.frosted = false
         appearance.opacity = 0.85
+        if !sectionOrder.isEmpty { appearance.sectionOrder = sectionOrder }
         let view = PopoverView(model: model, hub: hub ?? ProviderHub(), appearance: appearance)
             .background(Color(nsColor: .windowBackgroundColor))
         let hosting = NSHostingView(rootView: view)
@@ -387,8 +483,43 @@ import XCTest
         // Classic theme verifying Muse connected shows neither Connect Muse button nor multi-account addHint.
         try snapshot(trailingModel, hub: withArgon, named: "41-muse-connected-classic-no-button", in: folder, dark: true, theme: .classic)
 
+        // Vercel Pro + Marketplace (Neon, Upstash) + AI Gateway across both Liquid Glass and Classic (Light & Dark).
+        let vercelSource = ControlledSource(ProviderSnapshot(cards: vercelCards, problems: [:], connected: true),
+                                            supportsTokenSignIn: true)
+        let vercelHub = ProviderHub(models: [await makeProvider(VercelUsage.text, vercelSource)])
+        vercelHub.visibleHeight = nil
+        try snapshot(ready, hub: vercelHub, named: "42-vercel-liquid-glass-light", in: folder, theme: .liquidGlass)
+        try snapshot(ready, hub: vercelHub, named: "43-vercel-liquid-glass-dark", in: folder, dark: true, theme: .liquidGlass)
+        try snapshot(ready, hub: vercelHub, named: "44-vercel-classic-light", in: folder, theme: .classic)
+        try snapshot(ready, hub: vercelHub, named: "45-vercel-classic-dark", in: folder, dark: true, theme: .classic)
+
+        // Vercel AI Gateway Paid credits + calm Marketplace $0.00 state.
+        let paidVercelSource = ControlledSource(ProviderSnapshot(cards: vercelPaidCards, problems: [:], connected: true),
+                                                supportsTokenSignIn: true)
+        let paidVercelHub = ProviderHub(models: [await makeProvider(VercelUsage.text, paidVercelSource)])
+        paidVercelHub.visibleHeight = nil
+        try snapshot(ready, hub: paidVercelHub, named: "46-vercel-ai-gateway-paid-dark", in: folder, dark: true, theme: .liquidGlass)
+
+        // Vercel inline token-paste sign-in panel (Light & Dark).
+        let tokenSource = ControlledSource(ProviderSnapshot(), supportsTokenSignIn: true)
+        let tokenProvider = await makeProvider(VercelUsage.text, tokenSource)
+        await tokenProvider.connect().value
+        let tokenHub = ProviderHub(models: [tokenProvider])
+        tokenHub.visibleHeight = nil
+        try snapshot(ready, hub: tokenHub, named: "47-vercel-token-signin-light", in: folder, theme: .liquidGlass)
+        try snapshot(ready, hub: tokenHub, named: "48-vercel-token-signin-dark", in: folder, dark: true, theme: .liquidGlass)
+
+        // Reordered sections (Vercel dragged to top, Muse second, CodeRabbit third) verifying DnD section layout.
+        let reorderedHub = ProviderHub(models: [
+            await makeProvider(MuseUsage.text, ControlledSource(ProviderSnapshot(cards: [museCard], problems: [:], connected: true))),
+            await makeProvider(VercelUsage.text, vercelSource)
+        ])
+        reorderedHub.visibleHeight = nil
+        try snapshot(ready, hub: reorderedHub, named: "49-sections-reordered-liquid-glass", in: folder, dark: true,
+                     theme: .liquidGlass, sectionOrder: ["vercel", "muse", "coderabbit"])
+
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 41)
+        XCTAssertEqual(written.count, 49)
     }
 }
