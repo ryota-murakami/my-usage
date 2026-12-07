@@ -147,9 +147,13 @@ enum VercelUsage {
         return request(url: components.url!, token: token, userAgent: userAgent)
     }
 
-    /// Lists teams accessible to the token (fallback when slug query fails on single-team tokens).
-    static func teamsListRequest(token: String, userAgent: String) -> URLRequest {
-        request(url: URL(string: "https://\(apiHost)/v2/teams")!, token: token, userAgent: userAgent)
+    /// Lists teams accessible to the token (fallback when slug query fails on single-team tokens), supporting pagination.
+    static func teamsListRequest(token: String, userAgent: String, until: Int64? = nil) -> URLRequest {
+        var components = URLComponents(string: "https://\(apiHost)/v2/teams")!
+        if let until {
+            components.queryItems = [URLQueryItem(name: "until", value: "\(until)")]
+        }
+        return request(url: components.url!, token: token, userAgent: userAgent)
     }
 
     /// Whether `id` is a safe Vercel team identifier (`[A-Za-z0-9_-]{1,128}`).
@@ -218,14 +222,22 @@ enum VercelUsage {
         return try parseTeamObject(object)
     }
 
-    /// Decodes `GET /v2/teams` (`{"teams": [...]}`), matching only `preferredSlug` so another team is never saved as Laststance.
-    static func teamFromList(from body: Data, preferredSlug: String = targetTeamSlug) throws -> TeamInfo? {
+    /// Decodes `GET /v2/teams` (`{"teams": [...], "pagination": {"next": ...}}`), matching only `preferredSlug`.
+    static func teamsPage(from body: Data, preferredSlug: String = targetTeamSlug) throws -> (match: TeamInfo?, nextCursor: Int64?) {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let list = object["teams"] as? [[String: Any]] else {
             throw FormatError(rule: .vercelTeam)
         }
         let decoded = try list.map(parseTeamObject)
-        return decoded.first(where: { $0.slug.caseInsensitiveCompare(preferredSlug) == .orderedSame })
+        let match = decoded.first(where: { $0.slug.caseInsensitiveCompare(preferredSlug) == .orderedSame })
+        let pagination = object["pagination"] as? [String: Any]
+        let nextCursor = doubleValue(pagination?["next"]).flatMap { Int64(exactly: $0.rounded()) }
+        return (match, nextCursor)
+    }
+
+    /// Convenience wrapper returning only the matched team from one `/v2/teams` response body.
+    static func teamFromList(from body: Data, preferredSlug: String = targetTeamSlug) throws -> TeamInfo? {
+        try teamsPage(from: body, preferredSlug: preferredSlug).match
     }
 
     private static func parseTeamObject(_ object: [String: Any]) throws -> TeamInfo {
@@ -399,9 +411,10 @@ enum VercelUsage {
 
         for row in charges {
             // Preserve signed FOCUS v1.3 costs so negative usage refunds net out accurately in totals.
+            // Only rows with a valid ChargePeriodStart are plotted on daily buckets; undated rows stay in totals only.
             let cost = row.effectiveCost
             let billed = row.billedCost
-            let day = row.chargePeriodStart.map(pacificDayKey) ?? allDays.last ?? pacificDayKey(now)
+            let day = row.chargePeriodStart.map(pacificDayKey)
             switch classify(row) {
             case .proPlan(let service, let isSubscription):
                 if isSubscription {
@@ -411,7 +424,7 @@ enum VercelUsage {
                     proOverage += billed
                     if cost != 0 {
                         proTotals[service, default: 0] += cost
-                        proDaily[day, default: [:]][service, default: 0] += cost
+                        if let day { proDaily[day, default: [:]][service, default: 0] += cost }
                     }
                 }
             case .marketplace(let vendor):
@@ -419,7 +432,7 @@ enum VercelUsage {
                 marketTotal += amount
                 if amount != 0 {
                     marketTotals[vendor, default: 0] += amount
-                    marketDaily[day, default: [:]][vendor, default: 0] += amount
+                    if let day { marketDaily[day, default: [:]][vendor, default: 0] += amount }
                 }
             case .aiGateway(let service, let isPurchase):
                 if isPurchase {
@@ -429,7 +442,7 @@ enum VercelUsage {
                     aiUsage += amount
                     if amount != 0 {
                         aiTotals[service, default: 0] += amount
-                        aiDaily[day, default: [:]][service, default: 0] += amount
+                        if let day { aiDaily[day, default: [:]][service, default: 0] += amount }
                     }
                 }
             }
@@ -562,15 +575,17 @@ enum VercelUsage {
                 ends: paid ? nil : team.periodEnd,
                 kind: paid ? .credit : .allowance
             ))
-            if paid, summary.aiGatewayPurchasedCost >= 0.005 {
-                aiLines.append(.amount(
-                    label: "Purchased this cycle",
-                    value: SpendChart.formatMoney(summary.aiGatewayPurchasedCost, currency: summary.currency)
-                ))
-            }
         } else {
             // Surface explicit state instead of silently omitting credit balance when the credits API is unavailable.
             aiLines.append(.amount(label: "Credits", value: "Unavailable"))
+        }
+        // Always surface confirmed FOCUS credit purchases even if the supplemental credits API timed out.
+        if summary.aiGatewayPurchasedCost >= 0.005 {
+            if aiBadge == nil { aiBadge = "Paid" }
+            aiLines.append(.amount(
+                label: "Purchased this cycle",
+                value: SpendChart.formatMoney(summary.aiGatewayPurchasedCost, currency: summary.currency)
+            ))
         }
         // Chart strictly dated FOCUS v1.3 AI Gateway rows; never fabricate a date for undated lifetime `total_used`.
         let aiEmptyMessage: String
@@ -636,8 +651,8 @@ enum VercelUsage {
         fixedVendorColors: Bool,
         emptyMessage: String?
     ) -> SpendChart {
-        // Keep top 3 series by total spend and fold any remaining tail into "Other" so legends never overflow.
-        let ranked = seriesTotals.filter { $0.value > 0 }.sorted { ($0.value, $1.key) > ($1.value, $0.key) }
+        // Keep top 3 series by absolute magnitude (positive net first) and fold any remaining tail cleanly.
+        let ranked = seriesTotals.filter { abs($0.value) >= 0.0001 }.sorted { ($0.value, $1.key) > ($1.value, $0.key) }
         let topNames = Array(ranked.prefix(3).map(\.key))
         let topSet = Set(topNames)
 
@@ -652,33 +667,39 @@ enum VercelUsage {
             }
         }
         let otherColor: SpendSeriesColor = .indigo
-        // Keep the folded tail identity distinct if a top-3 vendor/service itself is named "Other".
         let tailLabel = topSet.contains("Other") ? "Other services" : "Other"
 
         var legend: [SpendLegendItem] = topNames.map { name in
-            SpendLegendItem(label: name, total: seriesTotals[name] ?? 0, color: colorMap[name] ?? lineColor)
+            SpendLegendItem(
+                label: name,
+                total: seriesTotals[name] ?? 0,
+                color: colorMap[name] ?? lineColor,
+                seriesID: "series:\(name)"
+            )
         }
         let otherTotal = ranked.dropFirst(3).reduce(0.0) { $0 + $1.value }
-        if otherTotal >= 0.005 {
-            legend.append(SpendLegendItem(label: tailLabel, total: otherTotal, color: otherColor))
+        if abs(otherTotal) >= 0.005 {
+            legend.append(SpendLegendItem(label: tailLabel, total: otherTotal, color: otherColor, seriesID: "tail:__other__"))
         }
 
+        // Preserve signed daily amounts in SpendDay segments so refunds stay visible in the daily readout while
+        // SpendBarLineChartView renders positive stacked bars without clipping.
         let days: [SpendDay] = allDays.map { date in
             let entries = dailyBySeries[date] ?? [:]
             var segments: [SpendSegment] = []
             for name in topNames {
-                if let value = entries[name], value > 0 {
+                if let value = entries[name], abs(value) >= 0.0001 {
                     segments.append(SpendSegment(label: name, amount: value, color: colorMap[name] ?? lineColor))
                 }
             }
             let dayOther = entries.filter { !topSet.contains($0.key) }.values.reduce(0.0, +)
-            if dayOther > 0 {
+            if abs(dayOther) >= 0.0001 {
                 segments.append(SpendSegment(label: tailLabel, amount: dayOther, color: otherColor))
             }
             return SpendDay(date: date, segments: segments)
         }
 
-        let hasPositiveBars = days.contains { $0.total >= 0.0001 }
+        let hasDatedActivity = days.contains { !$0.segments.isEmpty }
         return SpendChart(
             periodLabel: periodLabel,
             totalLabel: SpendChart.formatMoney(total, currency: currency),
@@ -686,7 +707,7 @@ enum VercelUsage {
             days: days,
             legend: legend,
             lineColor: lineColor,
-            emptyMessage: (abs(total) < 0.0001 && !hasPositiveBars) ? emptyMessage : nil
+            emptyMessage: (abs(total) < 0.0001 && !hasDatedActivity) ? emptyMessage : nil
         )
     }
 
@@ -971,28 +992,37 @@ actor VercelSession: QuotaSource {
         case .rateLimited(let wait):
             if generation == started { retryAfter = clock().addingTimeInterval(wait) }
             return .problem(.unavailable(status: "429"))
-        case .status(401):
+        case .status(401, _):
             return .problem(.signInEnded)
-        case .status(403), .status(404):
-            // Fall back to /v2/teams for single-team tokens where slug lookup returns 403/404.
-            let listReq = VercelUsage.teamsListRequest(token: token, userAgent: userAgent)
-            switch await send(listReq, timeout: Self.requestLimit, maxBytes: nil) {
-            case .body(let body):
-                do {
-                    if let found = try VercelUsage.teamFromList(from: body) { return .team(found) }
-                    return .problem(.accessDenied)
-                } catch {
-                    return .problem(.formatChanged(rule: Self.rule(of: error)))
+        case .status(403, _), .status(404, _):
+            // Fall back to paginated /v2/teams (bounded at 5 pages) for single-team tokens where slug lookup returns 403/404.
+            var cursor: Int64?
+            for _ in 0..<5 {
+                let listReq = VercelUsage.teamsListRequest(token: token, userAgent: userAgent, until: cursor)
+                switch await send(listReq, timeout: Self.requestLimit, maxBytes: nil) {
+                case .body(let body):
+                    do {
+                        let page = try VercelUsage.teamsPage(from: body)
+                        if let found = page.match { return .team(found) }
+                        guard let next = page.nextCursor, next != cursor else { return .problem(.accessDenied) }
+                        cursor = next
+                    } catch {
+                        return .problem(.formatChanged(rule: Self.rule(of: error)))
+                    }
+                case .rateLimited(let wait):
+                    if generation == started { retryAfter = clock().addingTimeInterval(wait) }
+                    return .problem(.unavailable(status: "429"))
+                case .status(401, _): return .problem(.signInEnded)
+                case .status(403, _): return .problem(.accessDenied)
+                case .status(let code, let retryWait):
+                    if let retryWait, generation == started { retryAfter = clock().addingTimeInterval(retryWait) }
+                    return .problem(.unavailable(status: "\(code)"))
+                case .problem(let problem): return .problem(problem)
                 }
-            case .rateLimited(let wait):
-                if generation == started { retryAfter = clock().addingTimeInterval(wait) }
-                return .problem(.unavailable(status: "429"))
-            case .status(401): return .problem(.signInEnded)
-            case .status(403): return .problem(.accessDenied)
-            case .status(let code): return .problem(.unavailable(status: "\(code)"))
-            case .problem(let problem): return .problem(problem)
             }
-        case .status(let code):
+            return .problem(.accessDenied)
+        case .status(let code, let retryWait):
+            if let retryWait, generation == started { retryAfter = clock().addingTimeInterval(retryWait) }
             return .problem(.unavailable(status: "\(code)"))
         case .problem(let problem):
             return .problem(problem)
@@ -1015,14 +1045,15 @@ actor VercelSession: QuotaSource {
         case .rateLimited(let wait):
             if generation == started { retryAfter = clock().addingTimeInterval(wait) }
             return .problem(.unavailable(status: "429"))
-        case .status(401):
+        case .status(401, _):
             return .problem(.signInEnded)
-        case .status(403):
+        case .status(403, _):
             return .problem(.accessDenied)
-        case .status(404):
+        case .status(404, _):
             // Re-resolve by slug in case the team endpoint path changed.
             return await resolveTeam(token: token, generation: started)
-        case .status(let code):
+        case .status(let code, let retryWait):
+            if let retryWait, generation == started { retryAfter = clock().addingTimeInterval(retryWait) }
             return .problem(.unavailable(status: "\(code)"))
         case .problem(let problem):
             return .problem(problem)
@@ -1048,11 +1079,12 @@ actor VercelSession: QuotaSource {
         case .rateLimited(let wait):
             if generation == started { retryAfter = clock().addingTimeInterval(wait) }
             return .problem(.unavailable(status: "429"))
-        case .status(401):
+        case .status(401, _):
             return .problem(.signInEnded)
-        case .status(403):
+        case .status(403, _):
             return .problem(.accessDenied)
-        case .status(let code):
+        case .status(let code, let retryWait):
+            if let retryWait, generation == started { retryAfter = clock().addingTimeInterval(retryWait) }
             return .problem(.unavailable(status: "\(code)"))
         case .problem(let problem):
             return .problem(problem)
@@ -1104,7 +1136,7 @@ actor VercelSession: QuotaSource {
     private enum FetchOutcome {
         case body(Data)
         case rateLimited(wait: TimeInterval)
-        case status(Int)
+        case status(Int, retryWait: TimeInterval? = nil)
         case problem(QuotaProblem)
     }
 
@@ -1118,14 +1150,34 @@ actor VercelSession: QuotaSource {
             return .problem(.offline)
         }
         if reply.isBotChallenge { return .problem(.unavailable(status: "challenge")) }
+        let now = clock()
         switch reply.status {
         case 200:
             return .body(reply.body)
         case 429:
-            return .rateLimited(wait: Self.retryWait(from: reply.header("Retry-After"), now: clock()))
+            return .rateLimited(wait: Self.rateLimitWait(
+                retryAfter: reply.header("Retry-After"),
+                rateLimitReset: reply.header("X-RateLimit-Reset"),
+                now: now
+            ))
+        case 503:
+            let wait = reply.header("Retry-After").map { Self.retryWait(from: $0, now: now) }
+            return .status(503, retryWait: wait)
         default:
             return .status(reply.status)
         }
+    }
+
+    /// Resolves 429 backoff from `Retry-After` or Vercel's `X-RateLimit-Reset` Unix epoch seconds header.
+    static func rateLimitWait(retryAfter: String?, rateLimitReset: String?, now: Date) -> TimeInterval {
+        if let retryAfter, !retryAfter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return retryWait(from: retryAfter, now: now)
+        }
+        if let resetRaw = rateLimitReset?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let epoch = Double(resetRaw), epoch.isFinite, epoch > 0 {
+            return min(Self.longestRetryWait, max(0, epoch - now.timeIntervalSince1970))
+        }
+        return Self.defaultRetryWait
     }
 
     private func billingWindow(for team: VercelUsage.TeamInfo, now: Date) -> (Date, Date) {

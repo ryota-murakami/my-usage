@@ -35,7 +35,9 @@ struct SpendLegendItem: Equatable, Codable, Sendable, Identifiable {
     let label: String
     let total: Double
     let color: SpendSeriesColor
-    var id: String { label }
+    /// Distinct internal identity so a folded tail row can never collide with a vendor literally named "Other".
+    var seriesID: String? = nil
+    var id: String { seriesID ?? label }
 }
 
 /// Auto-scaled daily spend bar-and-line chart data rendered by `SpendBarLineChartView`.
@@ -98,7 +100,7 @@ struct SpendChart: Equatable, Codable, Sendable {
                 ? "\(prefix)\(Int(k.rounded()))k"
                 : String(format: "%@%.1fk", prefix, k)
         }
-        if value >= 10 || abs(value - value.rounded()) < 1e-6 {
+        if abs(value - value.rounded()) < 1e-6 {
             return "\(prefix)\(Int(value.rounded()))"
         }
         if abs(value * 10 - (value * 10).rounded()) < 1e-6 {

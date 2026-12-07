@@ -319,12 +319,48 @@ final class VercelSessionTests: XCTestCase {
         let httpDate = VercelSession.retryWait(from: "Thu, 03 Dec 2026 08:02:00 GMT", now: now)
         let pastDate = VercelSession.retryWait(from: "Thu, 03 Dec 2026 07:00:00 GMT", now: now)
         let invalid = VercelSession.retryWait(from: "not-a-date", now: now)
+        let resetHeader = VercelSession.rateLimitWait(
+            retryAfter: nil,
+            rateLimitReset: "\(Int(now.timeIntervalSince1970) + 2700)",
+            now: now
+        )
 
         // Assert
         XCTAssertEqual(zero, 0)
         XCTAssertEqual(httpDate, 120, accuracy: 1)
         XCTAssertEqual(pastDate, 0)
         XCTAssertEqual(invalid, VercelSession.defaultRetryWait)
+        XCTAssertEqual(resetHeader, 2700, accuracy: 1)
+    }
+
+    func testConnectFollowsTeamsListPaginationToFindLaststance() async {
+        // Arrange
+        let page1 = Data(#"{"teams":[{"id":"team_other","slug":"other","name":"Other"}],"pagination":{"next":1700000000000}}"#.utf8)
+        let page2 = Data(#"{"teams":[{"id":"team_laststance_fake","slug":"laststance","name":"Laststance","billing":{"plan":"pro"}}],"pagination":{"next":null}}"#.utf8)
+        let chargesBody = chargesJSONL
+        let transport = ScriptedSiteTransport { request in
+            if request.url?.path == "/v2/teams", request.url?.query == "slug=laststance" {
+                return HTTPReply(status: 403)
+            }
+            if request.url?.path == "/v2/teams", request.url?.query == nil {
+                return HTTPReply(status: 200, body: page1)
+            }
+            if request.url?.path == "/v2/teams", request.url?.query == "until=1700000000000" {
+                return HTTPReply(status: 200, body: page2)
+            }
+            if request.url?.path == "/v1/billing/charges" {
+                return HTTPReply(status: 200, body: chargesBody)
+            }
+            return HTTPReply(status: 404)
+        }
+        let (session, _, _) = makeSession(transport: transport)
+
+        // Act
+        let outcome = await session.connect(token: "fake-paginated-token", now: moment)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .connected)
+        XCTAssertEqual(outcome.snapshot.cards.count, 3)
     }
 
     func testOptionalEndpoint429PreservesItsOwnBackoffWhilePrimaryBillingSucceeds() async {

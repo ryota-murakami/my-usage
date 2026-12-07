@@ -405,16 +405,52 @@ final class VercelUsageTests: XCTestCase {
         // Act: aiCredits is nil (e.g. 401/403 from credits endpoint).
         let cards = VercelUsage.cards(team: team, summary: summary, aiCredits: nil, installedIntegrations: [], now: now)
 
-        // Assert: Marketplace total nets to $6.00; Pro legend tail uses distinct "Other services" label; AI Gateway surfaces Credits Unavailable.
+        // Assert: Marketplace total nets to $6.00 with refund day visible; Pro legend uses unique seriesIDs; AI Gateway surfaces Credits Unavailable.
         guard case .spendChart(let proChart) = cards[0].lines.last else {
             return XCTFail("Expected Pro spendChart")
         }
         XCTAssertEqual(proChart.legend.map(\.label), ["Other", "Functions", "Edge", "Other services"])
+        XCTAssertEqual(Set(proChart.legend.map(\.id)).count, 4)
         guard case .spendChart(let marketChart) = cards[1].lines[0] else {
             return XCTFail("Expected Marketplace spendChart")
         }
         XCTAssertEqual(marketChart.totalLabel, "$6.00")
         XCTAssertEqual(cards[2].lines[0], .amount(label: "Credits", value: "Unavailable"))
+    }
+
+    func testUndatedChargeRowDoesNotAppearOnLastChartDayAndPurchaseShowsWhenCreditsUnavailable() throws {
+        // Arrange: one undated AI Gateway usage row ($3.00) and one confirmed $25 purchase, with aiCredits == nil.
+        let team = VercelUsage.TeamInfo(
+            id: "team_laststance", slug: "laststance", name: "Laststance", plan: "pro",
+            periodStart: periodStart, periodEnd: periodEnd, includedCreditUSD: 20.0
+        )
+        let day1 = try XCTUnwrap(Quota.timestamp("2026-12-01T16:00:00Z"))
+        let charges: [VercelUsage.FocusCharge] = [
+            .init(billedCost: 25.0, effectiveCost: 25.0, chargeCategory: "Purchase",
+                  serviceProviderName: "Vercel", publisherName: "Vercel",
+                  serviceCategory: "AI and Machine Learning", xServiceCategory: "AI Gateway",
+                  serviceName: "AI Gateway Credits", skuID: "ai_gateway_credits", chargeDescription: nil,
+                  chargePeriodStart: day1, billingCurrency: "USD"),
+            .init(billedCost: 3.0, effectiveCost: 3.0, chargeCategory: "Usage",
+                  serviceProviderName: "OpenAI", publisherName: "Vercel",
+                  serviceCategory: "AI and Machine Learning", xServiceCategory: "AI Gateway",
+                  serviceName: "AI Gateway", skuID: "ai_gateway_openai", chargeDescription: nil,
+                  chargePeriodStart: nil, billingCurrency: "USD")
+        ]
+        let summary = VercelUsage.summarize(charges, periodStart: periodStart, periodEnd: periodEnd, now: now)
+
+        // Act
+        let cards = VercelUsage.cards(team: team, summary: summary, aiCredits: nil, installedIntegrations: [], now: now)
+
+        // Assert: purchase row is preserved, badge is Paid, and undated $3 stays in total without fabricating a chart day.
+        XCTAssertEqual(cards[2].badge, "Paid")
+        XCTAssertEqual(cards[2].lines[0], .amount(label: "Credits", value: "Unavailable"))
+        XCTAssertEqual(cards[2].lines[1], .amount(label: "Purchased this cycle", value: "$25.00"))
+        guard case .spendChart(let aiChart) = cards[2].lines[2] else {
+            return XCTFail("Expected AI Gateway spendChart")
+        }
+        XCTAssertEqual(aiChart.totalLabel, "$3.00")
+        XCTAssertTrue(aiChart.days.allSatisfy { $0.segments.isEmpty })
     }
 
     func testMarketplaceZeroSpendListsInstalledIntegrationsAndAIGatewaySwitchesToPaidCredits() throws {
@@ -472,13 +508,13 @@ final class VercelUsageTests: XCTestCase {
     func testSpendChartAutoScalesNicelyFromSmallCentsToThousandsAndHonorsCurrency() {
         // Arrange & Act
         let ceilings = [0.0, 0.06, 0.14, 0.42, 1.80, 4.10, 12.30, 84.0, 1_150.0].map(SpendChart.niceCeiling)
-        let labels = [0.0, 0.10, 0.50, 1.50, 5.0, 15.0, 1_000.0, 1_500.0].map { SpendChart.axisLabel($0) }
+        let labels = [0.0, 0.10, 0.50, 1.50, 5.0, 12.5, 15.0, 1_000.0, 1_500.0].map { SpendChart.axisLabel($0) }
         let eurLabels = [0.0, 5.0, 10.0].map { SpendChart.axisLabel($0, currency: "EUR") }
         let hugeFormatted = SpendChart.formatMoney(1e20, currency: "USD")
 
         // Assert
         XCTAssertEqual(ceilings, [1.0, 0.10, 0.15, 0.50, 2.0, 5.0, 15.0, 100.0, 1_500.0])
-        XCTAssertEqual(labels, ["$0", "$0.1", "$0.5", "$1.5", "$5", "$15", "$1k", "$1.5k"])
+        XCTAssertEqual(labels, ["$0", "$0.1", "$0.5", "$1.5", "$5", "$12.5", "$15", "$1k", "$1.5k"])
         XCTAssertEqual(eurLabels, ["€0", "€5", "€10"])
         XCTAssertTrue(hugeFormatted.hasPrefix("$"))
     }

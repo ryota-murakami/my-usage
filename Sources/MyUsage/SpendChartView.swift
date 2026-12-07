@@ -32,8 +32,13 @@ struct SpendBarLineChartView: View {
 
     private var days: [SpendDay] { chart.days }
     private var selection: SpendDay? { chart.selectedDay(for: selectedDate) }
-    private var maxSpend: Double { days.map(\.total).max() ?? 0 }
+    private var maxSpend: Double { days.map { Self.positiveTotal(of: $0) }.max() ?? 0 }
     private var ceiling: Double { SpendChart.niceCeiling(for: maxSpend) }
+
+    /// Sum of positive spend slices for stacked-bar and trend-line height (refunds stay signed in the day readout).
+    private static func positiveTotal(of day: SpendDay) -> Double {
+        day.segments.reduce(0) { $0 + max(0, $1.amount) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -131,7 +136,7 @@ struct SpendBarLineChartView: View {
                     Path { path in
                         for (index, day) in buckets.enumerated() {
                             let x = left + (CGFloat(index) + 0.5) * column
-                            let ratio = min(1, max(0, day.total / scale))
+                            let ratio = min(1, max(0, Self.positiveTotal(of: day) / scale))
                             let y = topInset + plotHeight * (1 - CGFloat(ratio))
                             if index == 0 {
                                 path.move(to: CGPoint(x: x, y: y))
@@ -151,9 +156,10 @@ struct SpendBarLineChartView: View {
                 // Crisp point markers on non-zero and selected days.
                 ForEach(Array(buckets.enumerated()), id: \.element.date) { index, day in
                     let isSelected = day.date == highlightedDate
-                    if day.total > 0 || isSelected {
+                    let barValue = Self.positiveTotal(of: day)
+                    if barValue > 0 || isSelected {
                         let x = left + (CGFloat(index) + 0.5) * column
-                        let ratio = min(1, max(0, day.total / scale))
+                        let ratio = min(1, max(0, barValue / scale))
                         let y = topInset + plotHeight * (1 - CGFloat(ratio))
                         let size: CGFloat = isSelected ? 5.5 : 3.2
                         Circle()
@@ -200,15 +206,17 @@ struct SpendBarLineChartView: View {
         scale: Double,
         showLabel: Bool
     ) -> some View {
-        let totalHeight = day.total > 0 ? max(2, height * CGFloat(min(1, day.total / scale))) : 0
+        let positiveSegments = day.segments.filter { $0.amount > 0 }
+        let barTotal = positiveSegments.reduce(0) { $0 + $1.amount }
+        let totalHeight = barTotal > 0 ? max(2, height * CGFloat(min(1, barTotal / scale))) : 0
         return VStack(spacing: 2) {
             ZStack(alignment: .bottom) {
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(selected ? Color.accentColor.opacity(0.11) : .clear)
                 if totalHeight > 0 {
                     VStack(spacing: 0) {
-                        ForEach(Array(day.segments.reversed().enumerated()), id: \.offset) { _, segment in
-                            let share = day.total > 0 ? max(0, segment.amount) / day.total : 0
+                        ForEach(Array(positiveSegments.reversed().enumerated()), id: \.offset) { _, segment in
+                            let share = barTotal > 0 ? segment.amount / barTotal : 0
                             // Allocate strictly proportional heights so stacked slices never exceed `totalHeight`.
                             Rectangle()
                                 .fill(segment.color.color.opacity(selected ? 0.95 : 0.72))
