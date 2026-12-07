@@ -85,7 +85,8 @@ struct SpendBarLineChartView: View {
 
         return GeometryReader { geometry in
             let left: CGFloat = 34
-            let plotHeight = max(1, geometry.size.height - 16)
+            let topInset: CGFloat = 4
+            let plotHeight = max(1, geometry.size.height - 16 - topInset)
             let plotWidth = max(1, geometry.size.width - left)
             let column = plotWidth / CGFloat(max(buckets.count, 1))
             let barWidth = min(column, 18, max(2.5, column * 0.56))
@@ -93,7 +94,7 @@ struct SpendBarLineChartView: View {
             ZStack(alignment: .topLeading) {
                 // Horizontal Y-axis gridlines and dollar labels.
                 ForEach(Array(ticks.enumerated()), id: \.offset) { index, tick in
-                    let y = plotHeight * (1 - CGFloat(tick / scale))
+                    let y = topInset + plotHeight * (1 - CGFloat(tick / scale))
                     Text(verbatim: SpendChart.axisLabel(tick))
                         .font(.system(size: 9))
                         .monospacedDigit()
@@ -122,7 +123,7 @@ struct SpendBarLineChartView: View {
                         scale: scale,
                         showLabel: dateLabels.contains(index)
                     )
-                    .offset(x: left + CGFloat(index) * column)
+                    .offset(x: left + CGFloat(index) * column, y: topInset)
                 }
 
                 // Connecting trend line + points overlay (the line half of 棒線グラフ).
@@ -131,7 +132,7 @@ struct SpendBarLineChartView: View {
                         for (index, day) in buckets.enumerated() {
                             let x = left + (CGFloat(index) + 0.5) * column
                             let ratio = min(1, max(0, day.total / scale))
-                            let y = plotHeight * (1 - CGFloat(ratio))
+                            let y = topInset + plotHeight * (1 - CGFloat(ratio))
                             if index == 0 {
                                 path.move(to: CGPoint(x: x, y: y))
                             } else {
@@ -153,7 +154,7 @@ struct SpendBarLineChartView: View {
                     if day.total > 0 || isSelected {
                         let x = left + (CGFloat(index) + 0.5) * column
                         let ratio = min(1, max(0, day.total / scale))
-                        let y = plotHeight * (1 - CGFloat(ratio))
+                        let y = topInset + plotHeight * (1 - CGFloat(ratio))
                         let size: CGFloat = isSelected ? 5.5 : 3.2
                         Circle()
                             .fill(lineTint)
@@ -248,8 +249,12 @@ struct SpendBarLineChartView: View {
     }
 
     private var legendRow: some View {
-        // Compact wrapped/horizontal legend naming top vendors/services and their cycle totals.
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 115), alignment: .leading)], alignment: .leading, spacing: 4) {
+        // Keep each swatch, vendor name, and total tightly grouped so amounts never drift toward the next column.
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 120), spacing: 12, alignment: .leading)],
+            alignment: .leading,
+            spacing: 4
+        ) {
             ForEach(chart.legend) { item in
                 HStack(spacing: 4) {
                     Circle()
@@ -258,10 +263,11 @@ struct SpendBarLineChartView: View {
                     Text(item.label)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    Spacer(minLength: 2)
                     Text(SpendChart.formatMoney(item.total, currency: chart.currency))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
+                        .fixedSize()
+                    Spacer(minLength: 0)
                 }
                 .font(.system(size: 10))
                 .accessibilityElement(children: .combine)
