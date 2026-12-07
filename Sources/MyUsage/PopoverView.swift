@@ -120,6 +120,9 @@ struct PopoverView: View {
                     }
                 }
                 .disabled(appearance.theme == .classic)
+                Picker("Gauge", selection: $appearance.gaugeMode) {
+                    ForEach(PopoverAppearance.GaugeMode.allCases) { Text($0.title).tag($0) }
+                }
                 Toggle("Show Links to Each Service", isOn: $appearance.showsLinks)
                 if availableSectionIDs.count > 1 {
                     Button("Reset Section Order") {
@@ -559,7 +562,7 @@ struct PopoverView: View {
                     }
                 }
                 HStack(spacing: 4) {
-                    Text(rate.usedText)
+                    Text(rate.countText(for: appearance.gaugeMode))
                         .monospacedDigit()
                         .accessibilityIdentifier("MyUsage.count")
                     // Only a band with an upper bound has a threshold to explain.
@@ -578,7 +581,8 @@ struct PopoverView: View {
                     }
                     Spacer()
                     if let percent = rate.percent {
-                        Text("\(number(percent))% used").fontWeight(.semibold).monospacedDigit()
+                        Text(appearance.gaugeMode.percentLabel(usedPercent: percent))
+                            .fontWeight(.semibold).monospacedDigit()
                             .accessibilityIdentifier("MyUsage.percent")
                     }
                 }
@@ -586,7 +590,7 @@ struct PopoverView: View {
                 switch rate.gauge {
                 case .share(let percent):
                     // The gauge of the other sections, in the neutral tone this bar always had.
-                    UsageGauge(usedPercent: percent, tint: .secondary)
+                    UsageGauge(usedPercent: percent, tint: .secondary, mode: appearance.gaugeMode)
                 case .highestBand:
                     // No threshold to measure against: a note, where a full bar could read as "all used".
                     Label(RateReading.highestBandText, systemImage: "arrow.up.to.line")

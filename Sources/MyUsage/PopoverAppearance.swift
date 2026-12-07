@@ -52,6 +52,87 @@ import SwiftUI
         }
     }
 
+    /// Whether quota gauges fill by consumed share (`Used`) or drain by remaining share (`Remaining`).
+    ///
+    /// Stored under ``PopoverAppearance/Key/gaugeMode`` and chosen from the **…** menu. Applies to every
+    /// ``UsageGauge`` and its paired percentage label across all sections while keeping warning colors tied
+    /// to the consumed share (`usedPercent`).
+    enum GaugeMode: String, CaseIterable, Identifiable, Sendable {
+        /// Fills from 0% (unused) to 100% (exhausted).
+        case used
+        /// Drains from 100% (full remaining quota) down to 0% (exhausted).
+        case remaining
+
+        var id: String { rawValue }
+
+        /// The menu item's title.
+        var title: String {
+            switch self {
+            case .used: return "Used"
+            case .remaining: return "Remaining"
+            }
+        }
+
+        /// Sanitizes `usedPercent` into `0...100`, treating non-finite values as `0`.
+        private static func clampedUsed(_ usedPercent: Double) -> Double {
+            guard usedPercent.isFinite else { return 0 }
+            return min(100, max(0, usedPercent))
+        }
+
+        /// Fractional bar fill (`0...1`) drawn by ``UsageGauge`` in this mode.
+        ///
+        /// - Parameter usedPercent: Consumed share from `0` to `100`.
+        /// - Returns: `usedPercent / 100` for `.used`, `(100 - usedPercent) / 100` for `.remaining`.
+        func fillShare(usedPercent: Double) -> Double {
+            let used = Self.clampedUsed(usedPercent)
+            switch self {
+            case .used: return used / 100
+            case .remaining: return (100 - used) / 100
+            }
+        }
+
+        /// Whole percentage (`0...100`) for display so `.used` and `.remaining` always sum to 100.
+        ///
+        /// - Parameter usedPercent: Consumed share from `0` to `100`.
+        /// - Returns: Rounded whole percentage matching this mode.
+        func displayPercent(usedPercent: Double) -> Int {
+            let used = Int(Self.clampedUsed(usedPercent).rounded())
+            switch self {
+            case .used: return used
+            case .remaining: return 100 - used
+            }
+        }
+
+        /// Percentage label synced with the bar, such as `"38% used"` or `"62% left"`.
+        ///
+        /// - Parameter usedPercent: Consumed share from `0` to `100`.
+        /// - Returns: Formatted percentage string with mode suffix.
+        func percentLabel(usedPercent: Double) -> String {
+            let value = displayPercent(usedPercent: usedPercent)
+            switch self {
+            case .used: return "\(value)% used"
+            case .remaining: return "\(value)% left"
+            }
+        }
+
+        /// Syncs pure percentage meter values (`"9% used"`, `"41% left"`) with the active gauge mode while leaving
+        /// money or token balances (`"$124.75 left"`, `"1.5B tokens left"`) unchanged.
+        ///
+        /// Called by ``QuotaCardView`` so switching modes updates cached `QuotaCard` rows immediately without
+        /// changing the persisted `Codable` schema.
+        ///
+        /// - Parameters:
+        ///   - value: The stored meter value string from `QuotaLine.meter`.
+        ///   - usedPercent: The row's consumed share (`0...100`).
+        /// - Returns: The mode-appropriate display text.
+        func displayedMeterValue(_ value: String, usedPercent: Double) -> String {
+            guard value.range(of: #"^\d{1,3}% (used|left)$"#, options: .regularExpression) != nil else {
+                return value
+            }
+            return percentLabel(usedPercent: usedPercent)
+        }
+    }
+
     /// The opacities the … menu offers, strongest first.
     static let opacities: [Double] = [1, 0.85, 0.7, 0.55, 0.4]
 
@@ -66,10 +147,13 @@ import SwiftUI
         static let showsLinks = "popover-shows-links-v1"
         static let activityFolded = "popover-activity-folded-v1"
         static let sectionOrder = "popover-section-order-v1"
+        static let gaugeMode = "popover-gauge-mode-v1"
     }
 
     @Published var theme: Theme { didSet { defaults?.set(theme.rawValue, forKey: Key.theme) } }
     @Published var scheme: Scheme { didSet { defaults?.set(scheme.rawValue, forKey: Key.scheme) } }
+    /// Whether quota gauges fill by consumed share (`.used`) or drain by remaining share (`.remaining`).
+    @Published var gaugeMode: GaugeMode { didSet { defaults?.set(gaugeMode.rawValue, forKey: Key.gaugeMode) } }
     /// Whether the Liquid Glass background blurs what lies behind the popover, as CSS `backdrop-filter: blur()`
     /// does.
     @Published var frosted: Bool { didSet { defaults?.set(frosted, forKey: Key.frosted) } }
@@ -95,6 +179,7 @@ import SwiftUI
         self.defaults = defaults
         theme = defaults?.string(forKey: Key.theme).flatMap(Theme.init(rawValue:)) ?? .liquidGlass
         scheme = defaults?.string(forKey: Key.scheme).flatMap(Scheme.init(rawValue:)) ?? .system
+        gaugeMode = defaults?.string(forKey: Key.gaugeMode).flatMap(GaugeMode.init(rawValue:)) ?? .used
         frosted = defaults?.object(forKey: Key.frosted) as? Bool ?? true
         // An opacity the menu does not offer, written by hand or by a later version, falls back to the default.
         let saved = defaults?.object(forKey: Key.opacity) as? Double
@@ -324,7 +409,8 @@ extension Color {
     }
 }
 
-/// A usage gauge as wide as its row: the share used, in the provider's colour, orange or red when it warns.
+/// A usage gauge as wide as its row: shows either consumed or remaining share in the provider's colour, orange
+/// or red when an allowance warns.
 ///
 /// It replaces the 48-point bar of 1.3, which the owner found hard to read. Used by ``QuotaCardView`` and by the
 /// CodeRabbit section's refill-rate band.
@@ -332,19 +418,25 @@ struct UsageGauge: View {
     /// The share used, 0 to 100. Values outside are drawn at the nearest end.
     let usedPercent: Double
     let tint: Color
+    /// Whether the capsule fills by consumed share (`.used`) or drains by remaining share (`.remaining`).
+    var mode: PopoverAppearance.GaugeMode = .used
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { proxy in
-            let share = min(100, max(0, usedPercent)) / 100
+            let share = mode.fillShare(usedPercent: usedPercent)
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.popoverWell)
                     .overlay(Capsule().strokeBorder(Color.popoverWellRim(for: colorScheme), lineWidth: 0.5))
-                // A share above zero stays visible as a dot, as CodeRabbit's bar does.
-                if share > 0 {
-                    Capsule().fill(tint).frame(width: max(6, proxy.size.width * share))
-                }
+                // Keep the fill mounted so toggling 0% <-> 100% glides smoothly across the track while any
+                // non-zero share stays visible as at least a 6 pt dot.
+                Capsule()
+                    .fill(tint)
+                    .frame(width: share > 0 ? max(6, proxy.size.width * share) : 0)
+                    .opacity(share > 0 ? 1 : 0)
+                    .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0), value: share)
             }
         }
         .frame(height: 6)

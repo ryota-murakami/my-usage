@@ -50,6 +50,16 @@ struct RateReading: Codable, Equatable {
         guard let threshold else { return "\(used) reviews used in the past 7 days" }
         return "\(used) out of \(threshold) reviews used"
     }
+
+    /// The count line for the chosen gauge mode: shows remaining reviews (`5 out of 50 reviews left`) in a
+    /// bounded band when `mode == .remaining`, and keeps ``usedText`` in `.used` mode or open-ended bands.
+    ///
+    /// - Parameter mode: The active ``PopoverAppearance/GaugeMode``.
+    /// - Returns: Mode-appropriate count text for the CodeRabbit refill panel.
+    func countText(for mode: PopoverAppearance.GaugeMode) -> String {
+        guard mode == .remaining, let threshold else { return usedText }
+        return "\(max(0, threshold - used)) out of \(threshold) reviews left"
+    }
 }
 
 /// Source-local calendar date and mutually exclusive review outcomes.

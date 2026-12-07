@@ -30,6 +30,33 @@ final class ReadingTests: XCTestCase {
         XCTAssertEqual(text, "84 reviews used in the past 7 days")
     }
 
+    func testBoundedBandCountTextSwitchesBetweenUsedAndRemainingAndClampsOverflowAtZero() {
+        // Arrange
+        let bounded = RateReading(hourly: 10, used: 45, threshold: 50, percent: 90, observed: nil)
+        let overThreshold = RateReading(hourly: 10, used: 53, threshold: 50, percent: 100, observed: nil)
+
+        // Act
+        let boundedUsed = bounded.countText(for: .used)
+        let boundedRemaining = bounded.countText(for: .remaining)
+        let overflowRemaining = overThreshold.countText(for: .remaining)
+
+        // Assert
+        XCTAssertEqual(boundedUsed, "45 out of 50 reviews used")
+        XCTAssertEqual(boundedRemaining, "5 out of 50 reviews left")
+        XCTAssertEqual(overflowRemaining, "0 out of 50 reviews left")
+    }
+
+    func testOpenEndedBandCountTextKeepsUsedWordingInRemainingMode() {
+        // Arrange
+        let openEnded = RateReading(hourly: 12, used: 84, threshold: nil, percent: nil, observed: nil)
+
+        // Act
+        let text = openEnded.countText(for: .remaining)
+
+        // Assert
+        XCTAssertEqual(text, "84 reviews used in the past 7 days")
+    }
+
     func testAThresholdWithoutAPercentageIsRejected() {
         // Arrange
         let rate = RateReading(hourly: 10, used: 45, threshold: 50, percent: nil, observed: nil)
