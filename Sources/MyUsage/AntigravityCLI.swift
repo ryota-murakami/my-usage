@@ -202,31 +202,60 @@ struct AntigravityCLI: AntigravityCLIRunner {
         }
     }
 
-    /// Verifies that `directory` is an owned `0700` directory containing only subdirectories and single-link regular
-    /// files (rejecting symlinks, hard-linked regular files, FIFOs, and sockets).
+    /// Verifies that `directory` is an owned `0700` directory containing only owned subdirectories, single-link
+    /// regular files, and internal symlinks whose resolved target is an owned single-link regular file inside
+    /// `directory` (such as `agy`'s `.gemini/antigravity-cli/cli.log -> log/cli-*.log`).
+    ///
+    /// Rejects external symlinks, dangling symlinks, symlinks to directories, hard-linked regular files, FIFOs, and
+    /// sockets. Called by `markPending`, `accept`, and `run` before every `agy` invocation.
     func checkHome(_ directory: URL) throws {
         try checkRoot()
         let fm = FileManager.default
         let attributes = try fm.attributesOfItem(atPath: directory.path)
         guard attributes[.type] as? FileAttributeType == .typeDirectory,
               attributes[.posixPermissions] as? Int == 0o700,
-              attributes[.ownerAccountID] as? UInt32 == getuid() else {
+              attributes[.ownerAccountID] as? UInt32 == getuid(),
+              let canonicalHome = Self.canonicalPath(directory.path) else {
             throw AntigravityCLIError.signInExpired
         }
+        let homePrefix = canonicalHome.hasSuffix("/") ? canonicalHome : canonicalHome + "/"
         var directories = [directory]
         while let parent = directories.popLast() {
             for entry in try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) {
                 let info = try fm.attributesOfItem(atPath: entry.path)
+                // Every entry inside the isolated profile must remain owned by the current user.
+                guard info[.ownerAccountID] as? UInt32 == getuid() else {
+                    throw AntigravityCLIError.signInExpired
+                }
                 switch info[.type] as? FileAttributeType {
                 case .typeDirectory:
                     directories.append(entry)
                 case .typeRegular where info[.referenceCount] as? Int == 1:
                     break
+                case .typeSymbolicLink:
+                    // agy maintains `.gemini/antigravity-cli/cli.log -> log/cli-*.log`; allow only owned symlinks
+                    // resolving to an owned single-link regular file strictly inside this profile directory.
+                    guard let target = Self.canonicalPath(entry.path),
+                          target.hasPrefix(homePrefix),
+                          let targetInfo = try? fm.attributesOfItem(atPath: target),
+                          targetInfo[.type] as? FileAttributeType == .typeRegular,
+                          targetInfo[.ownerAccountID] as? UInt32 == getuid(),
+                          targetInfo[.referenceCount] as? Int == 1 else {
+                        throw AntigravityCLIError.signInExpired
+                    }
                 default:
                     throw AntigravityCLIError.signInExpired
                 }
             }
         }
+    }
+
+    /// Resolves `path` with `realpath(3)` so containment checks compare canonical paths (handling `/var` vs
+    /// `/private/var` and rejecting dangling or cyclic symlinks).
+    private static func canonicalPath(_ path: String) -> String? {
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     func create(profile: UUID) throws {
