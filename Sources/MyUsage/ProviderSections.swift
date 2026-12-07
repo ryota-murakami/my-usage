@@ -11,6 +11,7 @@ struct ProviderSection<DragHandle: View>: View {
     var dragging: Bool = false
     private let dragHandle: DragHandle
     @State private var copiedAuthLink = false
+    @Environment(\.displayScale) private var displayScale
 
     init(
         model: ProviderModel,
@@ -58,7 +59,14 @@ struct ProviderSection<DragHandle: View>: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("MyUsage.\(model.id).invitation")
             }
-            ForEach(model.cards) { card in
+            ForEach(Array(model.cards.enumerated()), id: \.element.id) { index, card in
+                if index > 0 {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.09))
+                        .frame(height: 1 / displayScale)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
+                }
                 QuotaCardView(card: card, problem: model.problems[card.id], clock: model.clock,
                               provider: model.text.name, button: model.text.button, accent: model.text.accent)
             }
