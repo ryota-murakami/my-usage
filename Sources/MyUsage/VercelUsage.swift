@@ -152,11 +152,20 @@ enum VercelUsage {
         request(url: URL(string: "https://\(apiHost)/v2/teams")!, token: token, userAgent: userAgent)
     }
 
+    /// Whether `id` is a safe Vercel team identifier (`[A-Za-z0-9_-]{1,128}`).
+    static func isValidTeamID(_ id: String) -> Bool {
+        id.range(of: #"^[A-Za-z0-9_-]{1,128}$"#, options: .regularExpression) != nil
+    }
+
     /// Fetches one team's latest billing period and plan metadata by validated team ID.
     static func teamDetailRequest(teamID: String, token: String, userAgent: String) -> URLRequest {
-        var components = URLComponents(string: "https://\(apiHost)/v2/teams/\(teamID)")!
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = apiHost
+        components.path = "/v2/teams/\(teamID)"
         components.queryItems = [URLQueryItem(name: "teamId", value: teamID)]
-        return request(url: components.url!, token: token, userAgent: userAgent)
+        let url = components.url ?? URL(string: "https://\(apiHost)/v2/teams")!
+        return request(url: url, token: token, userAgent: userAgent)
     }
 
     /// Fetches FOCUS v1.3 JSONL billing charges for `[from, to)` on `teamID`.
@@ -224,7 +233,7 @@ enum VercelUsage {
 
     private static func parseTeamObject(_ object: [String: Any]) throws -> TeamInfo {
         guard let id = ClaudeConsole.text(object["id"]),
-              id.range(of: #"^[A-Za-z0-9_-]{1,128}$"#, options: .regularExpression) != nil,
+              isValidTeamID(id),
               let slug = ClaudeConsole.text(object["slug"]) else {
             throw FormatError(rule: .vercelTeam)
         }
@@ -297,6 +306,11 @@ enum VercelUsage {
             start = end < body.endIndex ? body.index(after: end) : body.endIndex
             guard slice.contains(where: { $0 != 0x20 && $0 != 0x09 && $0 != 0x0D }) else { continue }
             guard let row = try? decoder.decode(RawFocusRow.self, from: Data(slice)) else {
+                throw FormatError(rule: .vercelCharges)
+            }
+            // Require at least one FOCUS cost field and one service/category field so unrelated JSON triggers format_changed.
+            guard (row.BilledCost != nil || row.EffectiveCost != nil),
+                  (row.ServiceName != nil || row.ChargeCategory != nil) else {
                 throw FormatError(rule: .vercelCharges)
             }
             let billed = row.BilledCost ?? 0
@@ -645,7 +659,14 @@ enum VercelUsage {
         }
         let otherTotal = ranked.dropFirst(3).reduce(0.0) { $0 + $1.value }
         if otherTotal >= 0.005 {
-            legend.append(SpendLegendItem(label: "Other", total: otherTotal, color: otherColor))
+            if let existingIndex = legend.firstIndex(where: { $0.label == "Other" }) {
+                let existing = legend[existingIndex]
+                legend[existingIndex] = SpendLegendItem(
+                    label: existing.label, total: existing.total + otherTotal, color: existing.color
+                )
+            } else {
+                legend.append(SpendLegendItem(label: "Other", total: otherTotal, color: otherColor))
+            }
         }
 
         let days: [SpendDay] = allDays.map { date in
@@ -841,14 +862,14 @@ actor VercelSession: QuotaSource {
         case .team(let found): team = found
         case .problem(let problem): return ended(.problem(problem))
         }
-        guard generation == started else { return ProviderOutcome(snapshot: current()) }
+        guard !Task.isCancelled, generation == started else { return ProviderOutcome(snapshot: current()) }
 
         let reading: [QuotaCard]
         switch await fetchCards(team: team, token: token, now: max(now, clock())) {
         case .cards(let cards): reading = cards
         case .problem(let problem): return ended(.problem(problem))
         }
-        guard generation == started else { return ProviderOutcome(snapshot: current()) }
+        guard !Task.isCancelled, generation == started else { return ProviderOutcome(snapshot: current()) }
 
         do {
             try secrets.save(Data(token.utf8), account: Self.secretName, label: "MyUsage Vercel API token")
@@ -1078,7 +1099,12 @@ actor VercelSession: QuotaSource {
     // MARK: Persistence
 
     private func storedProfile() -> VercelProfile? {
-        defaults.data(forKey: Self.profileKey).flatMap { try? JSONDecoder().decode(VercelProfile.self, from: $0) }
+        guard let data = defaults.data(forKey: Self.profileKey),
+              let profile = try? JSONDecoder().decode(VercelProfile.self, from: data),
+              VercelUsage.isValidTeamID(profile.teamID) else {
+            return nil
+        }
+        return profile
     }
 
     private func save(profile: VercelProfile) {

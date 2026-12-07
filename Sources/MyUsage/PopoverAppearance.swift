@@ -370,13 +370,16 @@ struct ServiceLink: View {
 
 /// Polished link-button style for Classic theme: subtle hover tint, optical hit target, and `scale(0.96)` press.
 struct ClassicLinkButtonStyle: ButtonStyle {
+    var alignTrailing: Bool = false
+
     func makeBody(configuration: Configuration) -> some View {
-        ClassicLink(label: configuration.label, pressed: configuration.isPressed)
+        ClassicLink(label: configuration.label, pressed: configuration.isPressed, alignTrailing: alignTrailing)
     }
 
     private struct ClassicLink<Label: View>: View {
         let label: Label
         let pressed: Bool
+        let alignTrailing: Bool
         @State private var hovered = false
         @Environment(\.isEnabled) private var enabled
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -396,8 +399,8 @@ struct ClassicLinkButtonStyle: ButtonStyle {
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .onHover { hovered = $0 }
-                // Pull leading edge flush with text column while keeping the expanded hover background clean.
-                .padding(.leading, -6)
+                // Pull the aligned outer edge flush with the popover's 17pt margin while keeping hover padding clean.
+                .padding(alignTrailing ? .trailing : .leading, -6)
         }
     }
 }

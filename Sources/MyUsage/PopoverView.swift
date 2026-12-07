@@ -258,6 +258,11 @@ struct PopoverView: View {
             }
         }
         .coordinateSpace(name: "MyUsage.sections")
+        .onDisappear {
+            draggingID = nil
+            dragGrabOffset = 0
+            dragPointerY = 0
+        }
     }
 
     @ViewBuilder
@@ -665,7 +670,7 @@ struct PopoverView: View {
                     Text("Refresh")
                 }
             }
-            .buttonStyle(ClassicLinkButtonStyle())
+            .buttonStyle(ClassicLinkButtonStyle(alignTrailing: true))
             .disabled(!Self.refreshEnabled(codeRabbit: (model.enrolled, model.busy),
                                            providers: hub.models.map { ($0.connected, $0.busy) }))
         }

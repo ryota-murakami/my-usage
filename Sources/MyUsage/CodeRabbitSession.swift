@@ -1060,7 +1060,9 @@ struct URLSessionTransport: HTTPTransport {
         configuration.urlCredentialStorage = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = CodeRabbitSession.requestLimit
-        configuration.timeoutIntervalForResource = CodeRabbitSession.readLimit
+        // Per-request wall-clock limits are enforced by send(_:timeout:maxBytes:) via TaskGroup; keep URLSession's
+        // resource ceiling above the longest caller timeout (Vercel's 40s FOCUS stream) so it never truncates early.
+        configuration.timeoutIntervalForResource = max(CodeRabbitSession.readLimit, VercelSession.chargesRequestLimit + 20)
         session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     }
 

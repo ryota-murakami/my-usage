@@ -187,13 +187,17 @@ final class VercelUsageTests: XCTestCase {
 
         {"BilledCost":0.0,"EffectiveCost":4.25,"ChargeCategory":"Usage","ServiceProviderName":"Vercel","ServiceName":"Fluid Active CPU","ChargePeriodStart":"2026-12-01T16:00:00Z","BillingCurrency":"USD"}
         """.utf8)
-        let brokenJSONL = Data("{\"BilledCost\":1.0}\nnot-json\n".utf8)
+        let brokenJSONL = Data("{\"BilledCost\":1.0,\"ServiceName\":\"Pro\"}\nnot-json\n".utf8)
+        let unrelatedJSON = Data("{\"unexpected\":\"schema_change\"}\n".utf8)
 
         // Act
         let rows = try VercelUsage.focusCharges(from: validJSONL)
-        var thrown: Error?
+        var brokenError: Error?
         do { _ = try VercelUsage.focusCharges(from: brokenJSONL) }
-        catch { thrown = error }
+        catch { brokenError = error }
+        var unrelatedError: Error?
+        do { _ = try VercelUsage.focusCharges(from: unrelatedJSON) }
+        catch { unrelatedError = error }
 
         // Assert
         XCTAssertEqual(rows.count, 2)
@@ -201,7 +205,8 @@ final class VercelUsageTests: XCTestCase {
         XCTAssertEqual(rows[0].billedCost, 20.0)
         XCTAssertEqual(rows[1].serviceName, "Fluid Active CPU")
         XCTAssertEqual(rows[1].effectiveCost, 4.25)
-        XCTAssertEqual(thrown as? VercelUsage.FormatError, VercelUsage.FormatError(rule: .vercelCharges))
+        XCTAssertEqual(brokenError as? VercelUsage.FormatError, VercelUsage.FormatError(rule: .vercelCharges))
+        XCTAssertEqual(unrelatedError as? VercelUsage.FormatError, VercelUsage.FormatError(rule: .vercelCharges))
     }
 
     func testClassifyRoutesAIGatewayMarketplaceAndProPlanDeterministically() {

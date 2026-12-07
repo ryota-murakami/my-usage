@@ -268,6 +268,48 @@ final class VercelSessionTests: XCTestCase {
         XCTAssertTrue(refresh.events.isEmpty)
     }
 
+    func testCorruptedStoredProfileTeamIDIsIgnoredSafelyWithoutCrashing() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let badProfile = VercelProfile(teamID: "../bad path", teamSlug: "laststance", teamName: "Laststance", plan: "pro")
+        defaults.set(try JSONEncoder().encode(badProfile), forKey: VercelSession.profileKey)
+        let transport = ScriptedSiteTransport { _ in HTTPReply(status: 200) }
+        let (session, _, _) = makeSession(defaults: defaults, transport: transport)
+
+        // Act
+        let snap = await session.snapshot()
+        let refreshed = await session.refresh(.refresh, now: moment)
+
+        // Assert
+        XCTAssertFalse(snap.connected)
+        XCTAssertFalse(refreshed.snapshot.connected)
+        XCTAssertEqual(transport.requests.count, 0)
+    }
+
+    func testCancelledConnectNeverSavesTokenToKeychain() async {
+        // Arrange
+        let teamBody = teamJSON
+        let chargesBody = chargesJSONL
+        let transport = ScriptedSiteTransport { request in
+            if request.url?.path == "/v2/teams" { return HTTPReply(status: 200, body: teamBody) }
+            if request.url?.path == "/v1/billing/charges" { return HTTPReply(status: 200, body: chargesBody) }
+            return HTTPReply(status: 404)
+        }
+        let secrets = CountingSecretStore()
+        let (session, _, _) = makeSession(secrets: secrets, transport: transport)
+
+        // Act: start inside an already-cancelled task so cancellation is observed before Keychain save.
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await session.connect(token: "fake-cancelled-token", now: moment)
+        }
+        let outcome = await task.value
+
+        // Assert
+        XCTAssertFalse(outcome.snapshot.connected)
+        XCTAssertEqual(secrets.accounts, [])
+    }
+
     // MARK: ProviderModel Token Sign-In UI Flow
 
     @MainActor func testProviderModelTokenSignInValidatesClearsInputAndHandlesFailureAndSuccess() async {
