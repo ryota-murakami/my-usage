@@ -248,13 +248,14 @@ struct PopoverView: View {
                     )
                     .offset(y: isDragging ? dragVisualOffset(for: id) : 0)
                 }
-                .zIndex(isDragging ? 10 : 0)
                 // Measure the un-offset layout slot so drag swap math never feeds back into itself.
                 .onGeometryChange(for: CGRect.self) { proxy in
                     proxy.frame(in: .named("MyUsage.sections"))
                 } action: { frame in
                     sectionFrames[id] = frame
                 }
+                // Keep zIndex outermost so VStack receives it directly (modifiers after zIndex swallow layout zIndex).
+                .zIndex(isDragging ? 100 : 0)
             }
         }
         .coordinateSpace(name: "MyUsage.sections")
@@ -347,8 +348,11 @@ struct PopoverView: View {
     }
 
     private func dragVisualOffset(for id: String) -> CGFloat {
-        guard let slotMinY = sectionFrames[id]?.minY else { return 0 }
-        return (dragPointerY - dragGrabOffset) - slotMinY
+        guard let slot = sectionFrames[id] else { return 0 }
+        let rawMinY = dragPointerY - dragGrabOffset
+        let maxY = sectionFrames.values.map(\.maxY).max() ?? slot.maxY
+        let clampedMinY = min(max(0, rawMinY), max(0, maxY - slot.height))
+        return clampedMinY - slot.minY
     }
 
     /// The line between two parts of the CodeRabbit section. In Liquid Glass it stops short of the card's rim, so

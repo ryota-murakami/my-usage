@@ -212,25 +212,31 @@ struct SectionSurface: ViewModifier {
         switch theme {
         case .classic:
             let dragShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            let dark = colorScheme == .dark
             content
                 .background(
-                    dragShape.fill(
-                        dragging
-                            ? (colorScheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.04))
-                            : Color.clear
-                    )
+                    ZStack {
+                        if dragging {
+                            dragShape.fill(Color(nsColor: .windowBackgroundColor).opacity(dark ? 0.96 : 0.98))
+                        }
+                        dragShape.fill(
+                            dragging
+                                ? (dark ? Color.white.opacity(0.06) : Color.black.opacity(0.03))
+                                : Color.clear
+                        )
+                    }
                 )
                 .overlay(
                     dragShape.strokeBorder(
-                        dragging ? Color.accentColor.opacity(0.35) : Color.clear,
+                        dragging ? Color.accentColor.opacity(0.45) : Color.clear,
                         lineWidth: 1
                     )
                 )
                 .scaleEffect(dragging && !reduceMotion ? 1.012 : 1.0)
                 .shadow(
-                    color: dragging ? .black.opacity(colorScheme == .dark ? 0.35 : 0.12) : .clear,
-                    radius: dragging ? 10 : 0,
-                    y: dragging ? 4 : 0
+                    color: dragging ? .black.opacity(dark ? 0.42 : 0.16) : .clear,
+                    radius: dragging ? 12 : 0,
+                    y: dragging ? 5 : 0
                 )
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: dragging)
         case .liquidGlass:
@@ -238,13 +244,19 @@ struct SectionSurface: ViewModifier {
             let dark = colorScheme == .dark
             content
                 // In Dark mode the card sits just above the background, so the rim draws its edge more than the
-                // fill does (owner, 2026-12-04: "前面パネルの色もうちょいBGに近づけて").
+                // fill does (owner, 2026-12-04: "前面パネルの色もうちょいBGに近づけて"). While dragged, back the
+                // lifted card with an opaque elevated ground so underlying cards never bleed through.
                 .background(
-                    shape.fill(
-                        dark
-                            ? Color.white.opacity(dragging ? 0.065 : 0.032)
-                            : Color.white.opacity(dragging ? 0.78 : 0.62)
-                    )
+                    ZStack {
+                        if dragging {
+                            shape.fill(Color(nsColor: .windowBackgroundColor).opacity(dark ? 0.96 : 0.97))
+                        }
+                        shape.fill(
+                            dark
+                                ? Color.white.opacity(dragging ? 0.06 : 0.032)
+                                : Color.white.opacity(dragging ? 0.72 : 0.62)
+                        )
+                    }
                 )
                 // The light rim of glass: brighter at the top, as light falls on it; subtly accented while dragged.
                 .overlay(
