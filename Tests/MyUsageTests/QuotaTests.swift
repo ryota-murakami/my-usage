@@ -230,4 +230,35 @@ final class QuotaTests: XCTestCase {
         XCTAssertEqual(spoken, ["API credit (Ultra), $50.00 left, 75% used, ends in 16d 8h",
                                 "Weekly, 9% used, resets in 3d 2h", "Weekly, 9% used"])
     }
+
+    func testVoiceOverReadsCreditAndAllowanceRowsInRemainingAndUsedGaugeModes() {
+        // Arrange
+        let credit = (label: "API credit (Ultra)", used: 75.0, value: "$50.00 left", countdown: "16d 8h")
+        let muse = (label: "Weekly", used: 9.0, value: "9% used", countdown: "3d 2h")
+        let antigravity = (label: "Weekly", used: 59.0, value: "41% left", countdown: "4d 5h")
+        let vercelPro = (label: "Included credit", used: 61.5, value: "$7.70 left", countdown: "16d")
+
+        // Act
+        let spoken = [
+            QuotaCardView.spokenMeter(label: credit.label, usedPercent: credit.used, value: credit.value,
+                                      countdown: credit.countdown, kind: .credit, mode: .remaining),
+            QuotaCardView.spokenMeter(label: muse.label, usedPercent: muse.used, value: muse.value,
+                                      countdown: muse.countdown, kind: .allowance, mode: .remaining),
+            QuotaCardView.spokenMeter(label: antigravity.label, usedPercent: antigravity.used, value: antigravity.value,
+                                      countdown: antigravity.countdown, kind: .allowance, mode: .used),
+            QuotaCardView.spokenMeter(label: antigravity.label, usedPercent: antigravity.used, value: antigravity.value,
+                                      countdown: antigravity.countdown, kind: .allowance, mode: .remaining),
+            QuotaCardView.spokenMeter(label: vercelPro.label, usedPercent: vercelPro.used, value: vercelPro.value,
+                                      countdown: vercelPro.countdown, kind: .allowance, mode: .remaining)
+        ]
+
+        // Assert
+        XCTAssertEqual(spoken, [
+            "API credit (Ultra), $50.00 left, 25% left, ends in 16d 8h",
+            "Weekly, 91% left, resets in 3d 2h",
+            "Weekly, 59% used, resets in 4d 5h",
+            "Weekly, 41% left, resets in 4d 5h",
+            "Included credit, $7.70 left, resets in 16d"
+        ])
+    }
 }

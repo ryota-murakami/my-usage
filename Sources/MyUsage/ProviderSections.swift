@@ -68,7 +68,8 @@ struct ProviderSection<DragHandle: View>: View {
                         .accessibilityHidden(true)
                 }
                 QuotaCardView(card: card, problem: model.problems[card.id], clock: model.clock,
-                              provider: model.text.name, button: model.text.button, accent: model.text.accent)
+                              provider: model.text.name, button: model.text.button, accent: model.text.accent,
+                              gaugeMode: appearance.gaugeMode)
             }
             if !model.notice.isEmpty {
                 Label(model.notice, systemImage: "info.circle")
@@ -374,6 +375,8 @@ struct QuotaCardView: View {
     let button: String
     /// The colour of the card's gauges and badge.
     var accent: ProviderAccent = .blue
+    /// Whether meter gauges and percentage labels show consumed (`.used`) or remaining (`.remaining`) share.
+    var gaugeMode: PopoverAppearance.GaugeMode = .used
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -437,21 +440,23 @@ struct QuotaCardView: View {
         switch line {
         case .meter(let label, let usedPercent, let value, let ends, let kind):
             let countdown = ends.map { Quota.countdown(to: $0, now: clock) }
+            let shownValue = gaugeMode.displayedMeterValue(value, usedPercent: usedPercent)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     // The label takes what the value leaves. A long name gets a second line before it is cut short.
                     Text(label).lineLimit(2).truncationMode(.tail)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(value).monospacedDigit().lineLimit(1).fontWeight(.medium)
+                    Text(shownValue).monospacedDigit().lineLimit(1).fontWeight(.medium)
                 }
                 .font(.system(size: 12))
                 HStack(spacing: 8) {
                     UsageGauge(usedPercent: usedPercent,
-                               tint: tint(Quota.barTint(usedPercent: usedPercent, kind: kind)))
-                    // An allowance's value is its used share already; a credit shows the share beside its gauge.
+                               tint: tint(Quota.barTint(usedPercent: usedPercent, kind: kind)),
+                               mode: gaugeMode)
+                    // An allowance's value is its share already; a credit shows the share beside its gauge.
                     if case .credit = kind {
-                        Text("\(Quota.percent(usedPercent)) used").monospacedDigit().lineLimit(1)
+                        Text(gaugeMode.percentLabel(usedPercent: usedPercent)).monospacedDigit().lineLimit(1)
                             .foregroundStyle(.secondary)
                     }
                     if let countdown {
@@ -464,7 +469,7 @@ struct QuotaCardView: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Self.spokenMeter(label: label, usedPercent: usedPercent, value: value,
-                                                 countdown: countdown, kind: kind))
+                                                 countdown: countdown, kind: kind, mode: gaugeMode))
         case .amount(let label, let value):
             HStack(spacing: 8) {
                 Text(label).lineLimit(1)
@@ -490,19 +495,22 @@ struct QuotaCardView: View {
 
     /// What VoiceOver says for one meter row, which it reads as a single element.
     ///
-    /// A credit's value names the money left, so the used share is added; an allowance's value is the used
-    /// share already. A credit ends, an allowance resets.
+    /// A credit's value names the money left, so the percentage share is added in the active gauge mode; an
+    /// allowance's value already reflects its share (or remaining currency balance). A credit ends, an allowance resets.
     ///
     /// - Parameters:
-    ///   - value: The row's value text, such as `$50.00 left` or `9% used`.
+    ///   - value: The row's stored value text, such as `$50.00 left` or `9% used`.
     ///   - countdown: The row's countdown text, or `nil` when the row has no end.
+    ///   - mode: Whether percentage wording reflects consumed (`.used`) or remaining (`.remaining`) share.
     static func spokenMeter(label: String, usedPercent: Double, value: String, countdown: String?,
-                            kind: MeterKind) -> String {
+                            kind: MeterKind, mode: PopoverAppearance.GaugeMode = .used) -> String {
+        let shownValue = mode.displayedMeterValue(value, usedPercent: usedPercent)
         switch kind {
         case .credit:
-            return "\(label), \(value), \(Quota.percent(usedPercent)) used" + (countdown.map { ", ends in \($0)" } ?? "")
+            return "\(label), \(shownValue), \(mode.percentLabel(usedPercent: usedPercent))"
+                + (countdown.map { ", ends in \($0)" } ?? "")
         case .allowance:
-            return "\(label), \(value)" + (countdown.map { ", resets in \($0)" } ?? "")
+            return "\(label), \(shownValue)" + (countdown.map { ", resets in \($0)" } ?? "")
         }
     }
 

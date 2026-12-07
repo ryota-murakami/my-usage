@@ -252,6 +252,7 @@ import XCTest
     /// Draws the popover for a model, and for the further providers of `hub`, into `<folder>/<name>.png`.
     private func snapshot(_ model: UsageModel, hub: ProviderHub? = nil, named name: String, in folder: URL,
                           dark: Bool = false, theme: PopoverAppearance.Theme = .liquidGlass,
+                          gaugeMode: PopoverAppearance.GaugeMode = .used,
                           sectionOrder: [String] = []) throws {
         _ = NSApplication.shared
         // A look that saves nothing. The frosted blur needs a live window behind it, so the images draw the tint.
@@ -259,6 +260,7 @@ import XCTest
         appearance.theme = theme
         appearance.frosted = false
         appearance.opacity = 0.85
+        appearance.gaugeMode = gaugeMode
         if !sectionOrder.isEmpty { appearance.sectionOrder = sectionOrder }
         let view = PopoverView(model: model, hub: hub ?? ProviderHub(), appearance: appearance)
             .background(Color(nsColor: .windowBackgroundColor))
@@ -518,8 +520,34 @@ import XCTest
         try snapshot(ready, hub: reorderedHub, named: "49-sections-reordered-liquid-glass", in: folder, dark: true,
                      theme: .liquidGlass, sectionOrder: ["vercel", "muse", "coderabbit"])
 
+        // Used vs Remaining gauge comparison across all 5 providers in Liquid Glass and Classic (Light & Dark).
+        let warningMuseCard = MuseUsage.card(
+            MuseUsage.Subscription(percentUsed: 92, resetsAt: Date(timeIntervalSince1970: 1_796_126_400),
+                                   plan: "Pro", tokensLeft: "180M"),
+            now: moment
+        )
+        let allProvidersHub = ProviderHub(models: [
+            await makeProvider(ClaudeConsole.text, ControlledSource(ProviderSnapshot(cards: [consoleCards[1]], problems: [:], connected: true))),
+            await makeProvider(MuseUsage.text, ControlledSource(ProviderSnapshot(cards: [warningMuseCard], problems: [:], connected: true))),
+            await makeProvider(AntigravityUsage.text, ControlledSource(ProviderSnapshot(cards: [antigravityCards[0]], problems: [:], connected: true))),
+            await makeProvider(VercelUsage.text, paidVercelSource)
+        ])
+        allProvidersHub.visibleHeight = nil
+        try snapshot(ready, hub: allProvidersHub, named: "50-gauge-remaining-liquid-glass-light", in: folder,
+                     theme: .liquidGlass, gaugeMode: .remaining)
+        try snapshot(ready, hub: allProvidersHub, named: "51-gauge-remaining-liquid-glass-dark", in: folder,
+                     dark: true, theme: .liquidGlass, gaugeMode: .remaining)
+        try snapshot(ready, hub: allProvidersHub, named: "52-gauge-remaining-classic-light", in: folder,
+                     theme: .classic, gaugeMode: .remaining)
+        try snapshot(ready, hub: allProvidersHub, named: "53-gauge-remaining-classic-dark", in: folder,
+                     dark: true, theme: .classic, gaugeMode: .remaining)
+        try snapshot(ready, hub: allProvidersHub, named: "54-gauge-used-liquid-glass-dark", in: folder,
+                     dark: true, theme: .liquidGlass, gaugeMode: .used)
+        try snapshot(ready, hub: allProvidersHub, named: "55-gauge-used-classic-light", in: folder,
+                     theme: .classic, gaugeMode: .used)
+
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 49)
+        XCTAssertEqual(written.count, 55)
     }
 }
