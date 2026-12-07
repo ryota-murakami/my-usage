@@ -71,29 +71,40 @@ struct SpendChart: Equatable, Codable, Sendable {
         return max(0.10, exact)
     }
 
-    /// Formats a dollar/currency value cleanly for chart totals and day breakdowns (`$12.30`, `$0.06`, `$0.00`).
+    /// Formats a dollar/currency value cleanly for chart totals and day breakdowns (`$12.30`, `$0.06`, `-$4.00`).
+    ///
+    /// Bounds conversion so malformed huge floats can never trap on `Double -> Int` overflow.
     static func formatMoney(_ amount: Double, currency: String = "USD") -> String {
-        let safe = amount.isFinite ? max(0, amount) : 0
-        let minor = Int((safe * 100).rounded())
+        guard amount.isFinite else { return Quota.money(minor: 0, exponent: 2, currency: currency) }
+        let bounded = min(max(amount, -1_000_000_000_000.0), 1_000_000_000_000.0)
+        let minor = Int(exactly: (bounded * 100).rounded()) ?? 0
         return Quota.money(minor: minor, exponent: 2, currency: currency)
     }
 
-    /// Compact Y-axis tick label (`$0`, `$0.5`, `$5`, `$15`, `$1.2k`) that fits in the narrow popover margin.
-    static func axisLabel(_ value: Double) -> String {
-        guard value.isFinite, value > 0 else { return "$0" }
+    /// Compact Y-axis tick label (`$0`, `$0.5`, `$5`, `$15`, `€10`, `$1.2k`) using the chart's currency.
+    static func axisLabel(_ value: Double, currency: String = "USD") -> String {
+        let prefix: String
+        switch currency.uppercased() {
+        case "USD": prefix = "$"
+        case "EUR": prefix = "€"
+        case "GBP": prefix = "£"
+        case "JPY": prefix = "¥"
+        default: prefix = "\(currency.uppercased()) "
+        }
+        guard value.isFinite, value > 0 else { return "\(prefix)0" }
         if value >= 1_000 {
             let k = value / 1_000
             return abs(k - k.rounded()) < 1e-6
-                ? "$\(Int(k.rounded()))k"
-                : String(format: "$%.1fk", k)
+                ? "\(prefix)\(Int(k.rounded()))k"
+                : String(format: "%@%.1fk", prefix, k)
         }
         if value >= 10 || abs(value - value.rounded()) < 1e-6 {
-            return "$\(Int(value.rounded()))"
+            return "\(prefix)\(Int(value.rounded()))"
         }
         if abs(value * 10 - (value * 10).rounded()) < 1e-6 {
-            return String(format: "$%.1f", value)
+            return String(format: "%@%.1f", prefix, value)
         }
-        return String(format: "$%.2f", value)
+        return String(format: "%@%.2f", prefix, value)
     }
 }
 

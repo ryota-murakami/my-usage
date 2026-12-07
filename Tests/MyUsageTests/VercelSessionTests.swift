@@ -310,6 +310,95 @@ final class VercelSessionTests: XCTestCase {
         XCTAssertEqual(secrets.accounts, [])
     }
 
+    func testRetryWaitParsesZeroDelaySecondsAndHTTPDateHeaders() {
+        // Arrange: 2026-12-03T08:00:00Z + 120s = 2026-12-03T08:02:00Z.
+        let now = Date(timeIntervalSince1970: 1_796_284_800)
+
+        // Act
+        let zero = VercelSession.retryWait(from: "0", now: now)
+        let httpDate = VercelSession.retryWait(from: "Thu, 03 Dec 2026 08:02:00 GMT", now: now)
+        let pastDate = VercelSession.retryWait(from: "Thu, 03 Dec 2026 07:00:00 GMT", now: now)
+        let invalid = VercelSession.retryWait(from: "not-a-date", now: now)
+
+        // Assert
+        XCTAssertEqual(zero, 0)
+        XCTAssertEqual(httpDate, 120, accuracy: 1)
+        XCTAssertEqual(pastDate, 0)
+        XCTAssertEqual(invalid, VercelSession.defaultRetryWait)
+    }
+
+    func testOptionalEndpoint429PreservesItsOwnBackoffWhilePrimaryBillingSucceeds() async {
+        // Arrange
+        let clock = ManualClock(moment)
+        let teamBody = teamJSON
+        let chargesBody = chargesJSONL
+        let transport = ScriptedSiteTransport { request in
+            switch request.url?.path {
+            case "/v2/teams", "/v2/teams/team_laststance_fake": return HTTPReply(status: 200, body: teamBody)
+            case "/v1/billing/charges": return HTTPReply(status: 200, body: chargesBody)
+            case "/v1/credits": return HTTPReply(status: 429, headers: ["Retry-After": "300"])
+            default: return HTTPReply(status: 200, body: Data("[]".utf8))
+            }
+        }
+        let (session, _, _) = makeSession(transport: transport, clock: clock)
+
+        // Act: connect succeeds despite /v1/credits 429; next scheduled refresh skips /v1/credits while still reading charges.
+        let connected = await session.connect(token: "fake-token", now: clock.now)
+        let creditCallsAfterConnect = transport.paths.filter { $0 == "/v1/credits" }.count
+        clock.advance(60)
+        let scheduled = await session.refresh(.scheduled, now: clock.now)
+        let creditCallsAfterScheduled = transport.paths.filter { $0 == "/v1/credits" }.count
+
+        // Assert
+        XCTAssertEqual(connected.result, .connected)
+        XCTAssertEqual(scheduled.events, [ProviderEvent(account: nil, code: .ready, detail: nil)])
+        XCTAssertEqual(creditCallsAfterConnect, 1)
+        XCTAssertEqual(creditCallsAfterScheduled, 1)
+    }
+
+    func testStale429FromDisconnectedRefreshDoesNotBlockReconnectedSession() async {
+        // Arrange
+        let clock = ManualClock(moment)
+        let teamBody = teamJSON
+        let chargesBody = chargesJSONL
+        let base = ScriptedSiteTransport { request in
+            switch request.url?.path {
+            case "/v2/teams", "/v2/teams/team_laststance_fake": return HTTPReply(status: 200, body: teamBody)
+            case "/v1/billing/charges": return HTTPReply(status: 200, body: chargesBody)
+            default: return HTTPReply(status: 200, body: Data("[]".utf8))
+            }
+        }
+        let hooked = HookedSiteTransport(base)
+        let (session, _, _) = makeSession(transport: hooked, clock: clock)
+        _ = await session.connect(token: "fake-token-1", now: clock.now)
+
+        // While refresh #1 is in flight on /v1/billing/charges, disconnect & reconnect, then return 429 to refresh #1.
+        base.answer { request in
+            if request.url?.path == "/v1/billing/charges" { return HTTPReply(status: 429, headers: ["Retry-After": "600"]) }
+            return HTTPReply(status: 200, body: teamBody)
+        }
+        hooked.beforeAnswering { request in
+            guard request.url?.path == "/v1/billing/charges" else { return }
+            hooked.beforeAnswering(nil)
+            _ = await session.remove("vercel")
+            base.answer { req in
+                switch req.url?.path {
+                case "/v2/teams", "/v2/teams/team_laststance_fake": return HTTPReply(status: 200, body: teamBody)
+                case "/v1/billing/charges": return HTTPReply(status: 200, body: chargesBody)
+                default: return HTTPReply(status: 200, body: Data("[]".utf8))
+                }
+            }
+            _ = await session.connect(token: "fake-token-2", now: clock.now)
+        }
+
+        // Act
+        _ = await session.refresh(.scheduled, now: clock.now)
+        let followUp = await session.refresh(.scheduled, now: clock.now)
+
+        // Assert: new session's automatic refresh runs cleanly instead of hitting the stale 429 backoff.
+        XCTAssertEqual(followUp.events, [ProviderEvent(account: nil, code: .ready, detail: nil)])
+    }
+
     // MARK: ProviderModel Token Sign-In UI Flow
 
     @MainActor func testProviderModelTokenSignInValidatesClearsInputAndHandlesFailureAndSuccess() async {

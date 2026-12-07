@@ -92,10 +92,10 @@ struct SpendBarLineChartView: View {
             let barWidth = min(column, 18, max(2.5, column * 0.56))
 
             ZStack(alignment: .topLeading) {
-                // Horizontal Y-axis gridlines and dollar labels.
+                // Horizontal Y-axis gridlines and currency labels.
                 ForEach(Array(ticks.enumerated()), id: \.offset) { index, tick in
                     let y = topInset + plotHeight * (1 - CGFloat(tick / scale))
-                    Text(verbatim: SpendChart.axisLabel(tick))
+                    Text(verbatim: SpendChart.axisLabel(tick, currency: chart.currency))
                         .font(.system(size: 9))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -208,10 +208,11 @@ struct SpendBarLineChartView: View {
                 if totalHeight > 0 {
                     VStack(spacing: 0) {
                         ForEach(Array(day.segments.reversed().enumerated()), id: \.offset) { _, segment in
-                            let share = day.total > 0 ? segment.amount / day.total : 0
+                            let share = day.total > 0 ? max(0, segment.amount) / day.total : 0
+                            // Allocate strictly proportional heights so stacked slices never exceed `totalHeight`.
                             Rectangle()
                                 .fill(segment.color.color.opacity(selected ? 0.95 : 0.72))
-                                .frame(height: max(1, totalHeight * CGFloat(share)))
+                                .frame(height: totalHeight * CGFloat(share))
                         }
                     }
                     .frame(width: barWidth, height: totalHeight)

@@ -105,7 +105,7 @@ final class VercelUsageTests: XCTestCase {
         XCTAssertEqual(thrown as? VercelUsage.FormatError, VercelUsage.FormatError(rule: .vercelTeam))
     }
 
-    func testTeamFromListPrefersLaststanceAndFallsBackToSoleScopedTeam() throws {
+    func testTeamFromListMatchesOnlyLaststanceAndRejectsUnrelatedSoleTeam() throws {
         // Arrange
         let twoTeams = Data(#"""
         {
@@ -115,27 +115,28 @@ final class VercelUsageTests: XCTestCase {
           ]
         }
         """#.utf8)
-        let soleTeam = Data(#"{"teams": [{"id": "team_only", "slug": "scoped", "name": "Scoped"}]}"#.utf8)
+        let unrelatedSole = Data(#"{"teams": [{"id": "team_only", "slug": "other", "name": "Other"}]}"#.utf8)
         let ambiguous = Data(#"""
         {"teams": [{"id": "team_a", "slug": "a"}, {"id": "team_b", "slug": "b"}]}
         """#.utf8)
 
         // Act
         let preferred = try VercelUsage.teamFromList(from: twoTeams)
-        let sole = try VercelUsage.teamFromList(from: soleTeam)
+        let rejectedSole = try VercelUsage.teamFromList(from: unrelatedSole)
         let none = try VercelUsage.teamFromList(from: ambiguous)
 
         // Assert
         XCTAssertEqual(preferred?.id, "team_last")
-        XCTAssertEqual(sole?.id, "team_only")
+        XCTAssertNil(rejectedSole)
         XCTAssertNil(none)
     }
 
-    func testAIGatewayCreditsAcceptsStringAndNumericDecimalsAndRejectsNegatives() throws {
-        // Arrange: live AI Gateway returns decimal strings; keep numeric tolerance too.
+    func testAIGatewayCreditsAcceptsStringAndNumericDecimalsAndRejectsNegativesOrOverflow() throws {
+        // Arrange: live AI Gateway returns decimal strings; keep numeric tolerance and cap huge values.
         let stringBody = Data(#"{"balance":"4.93830661","token_pass":null,"total_used":"0.06169339"}"#.utf8)
         let numericBody = Data(#"{"balance":18.5,"total_used":1.5}"#.utf8)
         let negativeBody = Data(#"{"balance":"-1.0","total_used":"2.0"}"#.utf8)
+        let overflowBody = Data(#"{"balance":"1e17","total_used":"0"}"#.utf8)
         let missingBody = Data(#"{"balance":"5.0"}"#.utf8)
 
         // Act
@@ -144,6 +145,9 @@ final class VercelUsageTests: XCTestCase {
         var negativeError: Error?
         do { _ = try VercelUsage.aiGatewayCredits(from: negativeBody) }
         catch { negativeError = error }
+        var overflowError: Error?
+        do { _ = try VercelUsage.aiGatewayCredits(from: overflowBody) }
+        catch { overflowError = error }
         var missingError: Error?
         do { _ = try VercelUsage.aiGatewayCredits(from: missingBody) }
         catch { missingError = error }
@@ -157,6 +161,7 @@ final class VercelUsageTests: XCTestCase {
         XCTAssertEqual(fromNumber.totalUsed, 1.5)
         XCTAssertTrue(fromNumber.isPaid(purchasedInCycle: 0))
         XCTAssertEqual(negativeError as? VercelUsage.FormatError, VercelUsage.FormatError(rule: .vercelCredits))
+        XCTAssertEqual(overflowError as? VercelUsage.FormatError, VercelUsage.FormatError(rule: .vercelCredits))
         XCTAssertEqual(missingError as? VercelUsage.FormatError, VercelUsage.FormatError(rule: .vercelCredits))
     }
 
@@ -343,7 +348,7 @@ final class VercelUsageTests: XCTestCase {
         XCTAssertEqual(marketChart.legend.map(\.label), ["Neon", "Upstash"])
         XCTAssertEqual(marketChart.legend.map(\.color), [.green, .teal])
 
-        // AI Gateway card: Free tier gauge ($4.94 left) + colored spend bar-line chart mirroring $0.06 live spend.
+        // AI Gateway card: Free tier gauge ($4.94 left) + honest empty chart when FOCUS has no dated rows.
         XCTAssertEqual(cards[2].title, "AI Gateway")
         XCTAssertEqual(cards[2].badge, "Free")
         guard case .meter(let aiLabel, let aiUsed, let aiValue, let aiEnds, let aiKind) = cards[2].lines[0] else {
@@ -357,8 +362,59 @@ final class VercelUsageTests: XCTestCase {
         guard case .spendChart(let aiChart) = cards[2].lines[1] else {
             return XCTFail("Expected spend chart on AI Gateway card")
         }
-        XCTAssertEqual(aiChart.totalLabel, "$0.06")
-        XCTAssertNil(aiChart.emptyMessage)
+        XCTAssertEqual(aiChart.totalLabel, "$0.00")
+        XCTAssertEqual(aiChart.emptyMessage, "No dated AI Gateway charges this cycle · $0.06 used total")
+        XCTAssertTrue(aiChart.days.allSatisfy { $0.segments.isEmpty })
+    }
+
+    func testSignedRefundsNetOutInMarketplaceAndUnavailableCreditsAreShownExplicitly() throws {
+        // Arrange: $10 Neon charge + -$4 Neon refund; plus 4 distinct services including one literally named "Other".
+        let team = VercelUsage.TeamInfo(
+            id: "team_laststance", slug: "laststance", name: "Laststance", plan: "pro",
+            periodStart: periodStart, periodEnd: periodEnd, includedCreditUSD: 20.0
+        )
+        let day1 = try XCTUnwrap(Quota.timestamp("2026-12-01T16:00:00Z"))
+        let charges: [VercelUsage.FocusCharge] = [
+            .init(billedCost: 10.0, effectiveCost: 10.0, chargeCategory: "Usage",
+                  serviceProviderName: "Neon", publisherName: "Neon", serviceCategory: "Databases",
+                  xServiceCategory: nil, serviceName: "Neon Compute", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: day1, billingCurrency: "USD"),
+            .init(billedCost: -4.0, effectiveCost: -4.0, chargeCategory: "Usage",
+                  serviceProviderName: "Neon", publisherName: "Neon", serviceCategory: "Databases",
+                  xServiceCategory: nil, serviceName: "Neon Refund", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: day1, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 5.0, chargeCategory: "Usage",
+                  serviceProviderName: "Vercel", publisherName: "Vercel", serviceCategory: nil,
+                  xServiceCategory: nil, serviceName: "Other", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: day1, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 4.0, chargeCategory: "Usage",
+                  serviceProviderName: "Vercel", publisherName: "Vercel", serviceCategory: nil,
+                  xServiceCategory: nil, serviceName: "Functions", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: day1, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 3.0, chargeCategory: "Usage",
+                  serviceProviderName: "Vercel", publisherName: "Vercel", serviceCategory: nil,
+                  xServiceCategory: nil, serviceName: "Edge", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: day1, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 1.0, chargeCategory: "Usage",
+                  serviceProviderName: "Vercel", publisherName: "Vercel", serviceCategory: nil,
+                  xServiceCategory: nil, serviceName: "Analytics", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: day1, billingCurrency: "USD")
+        ]
+        let summary = VercelUsage.summarize(charges, periodStart: periodStart, periodEnd: periodEnd, now: now)
+
+        // Act: aiCredits is nil (e.g. 401/403 from credits endpoint).
+        let cards = VercelUsage.cards(team: team, summary: summary, aiCredits: nil, installedIntegrations: [], now: now)
+
+        // Assert: Marketplace total nets to $6.00; Pro legend tail uses distinct "Other services" label; AI Gateway surfaces Credits Unavailable.
+        guard case .spendChart(let proChart) = cards[0].lines.last else {
+            return XCTFail("Expected Pro spendChart")
+        }
+        XCTAssertEqual(proChart.legend.map(\.label), ["Other", "Functions", "Edge", "Other services"])
+        guard case .spendChart(let marketChart) = cards[1].lines[0] else {
+            return XCTFail("Expected Marketplace spendChart")
+        }
+        XCTAssertEqual(marketChart.totalLabel, "$6.00")
+        XCTAssertEqual(cards[2].lines[0], .amount(label: "Credits", value: "Unavailable"))
     }
 
     func testMarketplaceZeroSpendListsInstalledIntegrationsAndAIGatewaySwitchesToPaidCredits() throws {
@@ -413,14 +469,18 @@ final class VercelUsageTests: XCTestCase {
 
     // MARK: SpendChart Math & Captions
 
-    func testSpendChartAutoScalesNicelyFromSmallCentsToThousands() {
+    func testSpendChartAutoScalesNicelyFromSmallCentsToThousandsAndHonorsCurrency() {
         // Arrange & Act
         let ceilings = [0.0, 0.06, 0.14, 0.42, 1.80, 4.10, 12.30, 84.0, 1_150.0].map(SpendChart.niceCeiling)
-        let labels = [0.0, 0.10, 0.50, 1.50, 5.0, 15.0, 1_000.0, 1_500.0].map(SpendChart.axisLabel)
+        let labels = [0.0, 0.10, 0.50, 1.50, 5.0, 15.0, 1_000.0, 1_500.0].map { SpendChart.axisLabel($0) }
+        let eurLabels = [0.0, 5.0, 10.0].map { SpendChart.axisLabel($0, currency: "EUR") }
+        let hugeFormatted = SpendChart.formatMoney(1e20, currency: "USD")
 
         // Assert
         XCTAssertEqual(ceilings, [1.0, 0.10, 0.15, 0.50, 2.0, 5.0, 15.0, 100.0, 1_500.0])
         XCTAssertEqual(labels, ["$0", "$0.1", "$0.5", "$1.5", "$5", "$15", "$1k", "$1.5k"])
+        XCTAssertEqual(eurLabels, ["€0", "€5", "€10"])
+        XCTAssertTrue(hugeFormatted.hasPrefix("$"))
     }
 
     func testSpendChartSelectedDayDefaultsToPeakAndBreaksTiesByLatestDate() {

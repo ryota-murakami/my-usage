@@ -218,17 +218,14 @@ enum VercelUsage {
         return try parseTeamObject(object)
     }
 
-    /// Decodes `GET /v2/teams` (`{"teams": [...]}`), preferring `preferredSlug` or the sole scoped team.
+    /// Decodes `GET /v2/teams` (`{"teams": [...]}`), matching only `preferredSlug` so another team is never saved as Laststance.
     static func teamFromList(from body: Data, preferredSlug: String = targetTeamSlug) throws -> TeamInfo? {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let list = object["teams"] as? [[String: Any]] else {
             throw FormatError(rule: .vercelTeam)
         }
         let decoded = try list.map(parseTeamObject)
-        if let preferred = decoded.first(where: { $0.slug.caseInsensitiveCompare(preferredSlug) == .orderedSame }) {
-            return preferred
-        }
-        return decoded.count == 1 ? decoded[0] : nil
+        return decoded.first(where: { $0.slug.caseInsensitiveCompare(preferredSlug) == .orderedSame })
     }
 
     private static func parseTeamObject(_ object: [String: Any]) throws -> TeamInfo {
@@ -252,11 +249,12 @@ enum VercelUsage {
         )
     }
 
-    /// Decodes `GET https://ai-gateway.vercel.sh/v1/credits`, accepting both string and numeric decimals.
+    /// Decodes `GET https://ai-gateway.vercel.sh/v1/credits`, accepting string/numeric decimals within safe currency bounds.
     static func aiGatewayCredits(from body: Data) throws -> AIGatewayCredits {
+        let maxCredit = 1_000_000_000.0
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let balance = decimalDouble(object["balance"]), balance >= 0,
-              let totalUsed = decimalDouble(object["total_used"]), totalUsed >= 0 else {
+              let balance = decimalDouble(object["balance"]), balance >= 0, balance <= maxCredit,
+              let totalUsed = decimalDouble(object["total_used"]), totalUsed >= 0, totalUsed <= maxCredit else {
             throw FormatError(rule: .vercelCredits)
         }
         return AIGatewayCredits(balance: balance, totalUsed: totalUsed)
@@ -400,35 +398,36 @@ enum VercelUsage {
         var aiTotals: [String: Double] = [:]
 
         for row in charges {
-            let cost = max(0, row.effectiveCost)
-            let billed = max(0, row.billedCost)
+            // Preserve signed FOCUS v1.3 costs so negative usage refunds net out accurately in totals.
+            let cost = row.effectiveCost
+            let billed = row.billedCost
             let day = row.chargePeriodStart.map(pacificDayKey) ?? allDays.last ?? pacificDayKey(now)
             switch classify(row) {
             case .proPlan(let service, let isSubscription):
                 if isSubscription {
-                    proSub += billed > 0 ? billed : cost
+                    proSub += billed != 0 ? billed : cost
                 } else {
                     proUsage += cost
                     proOverage += billed
-                    if cost > 0 {
+                    if cost != 0 {
                         proTotals[service, default: 0] += cost
                         proDaily[day, default: [:]][service, default: 0] += cost
                     }
                 }
             case .marketplace(let vendor):
-                let amount = cost > 0 ? cost : billed
+                let amount = cost != 0 ? cost : billed
                 marketTotal += amount
-                marketTotals[vendor, default: 0] += amount
-                if amount > 0 {
+                if amount != 0 {
+                    marketTotals[vendor, default: 0] += amount
                     marketDaily[day, default: [:]][vendor, default: 0] += amount
                 }
             case .aiGateway(let service, let isPurchase):
                 if isPurchase {
-                    aiPurchased += billed > 0 ? billed : cost
+                    aiPurchased += billed != 0 ? billed : cost
                 } else {
-                    let amount = cost > 0 ? cost : billed
+                    let amount = cost != 0 ? cost : billed
                     aiUsage += amount
-                    if amount > 0 {
+                    if amount != 0 {
                         aiTotals[service, default: 0] += amount
                         aiDaily[day, default: [:]][service, default: 0] += amount
                     }
@@ -550,7 +549,7 @@ enum VercelUsage {
             retrieved: now
         ))
 
-        // 3. AI Gateway card (Free tier / Paid credits gauge + colored spend bar-line chart)
+        // 3. AI Gateway card (Free tier / Paid credits gauge + dated FOCUS spend bar-line chart)
         var aiLines: [QuotaLine] = []
         var aiBadge: String?
         if let credits = aiCredits {
@@ -569,29 +568,29 @@ enum VercelUsage {
                     value: SpendChart.formatMoney(summary.aiGatewayPurchasedCost, currency: summary.currency)
                 ))
             }
+        } else {
+            // Surface explicit state instead of silently omitting credit balance when the credits API is unavailable.
+            aiLines.append(.amount(label: "Credits", value: "Unavailable"))
         }
-        // If FOCUS v1.3 has daily AI Gateway rows, chart them; otherwise mirror live total_used cleanly so free-tier
-        // usage still renders a colored bar-line visual matching the gauge above.
-        var aiDaily = summary.aiGatewayDailyByService
-        var aiTotals = summary.aiGatewayServiceTotals
-        var aiDisplayTotal = summary.aiGatewayUsageCost
-        if aiDisplayTotal < 0.0001, let credits = aiCredits, credits.totalUsed >= 0.0001 {
-            let todayKey = summary.allDays.last ?? pacificDayKey(now)
-            aiDaily[todayKey] = ["AI Gateway": credits.totalUsed]
-            aiTotals["AI Gateway"] = credits.totalUsed
-            aiDisplayTotal = credits.totalUsed
+        // Chart strictly dated FOCUS v1.3 AI Gateway rows; never fabricate a date for undated lifetime `total_used`.
+        let aiEmptyMessage: String
+        if let credits = aiCredits, credits.totalUsed >= 0.005 {
+            let lifetime = SpendChart.formatMoney(credits.totalUsed, currency: summary.currency)
+            aiEmptyMessage = "No dated AI Gateway charges this cycle · \(lifetime) used total"
+        } else {
+            aiEmptyMessage = "No AI Gateway spend this cycle"
         }
         let aiChart = buildSpendChart(
             periodLabel: summary.periodLabel,
-            total: aiDisplayTotal,
+            total: summary.aiGatewayUsageCost,
             currency: summary.currency,
             allDays: summary.allDays,
-            dailyBySeries: aiDaily,
-            seriesTotals: aiTotals,
+            dailyBySeries: summary.aiGatewayDailyByService,
+            seriesTotals: summary.aiGatewayServiceTotals,
             palette: [.purple, .indigo, .teal, .pink],
             lineColor: .purple,
             fixedVendorColors: false,
-            emptyMessage: "No AI Gateway spend this cycle"
+            emptyMessage: aiEmptyMessage
         )
         aiLines.append(.spendChart(aiChart))
         result.append(QuotaCard(
@@ -653,20 +652,15 @@ enum VercelUsage {
             }
         }
         let otherColor: SpendSeriesColor = .indigo
+        // Keep the folded tail identity distinct if a top-3 vendor/service itself is named "Other".
+        let tailLabel = topSet.contains("Other") ? "Other services" : "Other"
 
         var legend: [SpendLegendItem] = topNames.map { name in
             SpendLegendItem(label: name, total: seriesTotals[name] ?? 0, color: colorMap[name] ?? lineColor)
         }
         let otherTotal = ranked.dropFirst(3).reduce(0.0) { $0 + $1.value }
         if otherTotal >= 0.005 {
-            if let existingIndex = legend.firstIndex(where: { $0.label == "Other" }) {
-                let existing = legend[existingIndex]
-                legend[existingIndex] = SpendLegendItem(
-                    label: existing.label, total: existing.total + otherTotal, color: existing.color
-                )
-            } else {
-                legend.append(SpendLegendItem(label: "Other", total: otherTotal, color: otherColor))
-            }
+            legend.append(SpendLegendItem(label: tailLabel, total: otherTotal, color: otherColor))
         }
 
         let days: [SpendDay] = allDays.map { date in
@@ -679,11 +673,12 @@ enum VercelUsage {
             }
             let dayOther = entries.filter { !topSet.contains($0.key) }.values.reduce(0.0, +)
             if dayOther > 0 {
-                segments.append(SpendSegment(label: "Other", amount: dayOther, color: otherColor))
+                segments.append(SpendSegment(label: tailLabel, amount: dayOther, color: otherColor))
             }
             return SpendDay(date: date, segments: segments)
         }
 
+        let hasPositiveBars = days.contains { $0.total >= 0.0001 }
         return SpendChart(
             periodLabel: periodLabel,
             totalLabel: SpendChart.formatMoney(total, currency: currency),
@@ -691,7 +686,7 @@ enum VercelUsage {
             days: days,
             legend: legend,
             lineColor: lineColor,
-            emptyMessage: total < 0.0001 ? emptyMessage : nil
+            emptyMessage: (abs(total) < 0.0001 && !hasPositiveBars) ? emptyMessage : nil
         )
     }
 
@@ -824,8 +819,12 @@ actor VercelSession: QuotaSource {
     private let transport: HTTPTransport
     private let userAgent: String
     private let clock: @Sendable () -> Date
+    /// Primary billing (teams/charges) 429 backoff deadline.
     private var retryAfter: Date?
-    /// Incremented on Disconnect so an in-flight connect or refresh drops its result.
+    /// Separate per-endpoint 429 backoff deadlines for optional supplemental reads.
+    private var aiCreditsRetryAfter: Date?
+    private var integrationsRetryAfter: Date?
+    /// Incremented on Disconnect so an in-flight connect or refresh drops its result and backoff.
     private var generation = 0
 
     nonisolated var supportsTokenSignIn: Bool { true }
@@ -858,14 +857,14 @@ actor VercelSession: QuotaSource {
         }
         let started = generation
         let team: VercelUsage.TeamInfo
-        switch await resolveTeam(token: token) {
+        switch await resolveTeam(token: token, generation: started) {
         case .team(let found): team = found
         case .problem(let problem): return ended(.problem(problem))
         }
         guard !Task.isCancelled, generation == started else { return ProviderOutcome(snapshot: current()) }
 
         let reading: [QuotaCard]
-        switch await fetchCards(team: team, token: token, now: max(now, clock())) {
+        switch await fetchCards(team: team, token: token, trigger: .signIn, generation: started, now: max(now, clock())) {
         case .cards(let cards): reading = cards
         case .problem(let problem): return ended(.problem(problem))
         }
@@ -879,6 +878,7 @@ actor VercelSession: QuotaSource {
         let profile = VercelProfile(teamID: team.id, teamSlug: team.slug, teamName: team.name, plan: team.plan)
         save(profile: profile)
         save(reading: StoredReading(cards: reading, problem: nil))
+        // Primary connect succeeded; clear primary backoff while preserving any per-endpoint optional backoffs.
         retryAfter = nil
         return ProviderOutcome(
             snapshot: current(),
@@ -902,7 +902,7 @@ actor VercelSession: QuotaSource {
 
         let started = generation
         let team: VercelUsage.TeamInfo
-        switch await fetchTeamDetail(teamID: profile.teamID, fallback: profile, token: token) {
+        switch await fetchTeamDetail(teamID: profile.teamID, fallback: profile, token: token, generation: started) {
         case .team(let found): team = found
         case .problem(let problem):
             guard generation == started else { return ProviderOutcome(snapshot: current()) }
@@ -910,9 +910,10 @@ actor VercelSession: QuotaSource {
         }
         guard generation == started else { return ProviderOutcome(snapshot: current()) }
 
-        switch await fetchCards(team: team, token: token, now: max(now, clock())) {
+        switch await fetchCards(team: team, token: token, trigger: trigger, generation: started, now: max(now, clock())) {
         case .cards(let cards):
             guard generation == started else { return ProviderOutcome(snapshot: current()) }
+            // Clear primary backoff on primary success; optional endpoint backoffs are managed independently.
             retryAfter = nil
             save(profile: VercelProfile(teamID: team.id, teamSlug: team.slug, teamName: team.name, plan: team.plan))
             save(reading: StoredReading(cards: cards, problem: nil))
@@ -935,6 +936,8 @@ actor VercelSession: QuotaSource {
         }
         generation += 1
         retryAfter = nil
+        aiCreditsRetryAfter = nil
+        integrationsRetryAfter = nil
         defaults.removeObject(forKey: Self.profileKey)
         defaults.removeObject(forKey: Self.readingKey)
         return RemovalOutcome(snapshot: current())
@@ -952,12 +955,22 @@ actor VercelSession: QuotaSource {
         case problem(QuotaProblem)
     }
 
-    private func resolveTeam(token: String) async -> TeamResult {
+    private func resolveTeam(token: String, generation started: Int) async -> TeamResult {
         let slugReq = VercelUsage.teamBySlugRequest(token: token, userAgent: userAgent)
         switch await send(slugReq, timeout: Self.requestLimit, maxBytes: nil) {
         case .body(let body):
-            do { return .team(try VercelUsage.team(from: body)) }
-            catch { return .problem(.formatChanged(rule: Self.rule(of: error))) }
+            do {
+                let team = try VercelUsage.team(from: body)
+                guard team.slug.caseInsensitiveCompare(VercelUsage.targetTeamSlug) == .orderedSame else {
+                    return .problem(.accessDenied)
+                }
+                return .team(team)
+            } catch {
+                return .problem(.formatChanged(rule: Self.rule(of: error)))
+            }
+        case .rateLimited(let wait):
+            if generation == started { retryAfter = clock().addingTimeInterval(wait) }
+            return .problem(.unavailable(status: "429"))
         case .status(401):
             return .problem(.signInEnded)
         case .status(403), .status(404):
@@ -971,6 +984,9 @@ actor VercelSession: QuotaSource {
                 } catch {
                     return .problem(.formatChanged(rule: Self.rule(of: error)))
                 }
+            case .rateLimited(let wait):
+                if generation == started { retryAfter = clock().addingTimeInterval(wait) }
+                return .problem(.unavailable(status: "429"))
             case .status(401): return .problem(.signInEnded)
             case .status(403): return .problem(.accessDenied)
             case .status(let code): return .problem(.unavailable(status: "\(code)"))
@@ -983,19 +999,29 @@ actor VercelSession: QuotaSource {
         }
     }
 
-    private func fetchTeamDetail(teamID: String, fallback: VercelProfile, token: String) async -> TeamResult {
+    private func fetchTeamDetail(teamID: String, fallback: VercelProfile, token: String, generation started: Int) async -> TeamResult {
         let req = VercelUsage.teamDetailRequest(teamID: teamID, token: token, userAgent: userAgent)
         switch await send(req, timeout: Self.requestLimit, maxBytes: nil) {
         case .body(let body):
-            do { return .team(try VercelUsage.team(from: body)) }
-            catch { return .problem(.formatChanged(rule: Self.rule(of: error))) }
+            do {
+                let team = try VercelUsage.team(from: body)
+                guard team.slug.caseInsensitiveCompare(VercelUsage.targetTeamSlug) == .orderedSame else {
+                    return .problem(.accessDenied)
+                }
+                return .team(team)
+            } catch {
+                return .problem(.formatChanged(rule: Self.rule(of: error)))
+            }
+        case .rateLimited(let wait):
+            if generation == started { retryAfter = clock().addingTimeInterval(wait) }
+            return .problem(.unavailable(status: "429"))
         case .status(401):
             return .problem(.signInEnded)
         case .status(403):
             return .problem(.accessDenied)
         case .status(404):
-            // Re-resolve by slug in case the team endpoint path changed, else preserve stored team identity.
-            return await resolveTeam(token: token)
+            // Re-resolve by slug in case the team endpoint path changed.
+            return await resolveTeam(token: token, generation: started)
         case .status(let code):
             return .problem(.unavailable(status: "\(code)"))
         case .problem(let problem):
@@ -1003,7 +1029,13 @@ actor VercelSession: QuotaSource {
         }
     }
 
-    private func fetchCards(team: VercelUsage.TeamInfo, token: String, now: Date) async -> CardsResult {
+    private func fetchCards(
+        team: VercelUsage.TeamInfo,
+        token: String,
+        trigger: ReadTrigger,
+        generation started: Int,
+        now: Date
+    ) async -> CardsResult {
         let (periodStart, periodEnd) = billingWindow(for: team, now: now)
         let chargesReq = VercelUsage.chargesRequest(
             teamID: team.id, from: periodStart, to: periodEnd, token: token, userAgent: userAgent
@@ -1013,6 +1045,9 @@ actor VercelSession: QuotaSource {
         case .body(let body):
             do { charges = try VercelUsage.focusCharges(from: body) }
             catch { return .problem(.formatChanged(rule: Self.rule(of: error))) }
+        case .rateLimited(let wait):
+            if generation == started { retryAfter = clock().addingTimeInterval(wait) }
+            return .problem(.unavailable(status: "429"))
         case .status(401):
             return .problem(.signInEnded)
         case .status(403):
@@ -1023,29 +1058,52 @@ actor VercelSession: QuotaSource {
             return .problem(problem)
         }
 
-        // AI Gateway credits and installed Marketplace vendor names are best-effort supplements to FOCUS charges.
-        let aiCredits = await fetchAIGatewayCredits(teamID: team.id, token: token)
-        let installedVendors = await fetchInstalledVendors(teamID: team.id, token: token)
+        // AI Gateway credits and installed Marketplace vendor names are best-effort supplements with own 429 holds.
+        let aiCredits = await fetchAIGatewayCredits(teamID: team.id, token: token, trigger: trigger, generation: started)
+        let installedVendors = await fetchInstalledVendors(teamID: team.id, token: token, trigger: trigger, generation: started)
         let summary = VercelUsage.summarize(charges, periodStart: periodStart, periodEnd: periodEnd, now: now)
         return .cards(VercelUsage.cards(
             team: team, summary: summary, aiCredits: aiCredits, installedIntegrations: installedVendors, now: now
         ))
     }
 
-    private func fetchAIGatewayCredits(teamID: String, token: String) async -> VercelUsage.AIGatewayCredits? {
+    private func fetchAIGatewayCredits(
+        teamID: String, token: String, trigger: ReadTrigger, generation started: Int
+    ) async -> VercelUsage.AIGatewayCredits? {
+        if let hold = aiCreditsRetryAfter, clock() < hold, trigger != .refresh { return nil }
         let req = VercelUsage.aiGatewayCreditsRequest(teamID: teamID, token: token, userAgent: userAgent)
-        guard case .body(let body) = await send(req, timeout: Self.requestLimit, maxBytes: nil) else { return nil }
-        return try? VercelUsage.aiGatewayCredits(from: body)
+        switch await send(req, timeout: Self.requestLimit, maxBytes: nil) {
+        case .body(let body):
+            if generation == started { aiCreditsRetryAfter = nil }
+            return try? VercelUsage.aiGatewayCredits(from: body)
+        case .rateLimited(let wait):
+            if generation == started { aiCreditsRetryAfter = clock().addingTimeInterval(wait) }
+            return nil
+        default:
+            return nil
+        }
     }
 
-    private func fetchInstalledVendors(teamID: String, token: String) async -> [String] {
+    private func fetchInstalledVendors(
+        teamID: String, token: String, trigger: ReadTrigger, generation started: Int
+    ) async -> [String] {
+        if let hold = integrationsRetryAfter, clock() < hold, trigger != .refresh { return [] }
         let req = VercelUsage.integrationsRequest(teamID: teamID, token: token, userAgent: userAgent)
-        guard case .body(let body) = await send(req, timeout: Self.requestLimit, maxBytes: nil) else { return [] }
-        return VercelUsage.installedMarketplaceVendors(from: body)
+        switch await send(req, timeout: Self.requestLimit, maxBytes: nil) {
+        case .body(let body):
+            if generation == started { integrationsRetryAfter = nil }
+            return VercelUsage.installedMarketplaceVendors(from: body)
+        case .rateLimited(let wait):
+            if generation == started { integrationsRetryAfter = clock().addingTimeInterval(wait) }
+            return []
+        default:
+            return []
+        }
     }
 
     private enum FetchOutcome {
         case body(Data)
+        case rateLimited(wait: TimeInterval)
         case status(Int)
         case problem(QuotaProblem)
     }
@@ -1064,8 +1122,7 @@ actor VercelSession: QuotaSource {
         case 200:
             return .body(reply.body)
         case 429:
-            retryAfter = clock().addingTimeInterval(retryWait(from: reply.header("Retry-After")))
-            return .problem(.unavailable(status: "429"))
+            return .rateLimited(wait: Self.retryWait(from: reply.header("Retry-After"), now: clock()))
         default:
             return .status(reply.status)
         }
@@ -1085,9 +1142,22 @@ actor VercelSession: QuotaSource {
         return (monthStart, monthEnd)
     }
 
-    private func retryWait(from header: String?) -> TimeInterval {
-        if let header, let seconds = Double(header.trimmingCharacters(in: .whitespacesAndNewlines)), seconds > 0 {
+    /// Parses RFC 9110 `Retry-After` (nonnegative delay-seconds including `0`, or HTTP-date), capped at 60 minutes.
+    static func retryWait(from header: String?, now: Date) -> TimeInterval {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return Self.defaultRetryWait
+        }
+        if let seconds = Double(raw), seconds.isFinite, seconds >= 0 {
             return min(Self.longestRetryWait, seconds)
+        }
+        for format in ["EEE, dd MMM yyyy HH:mm:ss zzz", "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy"] {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = format
+            if let date = formatter.date(from: raw) {
+                return min(Self.longestRetryWait, max(0, date.timeIntervalSince(now)))
+            }
         }
         return Self.defaultRetryWait
     }

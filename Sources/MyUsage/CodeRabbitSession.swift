@@ -1182,9 +1182,9 @@ private final class ChunkedTransportDelegate: NSObject, URLSessionDataDelegate, 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         let id = dataTask.taskIdentifier
         let overflow: CheckedContinuation<HTTPReply, Error>? = lock.withLock {
-            guard var transfer = transfers[id] else { return nil }
-            if transfer.body.count + data.count > transfer.maxBytes {
-                transfers.removeValue(forKey: id)
+            // Remove before mutating so `Data` keeps unique storage and avoids O(n^2) copy-on-write per chunk.
+            guard var transfer = transfers.removeValue(forKey: id) else { return nil }
+            if data.count > transfer.maxBytes - transfer.body.count {
                 return transfer.continuation
             }
             transfer.body.append(data)
