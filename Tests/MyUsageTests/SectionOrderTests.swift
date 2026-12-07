@@ -1,0 +1,112 @@
+import CoreGraphics
+import XCTest
+@testable import MyUsage
+
+/// Verifies top-level popover section ordering, oscillation-free vertical drag-and-drop midpoint swap math,
+/// and `PopoverAppearance` persistence across launches.
+final class SectionOrderTests: XCTestCase {
+    private let allFive = ["coderabbit", "claude_console", "muse", "antigravity", "vercel"]
+
+    // MARK: Pure Reconciliation & Movement
+
+    func testReconcilePreservesSavedOrderDeduplicatesDropsUnknownAndAppendsNewProviders() {
+        // Arrange
+        let saved = ["vercel", "unknown_old", "muse", "vercel", "coderabbit"]
+
+        // Act
+        let reconciled = SectionOrder.reconcile(saved: saved, available: allFive)
+
+        // Assert
+        XCTAssertEqual(reconciled, ["vercel", "muse", "coderabbit", "claude_console", "antigravity"])
+    }
+
+    func testMovedShiftsOneStepAndClampsAtBoundaries() {
+        // Arrange
+        let order = ["coderabbit", "claude_console", "vercel"]
+
+        // Act
+        let upFromMiddle = SectionOrder.moved(id: "claude_console", by: -1, in: order)
+        let downFromMiddle = SectionOrder.moved(id: "claude_console", by: 1, in: order)
+        let upAtTop = SectionOrder.moved(id: "coderabbit", by: -1, in: order)
+        let downAtBottom = SectionOrder.moved(id: "vercel", by: 1, in: order)
+        let missing = SectionOrder.moved(id: "muse", by: 1, in: order)
+
+        // Assert
+        XCTAssertEqual(upFromMiddle, ["claude_console", "coderabbit", "vercel"])
+        XCTAssertEqual(downFromMiddle, ["coderabbit", "vercel", "claude_console"])
+        XCTAssertEqual(upAtTop, order)
+        XCTAssertEqual(downAtBottom, order)
+        XCTAssertEqual(missing, order)
+    }
+
+    // MARK: Oscillation-Free Midpoint Swap Math
+
+    func testSwapTargetNeverOscillatesWhenDraggingTallSectionPastShortSectionOrViceVersa() {
+        // Arrange: Tall section A (height 320) above short section B (height 80).
+        let beforeSwap = ["a", "b"]
+        let framesBefore: [String: CGRect] = [
+            "a": CGRect(x: 0, y: 0, width: 350, height: 320),
+            "b": CGRect(x: 0, y: 320, width: 350, height: 80) // midY = 360
+        ]
+
+        // Act 1: pointer crosses B's midY (361 > 360) -> triggers swap to index 1.
+        let swapDown = SectionOrder.swapTargetIndex(draggingIndex: 0, pointerY: 361, order: beforeSwap, frames: framesBefore)
+
+        // After swap: B is at [0..80] (midY = 40), A is at [80..400]. Pointer stays at 361.
+        let afterSwap = ["b", "a"]
+        let framesAfter: [String: CGRect] = [
+            "b": CGRect(x: 0, y: 0, width: 350, height: 80),    // midY = 40
+            "a": CGRect(x: 0, y: 80, width: 350, height: 320)
+        ]
+        let stationaryAfterDown = SectionOrder.swapTargetIndex(
+            draggingIndex: 1, pointerY: 361, order: afterSwap, frames: framesAfter
+        )
+
+        // Act 2: dragging short section B up past tall section A (midY = 160).
+        let shortBelowTall = ["a", "b"]
+        let framesReverse: [String: CGRect] = [
+            "a": CGRect(x: 0, y: 0, width: 350, height: 320),   // midY = 160
+            "b": CGRect(x: 0, y: 320, width: 350, height: 80)
+        ]
+        let swapUp = SectionOrder.swapTargetIndex(draggingIndex: 1, pointerY: 159, order: shortBelowTall, frames: framesReverse)
+        // After swap: B is at [0..80], A is at [80..400] (midY = 240). Pointer stays at 159 (< 240).
+        let framesAfterUp: [String: CGRect] = [
+            "b": CGRect(x: 0, y: 0, width: 350, height: 80),
+            "a": CGRect(x: 0, y: 80, width: 350, height: 320)   // midY = 240
+        ]
+        let stationaryAfterUp = SectionOrder.swapTargetIndex(
+            draggingIndex: 0, pointerY: 159, order: ["b", "a"], frames: framesAfterUp
+        )
+
+        // Assert: swaps trigger once and NEVER bounce back while pointer is stationary.
+        XCTAssertEqual(swapDown, 1)
+        XCTAssertNil(stationaryAfterDown)
+        XCTAssertEqual(swapUp, 0)
+        XCTAssertNil(stationaryAfterUp)
+    }
+
+    // MARK: PopoverAppearance Persistence
+
+    @MainActor func testCustomSectionOrderPersistsAcrossRelaunchAndResetsToDefault() {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let first = PopoverAppearance(defaults: defaults)
+
+        // Act
+        XCTAssertFalse(first.hasCustomSectionOrder(available: allFive))
+        first.moveSection("vercel", by: -1, available: allFive)
+        first.swapSections(from: 0, to: 3, available: allFive)
+        let relaunched = PopoverAppearance(defaults: defaults)
+        let savedOrder = relaunched.orderedSections(available: allFive)
+        let wasCustom = relaunched.hasCustomSectionOrder(available: allFive)
+
+        relaunched.resetSectionOrder(available: allFive)
+        let afterReset = PopoverAppearance(defaults: defaults)
+
+        // Assert
+        XCTAssertTrue(wasCustom)
+        XCTAssertEqual(savedOrder, ["vercel", "claude_console", "muse", "coderabbit", "antigravity"])
+        XCTAssertEqual(afterReset.orderedSections(available: allFive), allFive)
+        XCTAssertFalse(afterReset.hasCustomSectionOrder(available: allFive))
+    }
+}

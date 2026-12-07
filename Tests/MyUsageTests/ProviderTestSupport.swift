@@ -176,24 +176,32 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
     private var connectWaiters: [CheckedContinuation<ProviderOutcome, Never>] = []
     private var interactivePrompts: [@Sendable (URL) async -> Void] = []
     private var interactiveCodes: [String] = []
+    private var submittedTokens: [String] = []
     private var cancelledCount = 0
     private var log: [String] = []
     private var keptSignIn: ProviderEvent?
     private var currentStamp: String?
     private let interactiveSignIn: Bool
+    private let tokenSignIn: Bool
 
-    init(_ stored: ProviderSnapshot = ProviderSnapshot(), supportsInteractiveCodeSignIn: Bool = false) {
+    init(_ stored: ProviderSnapshot = ProviderSnapshot(), supportsInteractiveCodeSignIn: Bool = false,
+         supportsTokenSignIn: Bool = false) {
         self.stored = stored
         self.interactiveSignIn = supportsInteractiveCodeSignIn
+        self.tokenSignIn = supportsTokenSignIn
     }
 
     nonisolated var supportsInteractiveCodeSignIn: Bool { interactiveSignIn }
+    nonisolated var supportsTokenSignIn: Bool { tokenSignIn }
 
-    /// Every call so far, in order: `refresh:<trigger>`, `connect`, `connectInteractive`, `remove:<id>`, `snapshot`.
+    /// Every call so far, in order: `refresh:<trigger>`, `connect`, `connectInteractive`, `connectToken`, `remove:<id>`, `snapshot`.
     var calls: [String] { lock.withLock { log } }
 
     /// Codes yielded to `connectInteractive(now:prompt:pastedCode:)` so far.
     var receivedInteractiveCodes: [String] { lock.withLock { interactiveCodes } }
+
+    /// Tokens handed to `connect(token:now:)` so far.
+    var receivedTokens: [String] { lock.withLock { submittedTokens } }
 
     /// How many `connectInteractive` or `refresh` calls observed task cancellation.
     var cancellations: Int { lock.withLock { cancelledCount } }
@@ -217,6 +225,16 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
         await withCheckedContinuation { continuation in
             lock.withLock {
                 log.append("connect")
+                connectWaiters.append(continuation)
+            }
+        }
+    }
+
+    func connect(token: String, now: Date) async -> ProviderOutcome {
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                log.append("connectToken")
+                submittedTokens.append(token)
                 connectWaiters.append(continuation)
             }
         }

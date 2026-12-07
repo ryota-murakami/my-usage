@@ -6,8 +6,9 @@ MyUsage is a personal Apple Silicon menu bar app. Click the rabbit in the menu b
 - **Claude Console**: the API credit of your Console organizations, for every Anthropic account you add. Each grant shows what is left and the time until it ends, and the last row is the balance.
 - **Muse**: how much of your weekly allowance is used, and the time until it resets.
 - **Antigravity**: for **Gemini Models**, **Gemini 4 Argon** (when reported), and **Claude and GPT models**, the share left of the weekly limit and of the five-hour limit, and the time until each resets, read through Google's official `agy` CLI (`>= 1.5.22`) in the same way as [OpenUsage](https://github.com/robinebers/openusage).
+- **Vercel**: for the **Laststance** team, Pro plan included credit and daily spend bar-line chart, **Vercel Marketplace** (Neon, Upstash, etc.) daily spend bar-line chart with no quota gauge, and **AI Gateway** free-tier / paid credit gauge with daily spend bar-line chart, read via Vercel's official FOCUS v1.3 Billing Charges API (`GET /v1/billing/charges`) and AI Gateway Credits API.
 
-It works with Google Chrome closed, and it follows macOS Appearance unless you choose Light or Dark in the **…** menu. Up to version 1.3 it had another bundle identifier: install [1.5.0](https://github.com/ryota-murakami/my-usage/releases/tag/v1.5.0) over it first, which moves what it stored.
+Drag any section's grip handle up or down to reorder sections in the popover, like [OpenUsage](https://github.com/robinebers/openusage). It works with Google Chrome closed, and it follows macOS Appearance unless you choose Light or Dark in the **…** menu. Up to version 1.3 it had another bundle identifier: install [1.5.0](https://github.com/ryota-murakami/my-usage/releases/tag/v1.5.0) over it first, which moves what it stored.
 
 ## Install and open
 
@@ -39,6 +40,7 @@ open /Applications/MyUsage.app --args --show
 | Claude Console | **Add Account** | `platform.claude.com` |
 | Muse | **Connect Muse** | `muse.ai` |
 | Antigravity | **Connect Antigravity** | Nothing in Chrome: install Google's official `agy` CLI (`>= 1.5.22`), sign in with Google in your browser, and paste the code or callback link |
+| Vercel | **Connect Vercel** | Nothing in Chrome: paste a Vercel API token scoped to the **Laststance** team |
 
 At the first press of any of the first three:
 
@@ -61,7 +63,7 @@ For each of the first three services MyUsage does the same three things: it take
 - To take a sign-in it copies Chrome's cookie database to a folder named `myusage-chrome-cookies-…` in your temporary directory that only your account can open, decrypts in memory the cookies Chrome holds for that one service, keeps the ones named below, drops the others at once and deletes the copy. The values in that copy stay encrypted. The key for them comes from Chrome's "Chrome Safe Storage" password, which MyUsage reads from your Keychain at each read and does not keep, so a reset of that password is picked up at the next read. A folder with that name, or one named `sweet-cookie-kit-chrome-cookies-…` as earlier versions of MyUsage and some other apps name it, that an interrupted read left behind is removed at the next launch or read, once it is a minute old.
 - Every Keychain item is a generic password in the login keychain with the service `io.laststance.MyUsage`. Refreshes use these copies, so Chrome can be closed. A new sign-in replaces the stored one in place, without a prompt, when MyUsage can already read the item; an item that a build with another signature wrote is deleted and added anew, as every save did before. The tests check this against a stand-in for the Keychain only, so the checks on a real Keychain in [#7](https://github.com/ryota-murakami/my-usage/issues/7) and [#14](https://github.com/ryota-murakami/my-usage/issues/14) still apply.
 - When a reply sets a new value for a cookie of the stored sign-in, MyUsage keeps that value in the Keychain item and sends it from then on, so a stored sign-in lasts as long as the one in Chrome. A Console sign-in that several accounts share is renewed for all of them. A reply that deletes a cookie, or sets one that has already expired, changes nothing; a cookie whose value stays is kept anew only when its expiry moves a day or more later.
-- Each service has its own connection, which reaches that service's host and no other, follows no redirect and stores no cookie and no response. It stops reading a reply after 8 MB and treats a longer one as failed.
+- Each service has its own connection, which reaches that service's host and no other, follows no redirect and stores no cookie and no response. It stops reading a reply after 8 MB (64 MB for Vercel's FOCUS v1.3 billing charges stream) and treats a longer one as failed.
 - It never writes a cookie, Chrome's key or a response body to a log, a file or an error message.
 - It sends no Apple event. macOS never asks for permission to control Chrome.
 
@@ -101,6 +103,17 @@ These are the requests the Console's own Billing page sends. Anthropic does not 
 - Once signed in, MyUsage runs `agy usage --json` immediately, and afterwards runs it **only when you press Refresh** — never at launch, on the 30-minute timer, on wake, or on popover open, following Google's official CLI guidance (`google-antigravity/antigravity-cli#2053`) and matching OpenUsage.
 - Preferences hold the profile UUID, optional account email reported by `agy`, and the last cards, and no OAuth token. Choosing **Disconnect Antigravity** stops any active `agy` subprocess and deletes the private profile folder before clearing preferences. If you downgrade to MyUsage 1.9.0, delete `~/Library/Application Support/io.laststance.MyUsage/Antigravity` and run `defaults delete io.laststance.MyUsage antigravity-profile-v1` as well.
 
+### For Vercel
+
+- Vercel is read with a team-scoped Vercel API token (`Authorization: Bearer …`) that you create at `vercel.com/account/settings/tokens` scoped to **Laststance**. MyUsage looks in no Chrome cookie store for Vercel.
+- The token is stored in its own login Keychain item under service `io.laststance.MyUsage`, account `vercel`, labelled "MyUsage Vercel API token". Preferences (`vercel-profile-v1` and `vercel-reading-v1`) hold the team metadata and last rendered cards, and never the token.
+- It sends read-only `GET` requests to two allow-listed HTTPS hosts only:
+  - `https://api.vercel.com/v2/teams?slug=laststance` (billing cycle window, plan, and included Pro credit).
+  - `https://api.vercel.com/v1/billing/charges?teamId=…&from=…&to=…` (official FOCUS v1.3 JSONL billing rows at 1-day granularity, clamped to at most 365 days, buffered up to 64 MB).
+  - `https://api.vercel.com/v1/integrations/configurations?teamId=…&view=account` (best-effort list of installed Marketplace integrations such as Neon or Upstash so $0.00 vendors still appear).
+  - `https://ai-gateway.vercel.sh/v1/credits?teamId=…` (AI Gateway free-tier / paid credit balance and total used).
+- The `User-Agent` is `MyUsage/<version>`. Choosing **Disconnect Vercel** deletes the Keychain item before clearing preferences; if macOS refuses deletion, the card stays and says so.
+
 ## The CodeRabbit sign-in lasts 72 hours
 
 CodeRabbit ends a web session 72 hours after you signed in, and MyUsage cannot stay signed in longer than the website does. The **…** menu shows when that is: "CodeRabbit: signed in until Tue 2:16 AM".
@@ -115,7 +128,7 @@ While a sign-in has ended, the rabbit in the menu bar has a small dot in its top
 
 ## Read the popover
 
-MyUsage reads CodeRabbit, Claude Console, and Muse when you open the popover and a reading is older than a minute, when you press **Refresh**, and in the background every 30 minutes while the Mac is awake. Antigravity reads only at sign-in and when you press **Refresh**, keeping its last saved reading in between. When the sections are taller than the screen they scroll, and the title and **Refresh** stay in place.
+MyUsage reads CodeRabbit, Claude Console, Muse, and Vercel when you open the popover and a reading is older than a minute, when you press **Refresh**, and in the background every 30 minutes while the Mac is awake. Antigravity reads only at sign-in and when you press **Refresh**, keeping its last saved reading in between. When the sections are taller than the screen they scroll, and the title and **Refresh** stay in place. Drag any section's grip handle vertically to reorder sections; your custom order is saved across launches and can be restored from **Reset Section Order** in the **…** menu.
 
 ### The CodeRabbit section
 
@@ -147,6 +160,14 @@ MyUsage reads CodeRabbit, Claude Console, and Muse when you open the popover and
 - Antigravity never polls in the background. Press **Refresh** to run `agy usage --json` and update the cards. If `agy` is missing or older than `1.5.22`, the card keeps its last reading, dimmed, and asks to install Antigravity CLI `1.5.22` or later. If the CLI sign-in has ended, press **Connect Antigravity** to sign in again.
 - **Disconnect Antigravity** in the **…** menu stops any running `agy` process, deletes the private profile folder, and forgets the saved numbers. It is one item, whatever the number of cards.
 
+### The Vercel section
+
+- There are three cards for the **Laststance** team:
+  - **Laststance**: Pro plan included credit gauge (e.g. `$20` monthly credit, remaining amount, reset countdown), subscription/overage summary, and daily spend bar-line chart.
+  - **Vercel Marketplace**: no quota gauge — displays actual spend for installed Marketplace vendors (such as **Neon** and **Upstash**) as an auto-scaled colored bar-line chart sized to real spend, with hover/click/arrow-key day inspection.
+  - **AI Gateway**: free-tier (`$5` free credit) or paid credit gauge, paired with a colored daily spend bar-line chart.
+- **Disconnect Vercel** in the **…** menu deletes the Keychain token and saved cards.
+
 ### Cards that could not be refreshed, and the menu
 
 - A card that could not be refreshed stays, dimmed, with **Not refreshed** beside its title and, under the title, one sentence that says what to do and the date of its last reading, so that VoiceOver reads them before the amounts. One account's failure does not change another account's card.
@@ -164,9 +185,9 @@ Every read writes one line per account to the unified log. Read the last ten min
 
 The full path matters in zsh, where `log` alone is a command of the shell itself.
 
-A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.10.1`.
+A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.11.0`.
 
-- `provider` is `coderabbit`, `claude_console`, `muse` or `antigravity`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
+- `provider` is `coderabbit`, `claude_console`, `muse`, `antigravity` or `vercel`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
 - `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove`, `waiting` and `renew`. `sign_in` is a press of one of the three buttons. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`. `renew` is a look for the new sign-in of **Renew Sign-In…**; a look that finds no session in Chrome ending later than the stored one writes no line, and neither does one that cannot read Chrome, unless that needs your permission.
 - `outcome` is one of the log codes below. The Console and Muse write `ready`, `no_sign_in`, `sign_in_expired`, `permission_needed`, `chrome_data_blocked`, `format_changed`, `unavailable`, `offline` and `unexpected`.
 
@@ -208,6 +229,9 @@ With `format_changed` the card reads "… changed its data. MyUsage needs an upd
 | `muse_action` | Muse | The id of the Settings dialog's request in muse.ai's script files, or one that muse.ai accepts. |
 | `muse_response` | Muse | A subscription with a used share in the answer. |
 | `antigravity_response` | Antigravity | A `SUCCESS` `agy usage --json` reply with at least one enabled known quota bucket and valid fractions/dates. |
+| `vercel_team` | Vercel | A team record for `laststance` with a valid id and billing metadata from `GET /v2/teams`. |
+| `vercel_charges` | Vercel | Valid FOCUS v1.3 JSONL charge rows with finite costs and service names from `GET /v1/billing/charges`. |
+| `vercel_credits` | Vercel | Finite `balance` and `total_used` fields from `GET https://ai-gateway.vercel.sh/v1/credits`. |
 
 With `unavailable` the log line adds `status=<HTTP status>`, or one of these names:
 
@@ -218,6 +242,7 @@ With `unavailable` the log line adds `status=<HTTP status>`, or one of these nam
 | `account_limit` | Claude Console, Muse | Eight accounts are stored, so **Add Account** or **Connect Muse** added no more. | Remove an account, or disconnect a Muse account, in the **…** menu, then press the button again. |
 | `cli_missing` | Antigravity | MyUsage could not find `agy` at `~/.local/bin/agy`, `/opt/homebrew/bin/agy`, or `/usr/local/bin/agy`, or the installed version is older than `1.5.22`. | Install Antigravity CLI (`agy`) `1.5.22` or later, then press **Connect Antigravity** or **Refresh**. |
 | `cli_failed` | Antigravity | `agy` exited non-zero, produced an invalid OAuth link, overflowed the 4 MiB pipe cap, or profile setup failed. | Press **Connect Antigravity** or **Refresh** to try again. |
+| `too_large` | Vercel | A FOCUS v1.3 billing charges reply exceeded the 64 MB buffer cap. | Press **Refresh** later, or inspect usage with `vercel usage --scope laststance`. |
 | `challenge` | Claude Console, Muse | The service's network answered with a check for robots, not with data. It says nothing about your sign-in. | Press **Refresh** later. Opening the site in Chrome changes nothing MyUsage sends, because a refresh uses the sign-in MyUsage stored. |
 | `429` | Claude Console, Muse | The service asked MyUsage to slow down. The reads you did not ask for wait as long as the service says, at most 60 minutes. For Muse a 429 on its page or on a script file counts too. A read that gets the numbers ends the wait. | Nothing, or press **Refresh** later. |
 | `403` | Claude Console, Muse | The service refused the request itself, and not in the way it refuses a sign-in that has ended. It says nothing about your sign-in. | Press **Refresh** later. If it stays, MyUsage needs an update: compare the popover with the service's own page. |
@@ -294,6 +319,7 @@ The tests use synthetic responses and fakes for Chrome, the Keychain and the net
 - Claude Console: open **Settings → Billing** at `platform.claude.com` and compare the balance, and each grant's name, remaining amount and end date.
 - Muse: open **Settings → General → Usage** in Muse and compare the plan, the used share and the reset date.
 - Antigravity: run `agy usage --json` in a terminal (or compare with OpenUsage) and compare each group's weekly and five-hour share left and reset time.
+- Vercel: run `vercel usage --scope laststance --format json` (or open **Usage** for Laststance on `vercel.com`) and compare the Pro included credit left, Marketplace vendor spend, and AI Gateway credits/spend.
 
 To see the popover in every state without a sign-in, draw them to PNG files:
 

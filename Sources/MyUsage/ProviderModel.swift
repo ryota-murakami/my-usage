@@ -128,6 +128,12 @@ protocol QuotaSource: Sendable {
         prompt: @escaping @Sendable (URL) async -> Void,
         pastedCode: AsyncStream<String>
     ) async -> ProviderOutcome
+
+    /// Whether the provider connects via a user-pasted API Bearer token (Vercel) rather than Chrome cookies.
+    nonisolated var supportsTokenSignIn: Bool { get }
+
+    /// Validates and persists a pasted API Bearer token, returning the resulting snapshot and events.
+    func connect(token: String, now: Date) async -> ProviderOutcome
 }
 
 extension QuotaSource {
@@ -147,6 +153,12 @@ extension QuotaSource {
         prompt: @escaping @Sendable (URL) async -> Void,
         pastedCode: AsyncStream<String>
     ) async -> ProviderOutcome {
+        await connect(now: now)
+    }
+
+    nonisolated var supportsTokenSignIn: Bool { false }
+
+    func connect(token: String, now: Date) async -> ProviderOutcome {
         await connect(now: now)
     }
 }
@@ -192,10 +204,10 @@ struct ProviderText: Sendable {
     var pressProgress = "Reading your sign-in from Chrome…"
 }
 
-/// The colour a further provider's section draws its gauges in: blue for the Claude Console, violet for Muse, as
-/// in the design of 2026-12-01, and green for Antigravity, whose own page draws green rings.
+/// The colour a further provider's section draws its gauges in: blue for the Claude Console, violet for Muse,
+/// green for Antigravity, and teal for Vercel.
 enum ProviderAccent: Sendable {
-    case blue, violet, green
+    case blue, violet, green, teal
 }
 
 /// Limits every provider with several accounts keeps.
@@ -263,6 +275,14 @@ enum ProviderOffer: Equatable {
     @Published var interactiveCodeInput = ""
     /// Inline validation error for an empty or multi-line paste; cleared on next valid submit or cancel.
     @Published private(set) var interactiveCodeError = ""
+    /// True while the inline API-token paste panel (Vercel) is open; survives popover close/reopen.
+    @Published private(set) var tokenSignInActive = false
+    /// True while a submitted API token is being verified against the provider API.
+    @Published private(set) var submittingToken = false
+    /// Text bound to the popover's masked token input field; cleared immediately upon submit or cancel.
+    @Published var tokenInput = ""
+    /// Inline validation or rejection error shown inside the token paste panel.
+    @Published private(set) var tokenError = ""
     /// The moment countdowns are computed against: set when the popover opens and after each read.
     @Published private(set) var clock: Date
 
@@ -297,6 +317,8 @@ enum ProviderOffer: Equatable {
     private var interactiveCodeContinuation: AsyncStream<String>.Continuation?
     /// Counts interactive sign-ins so a cancelled login's late callbacks cannot overwrite a newer attempt.
     private var interactiveGeneration = 0
+    /// Counts token sign-in submissions so a cancelled verification never mutates a newer attempt.
+    private var tokenGeneration = 0
 
     /// - Parameters:
     ///   - source: The owner of the provider's sign-ins.
@@ -357,12 +379,20 @@ enum ProviderOffer: Equatable {
             && !submittingInteractiveCode
     }
 
+    /// Whether the Continue button of an active API-token paste panel can be pressed.
+    var canSubmitToken: Bool {
+        tokenSignInActive
+            && !tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !submittingToken
+    }
+
     /// Whether the section draws the provider's own button: always before a sign-in is stored, always for a
     /// provider with several accounts, for a single account whose card only that button can repair (its
     /// sign-in ended, or the Keychain no longer releases it), because the card then tells the owner to press it,
     /// and while a stored sign-in has no card to show, because only a press brings one.
     var offersButton: Bool {
         !connected || cards.isEmpty || text.addHint != nil || problems.values.contains(where: \.needsPress)
+            || (source.supportsTokenSignIn && problems.values.contains(.accessDenied))
     }
 
     /// The … menu's items that forget an account: one per card, one that forgets them all while there are several
@@ -406,7 +436,101 @@ enum ProviderOffer: Equatable {
         // joins it rather than starting a second read.
         if let signInWatch { return signInWatch }
         if source.supportsInteractiveCodeSignIn { return startInteractiveSignIn() }
+        if source.supportsTokenSignIn { return beginTokenSignIn() }
         return startPress(forWatch: false)
+    }
+
+    /// Opens the inline API-token paste panel (used by Vercel) without hitting the network until the owner submits.
+    private func beginTokenSignIn() -> Task<Void, Never> {
+        tokenSignInActive = true
+        submittingToken = false
+        tokenInput = ""
+        tokenError = ""
+        notice = ""
+        offer = nil
+        return Task {}
+    }
+
+    /// Validates and submits the pasted API Bearer token, clearing ``tokenInput`` immediately from UI memory.
+    @discardableResult func submitToken() -> Task<Void, Never> {
+        guard tokenSignInActive, !submittingToken else { return Task {} }
+        guard let validated = VercelUsage.validatedToken(tokenInput) else {
+            tokenError = "Paste a single-line Vercel API token."
+            return Task {}
+        }
+        // Clear plaintext token from @Published UI state immediately before network verification begins.
+        tokenInput = ""
+        tokenError = ""
+        submittingToken = true
+        pressing = true
+        busy = true
+        let running = task
+        let pendingRemoval = removal
+        pressWaits = running != nil || pendingRemoval != nil
+        tokenGeneration += 1
+        let attempt = tokenGeneration
+
+        let started = Task { [weak self, source] in
+            await pendingRemoval?.value
+            await running?.value
+            guard let self, self.tokenGeneration == attempt else { return }
+            defer {
+                if self.tokenGeneration == attempt {
+                    self.press = nil
+                    self.pressing = false
+                    self.pressWaits = false
+                    self.submittingToken = false
+                    self.busy = self.task != nil
+                }
+            }
+            self.pressWaits = false
+            let begun = DispatchTime.now().uptimeNanoseconds
+            let outcome = await source.connect(token: validated, now: self.now())
+            guard self.tokenGeneration == attempt else {
+                if !self.tokenSignInActive { self.show(outcome.snapshot) }
+                return
+            }
+            self.show(outcome.snapshot)
+            if !outcome.events.isEmpty { self.log(outcome.events, trigger: .signIn, since: begun) }
+            if outcome.result != nil { self.lastReadEnded = self.now() }
+            if case .connected = outcome.result {
+                self.tokenSignInActive = false
+                self.tokenError = ""
+                self.settle(outcome.result)
+                self.reopening = true
+                self.onShowRequested?()
+                self.reopening = false
+            } else if case .problem(let problem) = outcome.result {
+                self.tokenError = Self.pressCaption(for: problem, provider: self.text.name, button: self.text.button)
+            } else {
+                self.tokenSignInActive = false
+                self.settle(outcome.result)
+            }
+        }
+        press = started
+        return started
+    }
+
+    /// Closes the inline API-token paste panel and cancels any in-flight verification.
+    func cancelTokenSignIn() {
+        guard tokenSignInActive || press != nil else { return }
+        tokenGeneration += 1
+        press?.cancel()
+        press = nil
+        tokenSignInActive = false
+        submittingToken = false
+        tokenInput = ""
+        tokenError = ""
+        pressing = false
+        pressWaits = false
+        busy = task != nil
+        notice = ""
+        offer = nil
+    }
+
+    /// Opens the provider's token creation settings page in the default browser.
+    func openTokenSettings() {
+        if !openBrowserURL(text.signInURL) { notice = "Couldn’t open your browser." }
     }
 
     /// Starts an interactive CLI OAuth login (used by Antigravity) whose code-paste UI stays active across
@@ -668,9 +792,9 @@ enum ProviderOffer: Equatable {
     /// minute is read again (only for providers that refresh automatically).
     func willOpen() {
         clock = now()
-        // The popover that comes back after a press shows what that press came to, and an interactive CLI sign-in
-        // must survive the popover closing while the owner signs in in their browser.
-        guard !reopening, !interactiveSignInActive else { return }
+        // The popover that comes back after a press shows what that press came to, and an interactive CLI or token
+        // sign-in must survive the popover closing while the owner visits their browser.
+        guard !reopening, !interactiveSignInActive, !tokenSignInActive else { return }
         notice = ""
         // The offered step belongs to that sentence: alone it would be a button that nothing explains.
         offer = nil
@@ -725,9 +849,10 @@ enum ProviderOffer: Equatable {
     /// too, the section says so, one log line names the Keychain's status, and the popover is asked back on
     /// screen in case the Keychain's prompt closed it.
     @discardableResult func remove(_ id: String) -> Task<Void, Never> {
-        // Cancel an interactive CLI login right away so Disconnect never stalls waiting for a pasted code.
+        // Cancel an interactive CLI or token sign-in right away so Disconnect never stalls waiting for input.
         let runningPress = press
         if interactiveSignInActive { cancelInteractiveSignIn() }
+        if tokenSignInActive { cancelTokenSignIn() }
         // Cancel an in-flight manual CLI refresh too so its subprocess stops before the profile folder is removed.
         let runningRefresh = task
         if source.supportsInteractiveCodeSignIn { runningRefresh?.cancel() }
@@ -855,9 +980,11 @@ enum ProviderOffer: Equatable {
     ///   - provider: The provider's name, such as `Muse`.
     ///   - button: The title of the provider's button.
     static func caption(for problem: QuotaProblem, provider: String, button: String) -> String {
-        // Antigravity has no Chrome sign-in and no network, so some of the generic words would be wrong for it.
+        // Antigravity and Vercel have their own auth mechanisms, so Chrome wording would be wrong for them.
         if provider == AntigravityUsage.text.name,
            let sentence = AntigravityUsage.caption(for: problem, button: button, pressed: false) { return sentence }
+        if provider == VercelUsage.text.name,
+           let sentence = VercelUsage.caption(for: problem, button: button, pressed: false) { return sentence }
         switch problem {
         case .signInEnded:
             return "Sign-in ended. Sign in in Chrome, then press \(button)."
@@ -889,6 +1016,8 @@ enum ProviderOffer: Equatable {
     static func pressCaption(for problem: QuotaProblem, provider: String, button: String) -> String {
         if provider == AntigravityUsage.text.name,
            let sentence = AntigravityUsage.caption(for: problem, button: button, pressed: true) { return sentence }
+        if provider == VercelUsage.text.name,
+           let sentence = VercelUsage.caption(for: problem, button: button, pressed: true) { return sentence }
         switch problem {
         case .offline:
             return "Couldn’t reach \(provider). Check the connection, then press \(button) again."

@@ -43,9 +43,17 @@ struct PopoverView: View {
     @State private var detail: UsageDetail?
     /// The height the sections need, measured where they are drawn, so the scroll area can hug them.
     @State private var sectionsHeight: CGFloat = 0
+    /// Active vertical drag-and-drop state for OpenUsage-style section reordering.
+    @State private var draggingID: String?
+    @State private var dragGrabOffset: CGFloat = 0
+    @State private var dragPointerY: CGFloat = 0
+    @State private var sectionFrames: [String: CGRect] = [:]
+    @State private var settingsHovered = false
     @FocusState private var helpFocused: Bool
     @AccessibilityFocusState private var helpAccessibilityFocused: Bool
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// - Parameters:
     ///   - model: The CodeRabbit model.
@@ -60,19 +68,19 @@ struct PopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            // Liquid Glass separates the sections with their cards, Classic with lines.
-            if appearance.theme == .classic { Divider() }
+            // Liquid Glass separates the sections with their cards, Classic with crisp 1px hairlines.
+            if appearance.theme == .classic { ClassicHairline() }
             if !model.loginMessage.isEmpty {
                 Text(model.loginMessage).font(.caption).padding(.horizontal, 17).padding(.top, 8)
             }
             scrollingSections
-            if appearance.theme == .classic { Divider() }
+            if appearance.theme == .classic { ClassicHairline() }
             footer
         }
         .frame(width: 350, alignment: .leading)
         .background(PopoverBackground(appearance: appearance))
         .fixedSize(horizontal: false, vertical: true)
-        .onChange(of: model.visitID) { detail = nil }
+        .onChange(of: model.visitID) { detail = nil; draggingID = nil }
         .onChange(of: model.account) { detail = nil }
     }
 
@@ -113,6 +121,14 @@ struct PopoverView: View {
                 }
                 .disabled(appearance.theme == .classic)
                 Toggle("Show Links to Each Service", isOn: $appearance.showsLinks)
+                if availableSectionIDs.count > 1 {
+                    Button("Reset Section Order") {
+                        withAnimation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0)) {
+                            appearance.resetSectionOrder(available: availableSectionIDs)
+                        }
+                    }
+                    .disabled(!appearance.hasCustomSectionOrder(available: availableSectionIDs))
+                }
                 Divider()
                 Toggle("Launch at Login", isOn: Binding(
                     get: { model.loginEnabled },
@@ -133,8 +149,15 @@ struct PopoverView: View {
                 Button("Quit MyUsage") { model.quit() }
                     .keyboardShortcut("q")
             } label: {
-                Image(systemName: "ellipsis").font(.system(size: 14, weight: .bold))
-                    .frame(width: 25, height: 23)
+                Image(systemName: "ellipsis").font(.system(size: 13.5, weight: .semibold))
+                    .frame(width: 32, height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(settingsHovered ? Color.popoverWell : Color.clear)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: settingsHovered)
+                    .onHover { settingsHovered = $0 }
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
@@ -142,7 +165,7 @@ struct PopoverView: View {
             .accessibilityLabel("Settings")
             .help("Settings")
         }
-        .padding(.horizontal, 17).padding(.top, 11).padding(.bottom, 9)
+        .padding(.horizontal, 17).padding(.top, 10).padding(.bottom, 8)
     }
 
     /// The sections, scrolling once they are taller than the room the screen leaves them.
@@ -178,44 +201,188 @@ struct PopoverView: View {
             .accessibilityHidden(true)
     }
 
-    /// CodeRabbit first, then each further provider under a divider.
+    /// Pairs each provider model with a collision-free section ID (canonical `logName`, disambiguated only on duplicates).
+    private var providerEntries: [(id: String, model: ProviderModel)] {
+        var counts: [String: Int] = [SectionOrder.codeRabbitID: 1]
+        return hub.models.map { provider in
+            let base = provider.id
+            let seen = counts[base, default: 0]
+            counts[base] = seen + 1
+            let uniqueID = seen == 0 ? base : "\(base)#\(seen + 1)"
+            return (uniqueID, provider)
+        }
+    }
+
+    /// All available section identifiers in default order (CodeRabbit plus every registered provider model).
+    private var availableSectionIDs: [String] {
+        [SectionOrder.codeRabbitID] + providerEntries.map(\.id)
+    }
+
+    /// Reconciled vertical section order honoring the owner's drag-and-drop arrangement.
+    private var orderedSectionIDs: [String] {
+        appearance.orderedSections(available: availableSectionIDs)
+    }
+
+    /// All sections rendered in the owner's saved order with vertical drag-and-drop reordering.
     private var sections: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            codeRabbitSection.sectionSurface(appearance.theme)
-            ForEach(hub.models) { provider in
-                if appearance.theme == .classic { Divider() }
-                ProviderSection(model: provider, appearance: appearance)
+        let entries = providerEntries
+        let ids = appearance.orderedSections(available: [SectionOrder.codeRabbitID] + entries.map(\.id))
+        let providersByID = Dictionary(uniqueKeysWithValues: entries)
+        let canReorder = ids.count > 1
+
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(ids.enumerated()), id: \.element) { index, id in
+                let isDragging = draggingID == id
+                VStack(alignment: .leading, spacing: 0) {
+                    if appearance.theme == .classic, index > 0 {
+                        ClassicHairline()
+                            .opacity(isDragging || draggingID == ids[index - 1] ? 0 : 1)
+                    }
+                    sectionContent(
+                        for: id,
+                        provider: providersByID[id],
+                        index: index,
+                        total: ids.count,
+                        canReorder: canReorder,
+                        dragging: isDragging
+                    )
+                    .offset(y: isDragging ? dragVisualOffset(for: id) : 0)
+                }
+                .zIndex(isDragging ? 10 : 0)
+                // Measure the un-offset layout slot so drag swap math never feeds back into itself.
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .named("MyUsage.sections"))
+                } action: { frame in
+                    sectionFrames[id] = frame
+                }
+            }
+        }
+        .coordinateSpace(name: "MyUsage.sections")
+    }
+
+    @ViewBuilder
+    private func sectionContent(
+        for id: String,
+        provider: ProviderModel?,
+        index: Int,
+        total: Int,
+        canReorder: Bool,
+        dragging: Bool
+    ) -> some View {
+        if id == SectionOrder.codeRabbitID {
+            codeRabbitSection(
+                index: index,
+                total: total,
+                canReorder: canReorder,
+                dragging: dragging
+            )
+            .sectionSurface(appearance.theme, dragging: dragging)
+        } else if let provider {
+            ProviderSection(model: provider, appearance: appearance, dragging: dragging) {
+                if canReorder {
+                    reorderHandle(for: id, name: provider.text.name, index: index, total: total, dragging: dragging)
+                }
             }
         }
     }
 
+    /// Builds a draggable grip handle attached to one section header with live midpoint swap and VoiceOver actions.
+    private func reorderHandle(
+        for id: String,
+        name: String,
+        index: Int,
+        total: Int,
+        dragging: Bool
+    ) -> some View {
+        ReorderHandle(
+            sectionName: name,
+            canMoveUp: index > 0,
+            canMoveDown: index < total - 1,
+            dragging: dragging,
+            onMoveUp: {
+                withAnimation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0)) {
+                    appearance.moveSection(id, by: -1, available: availableSectionIDs)
+                }
+            },
+            onMoveDown: {
+                withAnimation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0)) {
+                    appearance.moveSection(id, by: 1, available: availableSectionIDs)
+                }
+            }
+        )
+        .gesture(
+            DragGesture(minimumDistance: 5, coordinateSpace: .named("MyUsage.sections"))
+                .onChanged { value in
+                    if draggingID != id {
+                        draggingID = id
+                        let slotMinY = sectionFrames[id]?.minY ?? value.startLocation.y
+                        dragGrabOffset = value.startLocation.y - slotMinY
+                    }
+                    dragPointerY = value.location.y
+                    let currentOrder = orderedSectionIDs
+                    guard let currentIndex = currentOrder.firstIndex(of: id),
+                          let targetIndex = SectionOrder.swapTargetIndex(
+                              draggingIndex: currentIndex,
+                              pointerY: value.location.y,
+                              order: currentOrder,
+                              frames: sectionFrames
+                          ) else { return }
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0)) {
+                        appearance.swapSections(from: currentIndex, to: targetIndex, available: availableSectionIDs)
+                    }
+                }
+                .onEnded { _ in
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0)) {
+                        draggingID = nil
+                        dragGrabOffset = 0
+                        dragPointerY = 0
+                    }
+                }
+        )
+    }
+
+    private func dragVisualOffset(for id: String) -> CGFloat {
+        guard let slotMinY = sectionFrames[id]?.minY else { return 0 }
+        return (dragPointerY - dragGrabOffset) - slotMinY
+    }
+
     /// The line between two parts of the CodeRabbit section. In Liquid Glass it stops short of the card's rim, so
-    /// that it does not cut the rounded card into square boxes; Classic keeps its full-width lines.
+    /// that it does not cut the rounded card into square boxes; Classic keeps crisp full-width hairlines.
     @ViewBuilder private var innerDivider: some View {
         if appearance.theme == .liquidGlass {
-            Divider().padding(.horizontal, 17)
+            ClassicHairline(horizontalInset: 17)
         } else {
-            Divider()
+            ClassicHairline()
         }
     }
 
     /// The CodeRabbit section: its title, the state's sentence and button, the panels and its own links.
-    private var codeRabbitSection: some View {
+    private func codeRabbitSection(index: Int, total: Int, canReorder: Bool, dragging: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                // Liquid Glass marks each section with its colour, CodeRabbit's orange.
-                if appearance.theme == .liquidGlass {
-                    Circle().fill(Color.orange).frame(width: 7, height: 7)
-                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] }
-                        .accessibilityHidden(true)
+            HStack(alignment: .center, spacing: 6) {
+                Circle()
+                    .fill(Color.orange.opacity(appearance.theme == .liquidGlass ? 1 : 0.85))
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("CodeRabbit").font(.headline)
+                    Text(model.organization.map { "\($0) · Personal Usage" } ?? "Personal Usage")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                Text("CodeRabbit").font(.headline)
-                Text(model.organization.map { "\($0) · Personal Usage" } ?? "Personal Usage")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
+                Spacer(minLength: 4)
+                if canReorder {
+                    reorderHandle(
+                        for: SectionOrder.codeRabbitID,
+                        name: "CodeRabbit",
+                        index: index,
+                        total: total,
+                        dragging: dragging
+                    )
+                }
             }
-            .padding(.horizontal, 17).padding(.top, appearance.theme == .liquidGlass ? SectionSurface.insideEdge : 10)
+            .padding(.horizontal, 17).padding(.top, appearance.theme == .liquidGlass ? SectionSurface.insideEdge : 12)
             statePanel
 
             if model.state == .firstLaunch {
@@ -378,12 +545,13 @@ struct PopoverView: View {
                     Spacer(minLength: 2)
                     if let previous = model.previousRate, previous != rate.hourly {
                         Text("\(previous < rate.hourly ? "↑" : "↓") from \(number(previous)) last visit")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                             .accessibilityLabel("Previous visit \(number(previous)) reviews per hour")
                     }
                 }
                 HStack(spacing: 4) {
                     Text(rate.usedText)
+                        .monospacedDigit()
                         .accessibilityIdentifier("MyUsage.count")
                     // Only a band with an upper bound has a threshold to explain.
                     if rate.threshold != nil {
@@ -401,7 +569,7 @@ struct PopoverView: View {
                     }
                     Spacer()
                     if let percent = rate.percent {
-                        Text("\(number(percent))% used").fontWeight(.semibold)
+                        Text("\(number(percent))% used").fontWeight(.semibold).monospacedDigit()
                             .accessibilityIdentifier("MyUsage.percent")
                     }
                 }
@@ -426,7 +594,7 @@ struct PopoverView: View {
                         })
                 }
                 if let observed = rate.observed, !observed.isEmpty {
-                    Text("Observed \(observed)").font(.caption).foregroundStyle(.secondary)
+                    Text("Observed \(observed)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 17).padding(.vertical, 10)
@@ -473,10 +641,10 @@ struct PopoverView: View {
                     }
                 }
             }
-            .font(.caption).foregroundStyle(.secondary)
+            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
         }
         .padding(.horizontal, 17).padding(.top, 9)
-        .padding(.bottom, appearance.theme == .liquidGlass ? SectionSurface.insideEdge : 9)
+        .padding(.bottom, appearance.theme == .liquidGlass ? SectionSurface.insideEdge : 12)
     }
 
     /// Refresh for every provider. It is always drawn, so an owner who uses only a further provider has it too.
@@ -491,13 +659,17 @@ struct PopoverView: View {
                 model.refresh()
                 hub.refresh()
             } label: {
-                Label("Refresh", systemImage: "arrow.clockwise")
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Refresh")
+                }
             }
+            .buttonStyle(ClassicLinkButtonStyle())
             .disabled(!Self.refreshEnabled(codeRabbit: (model.enrolled, model.busy),
                                            providers: hub.models.map { ($0.connected, $0.busy) }))
         }
-        .buttonStyle(.link).font(.system(size: 12))
-        .padding(.horizontal, 17).padding(.vertical, 9)
+        .padding(.horizontal, 17).padding(.vertical, 8)
     }
 
     /// Whether Refresh may be pressed: a provider that holds a sign-in is not reading at the moment.
@@ -546,6 +718,7 @@ struct DailyActivityView: View {
     @FocusState private var graphFocused: Bool
     @FocusState private var periodFocused: Bool
     @AccessibilityFocusState private var periodAccessibilityFocused: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     /// The parts of the chart that a dimmed reading draws differently.
     enum Part { case bars, numbers, labels, periodButton }
@@ -582,15 +755,20 @@ struct DailyActivityView: View {
         }
     }
 
-    /// The title, which folds the chart away or unfolds it, with a chevron that shows which.
+    /// The title, which folds the chart away or unfolds it, with a contextual chevron swap.
     private var foldButton: some View {
         Button {
             folded.wrappedValue.toggle()
         } label: {
             HStack(spacing: 4) {
                 Text("Daily activity").font(.headline)
-                Image(systemName: folded.wrappedValue ? "chevron.right" : "chevron.down")
-                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                ContextualSwapIcon(
+                    active: folded.wrappedValue,
+                    activeName: "chevron.right",
+                    inactiveName: "chevron.down",
+                    font: .system(size: 10, weight: .semibold)
+                )
+                .foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
         }
@@ -643,6 +821,10 @@ struct DailyActivityView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 7).padding(.horizontal, 10)
                 .background(Color.popoverWell, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.popoverWellRim(for: colorScheme), lineWidth: 1)
+                )
                 .opacity(Self.opacity(of: .numbers, dimmed: dimmed))
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("MyUsage.selectedDay")
@@ -688,7 +870,7 @@ struct DailyActivityView: View {
             ZStack(alignment: .topLeading) {
                 ForEach(ticks, id: \.self) { tick in
                     let y = plotHeight * (1 - CGFloat(tick) / CGFloat(scale))
-                    Text(verbatim: "\(tick)").font(.system(size: 9)).foregroundStyle(.secondary)
+                    Text(verbatim: "\(tick)").font(.system(size: 9)).monospacedDigit().foregroundStyle(.secondary)
                         .opacity(Self.opacity(of: .labels, dimmed: dimmed))
                         .frame(width: left - 4, alignment: .trailing)
                         .position(x: (left - 4) / 2, y: y)
@@ -737,11 +919,19 @@ struct DailyActivityView: View {
                     Rectangle().fill(.blue).frame(height: height * CGFloat(day.within) / CGFloat(scale))
                 }
                 .frame(width: barWidth)
+                .clipShape(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 2.5, bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 0, topTrailingRadius: 2.5,
+                        style: .continuous
+                    )
+                )
                 .opacity(Self.opacity(of: .bars, dimmed: dimmed))
             }
             .frame(height: height)
             Text(verbatim: showLabel ? dayTick(day.date) : "")
                 .font(.system(size: 9, weight: selected ? .bold : .regular))
+                .monospacedDigit()
                 .foregroundStyle(selected ? .primary : .secondary)
                 .opacity(Self.opacity(of: .labels, dimmed: dimmed))
                 .lineLimit(1).fixedSize().frame(height: 13)
