@@ -176,22 +176,29 @@ final class AntigravityCLITests: XCTestCase {
 
     // MARK: Security boundary (checkRoot / checkHome)
 
-    // Value: protects=checkHome rejects symlinks, hard-linked regular files, loose permissions, and missing folders
-    //   as signInExpired while allowing nested owned directories; fails_when=a tampered profile directory is passed
-    //   as HOME to agy; why_new=OpenUsage filesystem integrity boundary (#59); seam=none; no_claim=none
+    // Value: protects=checkHome rejects external, dangling, directory, and hard-link symlinks plus hard links, loose
+    //   permissions, and missing folders as signInExpired while allowing owned internal regular-file symlinks;
+    //   fails_when=a tampered profile escapes HOME or real agy's internal cli.log symlink breaks Refresh;
+    //   why_new=OpenUsage filesystem integrity boundary + real agy cli.log symlink fix; seam=none; no_claim=none
     func testCheckHomeRejectsSymlinksHardLinksLoosePermissionsAndMissingFolders() throws {
         // Arrange
         let cli = makeCLI(executable: nil)
 
-        // 1. Valid profile with nested directory and single-link file passes.
+        // 1. Valid profile with nested directory, single-link file, and internal relative regular-file symlink passes.
         let valid = UUID()
         try cli.create(profile: valid)
         let nested = cli.home(valid).appending(path: ".gemini/antigravity-cli", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let logDir = nested.appending(path: "log", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
         try Data("token".utf8).write(to: nested.appending(path: "creds.json"))
+        try Data("log".utf8).write(to: logDir.appending(path: "cli-20261207_222327.log"))
+        try FileManager.default.createSymbolicLink(
+            atPath: nested.appending(path: "cli.log").path,
+            withDestinationPath: "log/cli-20261207_222327.log"
+        )
         XCTAssertNoThrow(try cli.checkHome(cli.home(valid)))
 
-        // 2. Symlink inside profile fails.
+        // 2. External symlink inside profile fails.
         let symlinked = UUID()
         try cli.create(profile: symlinked)
         let outside = sandboxRoot.appending(path: "outside.txt")
@@ -201,7 +208,31 @@ final class AntigravityCLITests: XCTestCase {
             XCTAssertEqual($0 as? AntigravityCLIError, .signInExpired)
         }
 
-        // 3. Hard-linked regular file (referenceCount == 2) fails.
+        // 3. Dangling symlink inside profile fails.
+        let dangling = UUID()
+        try cli.create(profile: dangling)
+        try FileManager.default.createSymbolicLink(
+            atPath: cli.home(dangling).appending(path: "cli.log").path,
+            withDestinationPath: "log/missing.log"
+        )
+        XCTAssertThrowsError(try cli.checkHome(cli.home(dangling))) {
+            XCTAssertEqual($0 as? AntigravityCLIError, .signInExpired)
+        }
+
+        // 4. Internal symlink pointing to a directory fails.
+        let dirSymlink = UUID()
+        try cli.create(profile: dirSymlink)
+        let sub = cli.home(dirSymlink).appending(path: "sub", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: cli.home(dirSymlink).appending(path: "sub-link").path,
+            withDestinationPath: "sub"
+        )
+        XCTAssertThrowsError(try cli.checkHome(cli.home(dirSymlink))) {
+            XCTAssertEqual($0 as? AntigravityCLIError, .signInExpired)
+        }
+
+        // 5. Hard-linked regular file (referenceCount == 2) fails.
         let hardlinked = UUID()
         try cli.create(profile: hardlinked)
         let linkedPath = cli.home(hardlinked).appending(path: "hardlink.txt").path
@@ -210,7 +241,7 @@ final class AntigravityCLITests: XCTestCase {
             XCTAssertEqual($0 as? AntigravityCLIError, .signInExpired)
         }
 
-        // 4. Loose directory permissions (0755 instead of 0700) fail.
+        // 6. Loose directory permissions (0755 instead of 0700) fail.
         let loose = UUID()
         try cli.create(profile: loose)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.home(loose).path)
@@ -218,8 +249,40 @@ final class AntigravityCLITests: XCTestCase {
             XCTAssertEqual($0 as? AntigravityCLIError, .signInExpired)
         }
 
-        // 5. Missing directory fails.
+        // 7. Missing directory fails.
         XCTAssertThrowsError(try cli.checkHome(cli.home(UUID())))
+    }
+
+    // Value: protects=accept and subsequent manual Refresh succeed after real agy creates its internal relative
+    //   `.gemini/antigravity-cli/cli.log -> log/cli-*.log` symlink; fails_when=accept leaves `.myusage-pending`
+    //   behind or manual Refresh fails immediately with signInExpired (live v1.10.0 regression);
+    //   why_new=live v1.10.0 Refresh regression; seam=fake agy script; no_claim=real agy binary
+    func testManualRefreshAndAcceptSucceedWhenAgyCreatesInternalLogSymlink() async throws {
+        // Arrange: fake agy mirrors real agy 1.5.25 by creating .gemini/antigravity-cli/cli.log -> log/cli-*.log.
+        let script = try makeScript("""
+        if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+          mkdir -p "$HOME/.gemini/antigravity-cli/log"
+          printf 'run\\n' > "$HOME/.gemini/antigravity-cli/log/cli-20261207_222327.log"
+          ln -sfn "log/cli-20261207_222327.log" "$HOME/.gemini/antigravity-cli/cli.log"
+          echo '\(Self.sampleUsageJSON)'
+          exit 0
+        fi
+        exit 1
+        """, named: "symlink-log-agy.sh")
+        let cli = makeCLI(executable: script)
+        let profile = UUID()
+        try cli.create(profile: profile)
+        try cli.markPending(profile)
+
+        // Act: initial usage creates the cli.log symlink, accept clears pending, and a second usage (Refresh) runs.
+        let initial = try await cli.usage(profile: profile)
+        try cli.accept(profile)
+        let refreshed = try await cli.usage(profile: profile)
+
+        // Assert
+        XCTAssertEqual(AntigravityUsage.groups(from: initial)?.map(\.id), ["gemini", "3p"])
+        XCTAssertEqual(AntigravityUsage.groups(from: refreshed)?.map(\.id), ["gemini", "3p"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cli.home(profile).appending(path: AntigravityCLI.pendingMarkerName).path))
     }
 
     // MARK: Recovery & process lifecycle
