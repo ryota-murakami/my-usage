@@ -18,9 +18,10 @@ Build MyUsage in this repository:
 
 ```sh
 swift build -c release --arch arm64 --product MyUsage
-rm -rf .build/MyUsage.app && mkdir -p .build/MyUsage.app/Contents/MacOS
+rm -rf .build/MyUsage.app && mkdir -p .build/MyUsage.app/Contents/MacOS .build/MyUsage.app/Contents/Resources
 cp "$(swift build -c release --arch arm64 --show-bin-path)/MyUsage" .build/MyUsage.app/Contents/MacOS/
 cp Packaging/Info.plist .build/MyUsage.app/Contents/
+cp Packaging/AppIcon.icns .build/MyUsage.app/Contents/Resources/
 codesign --force --sign "Developer ID Application" --options runtime --timestamp=none .build/MyUsage.app
 ```
 
