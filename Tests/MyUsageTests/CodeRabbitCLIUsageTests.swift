@@ -67,25 +67,31 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
     func testCardRendersRollingWaitCountdownsActiveSpendingCapAndAvailableCredits() throws {
         // Arrange
         let resetsAt = try XCTUnwrap(Quota.timestamp("2026-12-20T00:00:00Z"))
-        let payload = Data("""
+        let userScopedCapPayload = Data("""
         {"type":"status","phase":"usage","organization":"laststance",
          "includedReviews":{"state":"available","repository":"laststance/web","limit":4,"remaining":0,"rollingWindowMs":3600000,"nextAvailableInMs":900000,"fullCapacityInMs":2700000},
-         "billingPeriod":{"state":"available","usageBillingStatus":"active","user":"laststance","reviewsCount":42,"spendCents":1250,"reviewSpendingCap":{"limitCents":5000,"isActive":true},"resetsAt":"2026-12-20T00:00:00Z"},
+         "billingPeriod":{"state":"available","scope":"user","usageBillingStatus":"active","user":"laststance","reviewsCount":42,"spendCents":1250,"reviewSpendingCap":{"scope":"user","limitCents":5000,"isActive":true},"resetsAt":"2026-12-20T00:00:00Z"},
          "reviewCredits":{"prepaid":{"state":"available","balanceCents":1500},"legacyCli":{"state":"available","remaining":4}}}
+        """.utf8)
+        let sharedOrgCapPayload = Data("""
+        {"type":"status","phase":"usage","organization":"laststance",
+         "billingPeriod":{"state":"available","scope":"user","usageBillingStatus":"active","user":"fake-user","reviewsCount":42,"spendCents":1250,"reviewSpendingCap":{"scope":"subscription","limitCents":5000,"isActive":true},"resetsAt":"2026-12-20T00:00:00Z"}}
         """.utf8)
 
         // Act
-        guard case .reading(var reading) = CodeRabbitCLIUsage.parse(payload) else {
-            return XCTFail("Expected reading")
+        guard case .reading(var reading) = CodeRabbitCLIUsage.parse(userScopedCapPayload),
+              case .reading(let sharedCapReading) = CodeRabbitCLIUsage.parse(sharedOrgCapPayload) else {
+            return XCTFail("Expected readings")
         }
         reading.included.append(CodeRabbitCLIUsage.IncludedWindow(
             repository: "fake-owner/oss", limit: 3, remaining: 1,
             rollingWindowMs: 3_600_000, nextAvailableInMs: 300_000, fullCapacityInMs: 1_800_000
         ))
         let card = CodeRabbitCLIUsage.card(from: reading, now: now)
+        let sharedCapCard = CodeRabbitCLIUsage.card(from: sharedCapReading, now: now)
 
-        // Assert: org == user ("laststance") collapses title to "laststance"; exhausted uses nextAvailableInMs (900s),
-        // partial uses fullCapacityInMs (1800s), and active cap renders Spending cap meter.
+        // Assert: user-scoped cap renders Spending cap meter; subscription-scoped cap without shared spend shows
+        // personal Period spend and Spending cap separately without subtracting personal spend from shared cap.
         XCTAssertEqual(card.title, "laststance")
         XCTAssertEqual(card.lines, [
             .meter(label: "Included (laststance/web)", usedPercent: 100, value: "0 of 4 left",
@@ -96,6 +102,12 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
             .amount(label: "Period reviews", value: "42"),
             .amount(label: "Prepaid credits", value: "$15.00 left"),
             .amount(label: "Legacy CLI credits", value: "4 left")
+        ])
+        XCTAssertEqual(sharedCapCard.lines, [
+            .amount(label: "Period spend", value: "$12.50"),
+            .amount(label: "Spending cap", value: "$50.00"),
+            .amount(label: "Period reviews", value: "42"),
+            .amount(label: "Period resets", value: Quota.countdown(to: resetsAt, now: now))
         ])
     }
 
@@ -164,9 +176,27 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
             try fm.createDirectory(at: filler, withIntermediateDirectories: true)
             try fm.setAttributes([.modificationDate: now.addingTimeInterval(-86_400)], ofItemAtPath: filler.path)
         }
+        _ = try makeRepo("zzz-not-github", url: "https://notgithub.com/LastStance/mirror.git", ageSeconds: 1)
         let newestOrg = try makeRepo("zzz-org-newest", url: "git@github.com:LastStance/web-app.git", ageSeconds: 10)
         _ = try makeRepo("zzz-org-second", url: "https://github.com/laststance/api-service.git", ageSeconds: 20)
-        let personalRepo = try makeRepo("zzz-personal", url: "https://github.com/fake-owner/my-tool", ageSeconds: 30)
+
+        // Create a linked Git worktree (`.git` file pointing to an external worktrees directory with `commondir`).
+        let backingGit = fm.temporaryDirectory
+            .appendingPathComponent("MyUsageWorktreeBacking-" + UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: backingGit) }
+        let wtAdmin = backingGit.appendingPathComponent("worktrees/personal-wt", isDirectory: true)
+        try fm.createDirectory(at: wtAdmin, withIntermediateDirectories: true)
+        try Data("[remote \"origin\"]\n    url = https://github.com/fake-owner/my-tool\n".utf8)
+            .write(to: backingGit.appendingPathComponent("config"))
+        try Data("../..\n".utf8).write(to: wtAdmin.appendingPathComponent("commondir"))
+        let wtIndex = wtAdmin.appendingPathComponent("index")
+        try Data("idx".utf8).write(to: wtIndex)
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-30)], ofItemAtPath: wtIndex.path)
+
+        let personalRepo = sandbox.appendingPathComponent("zzz-personal-worktree", isDirectory: true)
+        try fm.createDirectory(at: personalRepo, withIntermediateDirectories: true)
+        try Data("gitdir: \(wtAdmin.path)\n".utf8).write(to: personalRepo.appendingPathComponent(".git"))
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-30)], ofItemAtPath: personalRepo.path)
         _ = try makeRepo("third-older", url: "git@github.com:third-org/legacy.git", ageSeconds: 90)
         try fm.createDirectory(at: sandbox.appendingPathComponent("not-a-repo"), withIntermediateDirectories: true)
 

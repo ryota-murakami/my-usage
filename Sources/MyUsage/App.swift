@@ -118,7 +118,7 @@ import SwiftUI
         let cookies: SiteCookieStore = installed ? ChromeSiteCookieStore() : EmptySiteCookieStore()
         let codeRabbitCLIRunner: CodeRabbitCLIRunner = installed ? CodeRabbitCLI() : DisabledCodeRabbitCLI()
         let codeRabbitCLI = ProviderModel(
-            source: CodeRabbitCLISession(defaults: defaults, cli: codeRabbitCLIRunner),
+            source: CodeRabbitCLISession(defaults: defaults, cli: codeRabbitCLIRunner, clock: { Date() }),
             text: CodeRabbitCLIUsage.text)
         let console = ProviderModel(
             source: ClaudeConsoleAccounts(defaults: defaults, secrets: secrets, cookies: cookies,

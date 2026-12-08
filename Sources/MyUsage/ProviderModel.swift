@@ -368,7 +368,7 @@ enum ProviderOffer: Equatable {
              await IsolatedChromeSignIn.open(url, userDataDirectory: dir)
          },
          cleanupIsolatedDirectory: @escaping (URL) -> Void = { dir in
-             IsolatedChromeSignIn.removeDirectoryIfUnlocked(dir)
+             IsolatedChromeSignIn.removeDirectoryWhenUnlocked(dir)
              IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 0)
          },
          openSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
@@ -847,7 +847,9 @@ enum ProviderOffer: Equatable {
             if activeIsolatedDirectory == directory { activeIsolatedDirectory = nil }
             cleanupIsolatedDirectory(directory)
         }
-        switch await openIsolatedInChrome(text.signInURL, directory) {
+        let launchResult = await openIsolatedInChrome(text.signInURL, directory)
+        guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
+        switch launchResult {
         case .opened:
             break
         case .notInstalled:
@@ -865,14 +867,15 @@ enum ProviderOffer: Equatable {
         let deadline = ContinuousClock.now + .seconds(signInWaitLimit)
         while !Task.isCancelled, ContinuousClock.now < deadline {
             try? await Task.sleep(nanoseconds: UInt64(signInPollInterval * 1_000_000_000))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
             let current = await source.isolatedSignInStamp(in: directory)
+            guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
             guard current != nil, current != seen else { continue }
             seen = current
             await startIsolatedWatchPress(in: directory).value
-            guard !Task.isCancelled, waitingForSignIn else { return }
+            guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
         }
-        if !Task.isCancelled { finishWaitingTimedOut() }
+        if !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory { finishWaitingTimedOut() }
     }
 
     /// Performs one serialized cookie check inside `directory` for ``watchIsolatedSignIn(in:)``.

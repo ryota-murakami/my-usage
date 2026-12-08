@@ -40,18 +40,18 @@ open /Applications/MyUsage.app --args --show
 |---|---|---|
 | CodeRabbit | **Use Chrome Sign-In** | `app.coderabbit.ai` |
 | CodeRabbit CLI | **Connect CodeRabbit CLI** | Nothing in Chrome: install the official `coderabbit` CLI and run `coderabbit auth login` in Terminal |
-| Claude Console | **Add Account** | `platform.claude.com` (or press **Add Account** to sign in in an isolated Chrome window without signing out existing accounts) |
+| Claude Console | **Add Account** | `platform.claude.com` for the first account; pressing **Add Account** when an account is already stored opens an isolated Chrome window so existing accounts stay signed in |
 | Muse | **Connect Muse** | `muse.ai` |
 | Antigravity | **Connect Antigravity** | Nothing in Chrome: install Google's official `agy` CLI (`>= 1.5.22`), sign in with Google in your browser, and paste the code or callback link |
 | Vercel | **Connect Vercel** | Nothing in Chrome: paste a Vercel API token scoped to the **Laststance** team |
 
-At the first press of any of the first three:
+At the first press of **Use Chrome Sign-In** (CodeRabbit), **Add Account** (Claude Console), or **Connect Muse**:
 
 1. On macOS 27, macOS keeps other apps away from Chrome's data and does not ask, so the press ends with a "Data Access Blocked" notification, and the section says that macOS blocked MyUsage from Google Chrome's data. Press **Open System Settings** there. It opens **Privacy & Security → Files & Folders**. Turn on **Google Chrome** under MyUsage and let macOS reopen MyUsage. If you chose **Later** when macOS offered to reopen MyUsage, quit MyUsage and open it again. Then press the section's button again. Earlier versions of macOS skip this step.
 2. macOS asks for your Mac login password to let MyUsage use "Chrome Safe Storage". Choose **Always Allow**.
 3. The popover comes back with your numbers.
 
-The prompt appears because Chrome encrypts its cookies with a key that it keeps in your Keychain, and MyUsage needs that key to read a sign-in. With **Always Allow** it does not appear again, for any of the three buttons. **Allow** lets MyUsage in for one moment only, which is not enough: the section then says that permission is needed and that Allow let MyUsage in for one read only, and you press the button once more.
+The prompt appears because Chrome encrypts its cookies with a key that it keeps in your Keychain, and MyUsage needs that key to read a sign-in. With **Always Allow** it does not appear again, for any of those three Chrome-backed buttons. **Allow** lets MyUsage in for one moment only, which is not enough: the section then says that permission is needed and that Allow let MyUsage in for one read only, and you press the button once more.
 
 ### Signing
 
@@ -61,7 +61,7 @@ Without such an identity `codesign --sign -` signs ad hoc. Every ad hoc build is
 
 ## What MyUsage reads and sends
 
-For each of the first three services MyUsage does the same three things: it takes a sign-in from Chrome's cookie store, keeps it in its own Keychain item, and sends read-only questions to that service alone.
+For each of the three Chrome-backed services (CodeRabbit, the Claude Console, and Muse) MyUsage does the same three things: it takes a sign-in from Chrome's cookie store, keeps it in its own Keychain item, and sends read-only questions to that service alone.
 
 - To take a sign-in it copies Chrome's cookie database to a folder named `myusage-chrome-cookies-…` in your temporary directory that only your account can open, decrypts in memory the cookies Chrome holds for that one service, keeps the ones named below, drops the others at once and deletes the copy. The values in that copy stay encrypted. The key for them comes from Chrome's "Chrome Safe Storage" password, which MyUsage reads from your Keychain at each read and does not keep, so a reset of that password is picked up at the next read. A folder with that name, or one named `sweet-cookie-kit-chrome-cookies-…` as earlier versions of MyUsage and some other apps name it, that an interrupted read left behind is removed at the next launch or read, once it is a minute old.
 - Every Keychain item is a generic password in the login keychain with the service `io.laststance.MyUsage`. Refreshes use these copies, so Chrome can be closed. A new sign-in replaces the stored one in place, without a prompt, when MyUsage can already read the item; an item that a build with another signature wrote is deleted and added anew, as every save did before. The tests check this against a stand-in for the Keychain only, so the checks on a real Keychain in [#7](https://github.com/ryota-murakami/my-usage/issues/7) and [#14](https://github.com/ryota-murakami/my-usage/issues/14) still apply.
@@ -84,7 +84,7 @@ MyUsage shows CodeRabbit numbers only for the account it first saw, in the lasts
 - Every organization with API access whose billing one of those sign-ins may read becomes an account, up to eight. Each account keeps its sign-in in an item with the account `claude-console:<organization id>`, labelled "MyUsage Claude Console session".
 - Preferences hold the list of accounts: the organization's id and name, the e-mail address of the sign-in, and the last numbers. They hold no cookie. Each account is read on its own: one that this version cannot read, such as one a later version wrote, is left out of the popover and kept as it is.
 - It sends read-only `GET` requests to `https://platform.claude.com/api/`: `organizations` (which organizations the sign-in can see), `organizations/<id>/prepaid/credits?include_past_credits=true` (the balance, active grants, and promotional subscription grants used up in the current cycle), and `bootstrap` (the e-mail address for the card's title, asked until it is known). The `User-Agent` is `MyUsage/<version>`.
-- When you press **Add Account** and Chrome holds no new or repairable Console session, MyUsage opens an isolated Google Chrome instance (`--user-data-dir` under `~/Library/Application Support/io.laststance.MyUsage/ChromeSignIn/<UUID>`) so you can sign in to another Anthropic account without logging out of existing accounts in Chrome.
+- For your first account, sign in at `platform.claude.com` in Chrome (or press **Add Account** and sign in when Chrome opens). Once at least one Console account is stored, pressing **Add Account** when Chrome holds no new or repairable Console session opens an isolated Google Chrome instance (`--user-data-dir` under `~/Library/Application Support/io.laststance.MyUsage/ChromeSignIn/<UUID>`) so you can sign in to another Anthropic account without logging out of existing accounts in Chrome.
 
 These are the requests the Console's own Billing page sends. Anthropic does not document them and can change them without notice. When that happens the card keeps its last reading and names the rule that broke: see [Rules and statuses of the Console and Muse](#rules-and-statuses-of-the-console-and-muse).
 

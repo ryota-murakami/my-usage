@@ -188,6 +188,22 @@ enum IsolatedChromeSignIn {
         try? FileManager.default.removeItem(at: directory)
     }
 
+    /// Deletes `directory` immediately if unlocked, or polls in the background until Chrome closes and releases it.
+    static func removeDirectoryWhenUnlocked(
+        _ directory: URL, pollInterval: Duration = .seconds(5), maxAttempts: Int = 720
+    ) {
+        removeDirectoryIfUnlocked(directory)
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        Task.detached(priority: .background) {
+            for _ in 0..<maxAttempts {
+                try? await Task.sleep(for: pollInterval)
+                guard !Task.isCancelled, FileManager.default.fileExists(atPath: directory.path) else { return }
+                removeDirectoryIfUnlocked(directory)
+                if !FileManager.default.fileExists(atPath: directory.path) { return }
+            }
+        }
+    }
+
     /// Removes unlocked isolated sign-in directories older than `maxAge`, leaving active or newly created ones intact.
     static func pruneStaleDirectories(
         in root: URL = defaultRoot, keeping active: URL? = nil, maxAge: TimeInterval = 600, now: Date = Date()

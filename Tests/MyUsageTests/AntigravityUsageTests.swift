@@ -178,6 +178,13 @@ final class AntigravityUsageTests: XCTestCase {
             .meter(label: "Weekly", usedPercent: 50, value: "50% left", ends: Date(timeIntervalSince1970: 1_796_811_003), kind: .allowance),
             .meter(label: "5-hour", usedPercent: 0, value: "100% left", ends: nil, kind: .allowance, idleChip: "5h window")
         ])
+        let partialNoResetGroup = AntigravityUsage.Group(
+            id: "gemini", name: "Gemini Models",
+            buckets: [.init(metricID: "gemini-5h", window: .fiveHour, label: "5-hour", remaining: 0.4, resets: nil)]
+        )
+        XCTAssertEqual(AntigravityUsage.card(partialNoResetGroup, now: now).lines, [
+            .meter(label: "5-hour", usedPercent: 60, value: "40% left", ends: nil, kind: .allowance, idleChip: nil)
+        ])
     }
 
     // Value: protects=unknown bucket ids and disabled known buckets are skipped before reading their other fields,

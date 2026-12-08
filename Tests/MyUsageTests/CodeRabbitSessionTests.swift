@@ -2393,17 +2393,16 @@ final class CodeRabbitSessionTests: XCTestCase {
                                    chrome: ScriptedChromeStore(), transport: transport1, clock: clock1)
 
         // Arrange 2: 7-day history has no activity; 30-day history fails with 429 -> still ready with 10/50 fallback
-        // AND does not poison retryAfter for the next scheduled read.
+        // AND preserves the server's Retry-After backoff so unrequested scheduled reads wait until the deadline.
         let defaults2 = isolatedDefaults()
         defaults2.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
         defaults2.set(true, forKey: CodeRabbitSession.enrollmentKey)
         let clock2 = TestClock(start)
         let transport2 = ScriptedTransport(clock: clock2, [
-            getSession: [.reply(try fixtureReply("session")), .reply(try fixtureReply("session"))],
-            getUser: [.reply(try fixtureReply("user")), .reply(try fixtureReply("user"))],
+            getSession: [.reply(try fixtureReply("session"))],
+            getUser: [.reply(try fixtureReply("user"))],
             getHistory: [.reply(try fixtureReply("history_no_activity")),
-                         .reply(HTTPReply(status: 429, headers: ["Retry-After": "120"])),
-                         .reply(try fixtureReply("history_bounded"))]
+                         .reply(HTTPReply(status: 429, headers: ["Retry-After": "120"]))]
         ])
         let session2 = makeSession(defaults: defaults2, vault: MemorySessionVault(stored),
                                    chrome: ScriptedChromeStore(), transport: transport2, clock: clock2)
@@ -2435,9 +2434,8 @@ final class CodeRabbitSessionTests: XCTestCase {
         guard case .ready(let fallbackReading, _, _) = fallbackQuiet.outcome else {
             return XCTFail("Expected fallback quiet reading, got \(fallbackQuiet.outcome)")
         }
-        guard case .ready = followUpAfter429Lookback.outcome else {
-            return XCTFail("Expected follow-up scheduled read not blocked by 429 lookback, got \(followUpAfter429Lookback.outcome)")
-        }
+        XCTAssertEqual(followUpAfter429Lookback.outcome,
+                       .unavailable(status: "429", retryAfter: instant("2026-11-28T10:02:00Z")))
         guard case .ready = activeWeek.outcome else {
             return XCTFail("Expected active reading, got \(activeWeek.outcome)")
         }

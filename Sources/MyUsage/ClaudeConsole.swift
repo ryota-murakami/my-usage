@@ -208,38 +208,32 @@ enum ClaudeConsole {
                                     promotional: promotional))
             }
         }
-        // Parse `past_credits.credits` for the current billing cycle's promotional grant (`API credit (Ultra)`) when no
-        // active promotional tranche remains in `promo_tranches` (as happens after exhausting it and topping up by card).
-        if let pastField = object["past_credits"], !(pastField is NSNull) {
-            guard let pastObject = pastField as? [String: Any] else { throw FormatError(rule: .consoleTranches) }
-            if let listField = pastObject["credits"], !(listField is NSNull) {
-                guard let list = listField as? [Any] else { throw FormatError(rule: .consoleTranches) }
-                let hasActivePromotionalGrant = grants.contains(where: \.promotional)
-                let recentCutoff = now.addingTimeInterval(-35 * 86_400)
-                var pastGrants: [Grant] = []
-                for entry in list {
-                    guard let item = entry as? [String: Any] else { throw FormatError(rule: .consoleTranches) }
-                    if (item["purchased"] as? Bool) == true { continue }
-                    guard text(item["status"]) == "used_up" else { continue }
-                    if let id = text(item["id"]), !seenIDs.insert(id).inserted { continue }
-                    guard let granted = integer(item["granted_amount_minor_units"]) else {
-                        throw FormatError(rule: .consoleGrantAmount)
-                    }
-                    if let own = text(item["currency"]), own.uppercased() != currency { continue }
-                    guard granted > 0, !hasActivePromotionalGrant else { continue }
-                    let ends = [item["shown_expires_at"], item["expires_at"]]
-                        .compactMap { text($0) }.compactMap { Quota.timestamp($0) }.first
-                    if let ends, ends <= now { continue }
-                    guard let endedAt = text(item["ended_at"]).flatMap(Quota.timestamp),
-                          endedAt >= recentCutoff else { continue }
-                    pastGrants.append(Grant(name: text(item["name"]) ?? "API credit",
-                                            granted: granted, remaining: 0, ends: nil,
-                                            promotional: true, endedAt: endedAt))
-                }
-                pastGrants.sort { ($0.endedAt ?? .distantPast) > ($1.endedAt ?? .distantPast) }
-                if let latestPromotionalGrant = pastGrants.first {
-                    grants.append(latestPromotionalGrant)
-                }
+        // Parse `past_credits.credits` for the current billing cycle's promotional grant (`API credit (Ultra)`) only
+        // when no active promotional tranche remains in `promo_tranches` (as after exhausting it and topping up by card).
+        if !grants.contains(where: \.promotional),
+           let pastField = object["past_credits"] as? [String: Any],
+           let list = pastField["credits"] as? [Any] {
+            let recentCutoff = now.addingTimeInterval(-35 * 86_400)
+            var pastGrants: [Grant] = []
+            for entry in list {
+                guard let item = entry as? [String: Any] else { continue }
+                if (item["purchased"] as? Bool) == true { continue }
+                guard text(item["status"]) == "used_up" else { continue }
+                if let id = text(item["id"]), !seenIDs.insert(id).inserted { continue }
+                guard let granted = integer(item["granted_amount_minor_units"]), granted > 0 else { continue }
+                if let own = text(item["currency"]), own.uppercased() != currency { continue }
+                let ends = [item["shown_expires_at"], item["expires_at"]]
+                    .compactMap { text($0) }.compactMap { Quota.timestamp($0) }.first
+                if let ends, ends <= now { continue }
+                guard let endedAt = text(item["ended_at"]).flatMap(Quota.timestamp),
+                      endedAt >= recentCutoff else { continue }
+                pastGrants.append(Grant(name: text(item["name"]) ?? "API credit",
+                                        granted: granted, remaining: 0, ends: nil,
+                                        promotional: true, endedAt: endedAt))
+            }
+            pastGrants.sort { ($0.endedAt ?? .distantPast) > ($1.endedAt ?? .distantPast) }
+            if let latestPromotionalGrant = pastGrants.first {
+                grants.append(latestPromotionalGrant)
             }
         }
         // The card adds up what is left of the grants. Each term is below the bound and the total is checked after
@@ -273,13 +267,13 @@ enum ClaudeConsole {
     /// not positive, the amount is shown as it is. A negative figure is what the page calls the unpaid balance.
     static func balanceFigure(_ credits: Credits) -> Int {
         let amount = credits.amount
-        // Count only live grants (`remaining > 0`) for the 1-cent-per-grant rounding tolerance so exhausted
-        // `past_credits` rows never alter the displayed balance.
-        let liveGrants = credits.grants.filter { $0.remaining > 0 }
-        let promotional = liveGrants.filter(\.promotional).reduce(0) { $0 + $1.remaining }
+        // Count current tranches (`endedAt == nil`, including 0-remaining current tranches) for the 1-cent-per-grant
+        // rounding tolerance while excluding historical `past_credits` rows (`endedAt != nil`).
+        let currentTranches = credits.grants.filter { $0.endedAt == nil }
+        let promotional = currentTranches.filter(\.promotional).reduce(0) { $0 + $1.remaining }
         guard amount > 0, promotional > 0 else { return amount }
-        let purchased = liveGrants.filter { !$0.promotional }.reduce(0) { $0 + $1.remaining }
-        if amount - purchased - promotional <= liveGrants.count { return min(purchased, amount) }
+        let purchased = currentTranches.filter { !$0.promotional }.reduce(0) { $0 + $1.remaining }
+        if amount - purchased - promotional <= currentTranches.count { return min(purchased, amount) }
         return max(0, amount - promotional)
     }
 

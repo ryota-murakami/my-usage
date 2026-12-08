@@ -183,7 +183,8 @@ enum AntigravityUsage {
     /// (or `"5h window"` when a 5-hour rolling window has not been started yet).
     static func card(_ group: Group, now: Date) -> QuotaCard {
         let lines = group.buckets.map { bucket in
-            let idleChip: String? = (bucket.window == .fiveHour && bucket.resets == nil) ? "5h window" : nil
+            let idleChip: String? = (bucket.window == .fiveHour && bucket.resets == nil && bucket.remaining == 1)
+                ? "5h window" : nil
             return QuotaLine.meter(label: bucket.label, usedPercent: (1 - bucket.remaining) * 100,
                                    value: "\(Quota.percent(bucket.remaining * 100)) left", ends: bucket.resets,
                                    kind: .allowance, idleChip: idleChip)

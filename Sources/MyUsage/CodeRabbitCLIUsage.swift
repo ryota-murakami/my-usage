@@ -124,11 +124,13 @@ struct CodeRabbitCLI: CodeRabbitCLIRunner {
             for item in recentDirectories.prefix(maxEntriesPerRoot) {
                 let entry = item.url
                 let gitURL = entry.appendingPathComponent(".git")
-                guard (try? fm.attributesOfItem(atPath: gitURL.path)) != nil else { continue }
-                let configURL = gitURL.appendingPathComponent("config")
-                guard let owner = remoteOwner(fromGitConfig: configURL) else { continue }
-                let indexURL = gitURL.appendingPathComponent("index")
+                guard let gitDirs = resolveGitDirectories(for: entry, gitURL: gitURL),
+                      let owner = remoteOwner(fromGitConfig: gitDirs.commonDir.appendingPathComponent("config")) else {
+                    continue
+                }
+                let indexURL = gitDirs.gitDir.appendingPathComponent("index")
                 let modified = (try? fm.attributesOfItem(atPath: indexURL.path)[.modificationDate] as? Date)
+                    ?? (try? fm.attributesOfItem(atPath: gitDirs.gitDir.path)[.modificationDate] as? Date)
                     ?? (try? fm.attributesOfItem(atPath: gitURL.path)[.modificationDate] as? Date)
                     ?? item.modified
                 candidates.append((entry, owner.lowercased(), modified))
@@ -144,7 +146,55 @@ struct CodeRabbitCLI: CodeRabbitCLIRunner {
         return chosen
     }
 
-    /// Extracts the remote owner from `.git/config` (`git@github.com:owner/repo.git` or `https://github.com/owner/repo`).
+    /// Resolves both ordinary `.git` directories and linked Git worktree `.git` files (`gitdir: ...` + `commondir`).
+    private static func resolveGitDirectories(for checkout: URL, gitURL: URL) -> (gitDir: URL, commonDir: URL)? {
+        let fm = FileManager.default
+        guard let attributes = try? fm.attributesOfItem(atPath: gitURL.path),
+              let type = attributes[.type] as? FileAttributeType else { return nil }
+        if type == .typeDirectory {
+            return (gitURL, gitURL)
+        }
+        guard type == .typeRegular,
+              let size = (attributes[.size] as? NSNumber)?.intValue, size > 0, size <= 4_096,
+              let data = try? Data(contentsOf: gitURL),
+              let firstLine = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).first else {
+            return nil
+        }
+        let trimmed = firstLine.trimmingCharacters(in: .whitespaces)
+        guard trimmed.lowercased().hasPrefix("gitdir:") else { return nil }
+        let rawGitDir = trimmed.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+        guard !rawGitDir.isEmpty else { return nil }
+        let gitDir: URL
+        if rawGitDir.hasPrefix("/") {
+            gitDir = URL(fileURLWithPath: rawGitDir, isDirectory: true).standardizedFileURL
+        } else {
+            gitDir = URL(fileURLWithPath: rawGitDir, isDirectory: true, relativeTo: checkout).standardizedFileURL
+        }
+        guard (try? fm.attributesOfItem(atPath: gitDir.path)[.type] as? FileAttributeType) == .typeDirectory else {
+            return nil
+        }
+        var commonDir = gitDir
+        let commonFile = gitDir.appendingPathComponent("commondir")
+        if let commonAttrs = try? fm.attributesOfItem(atPath: commonFile.path),
+           commonAttrs[.type] as? FileAttributeType == .typeRegular,
+           let commonSize = (commonAttrs[.size] as? NSNumber)?.intValue, commonSize > 0, commonSize <= 4_096,
+           let commonData = try? Data(contentsOf: commonFile) {
+            let rawCommon = String(decoding: commonData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawCommon.isEmpty {
+                if rawCommon.hasPrefix("/") {
+                    commonDir = URL(fileURLWithPath: rawCommon, isDirectory: true).standardizedFileURL
+                } else {
+                    commonDir = URL(fileURLWithPath: rawCommon, isDirectory: true, relativeTo: gitDir).standardizedFileURL
+                }
+            }
+        }
+        guard (try? fm.attributesOfItem(atPath: commonDir.path)[.type] as? FileAttributeType) == .typeDirectory else {
+            return nil
+        }
+        return (gitDir, commonDir)
+    }
+
+    /// Extracts the remote owner from `.git/config` only when the remote host is `github.com`.
     static func remoteOwner(fromGitConfig configURL: URL) -> String? {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: configURL.path),
               attributes[.type] as? FileAttributeType == .typeRegular,
@@ -158,8 +208,19 @@ struct CodeRabbitCLI: CodeRabbitCLIRunner {
             guard trimmed.hasPrefix("url") else { continue }
             guard let equals = trimmed.firstIndex(of: "=") else { continue }
             let raw = trimmed[trimmed.index(after: equals)...].trimmingCharacters(in: .whitespaces)
-            if let match = raw.firstMatch(of: #/github\.com[:/]([A-Za-z0-9_.-]+)/[A-Za-z0-9_.-]+/#) {
-                return String(match.1)
+            let pathPart: Substring
+            if raw.lowercased().hasPrefix("git@github.com:") {
+                pathPart = raw.dropFirst("git@github.com:".count)
+            } else if let url = URL(string: raw), url.host?.lowercased() == "github.com" {
+                pathPart = url.path.drop { $0 == "/" }
+            } else {
+                continue
+            }
+            let segments = pathPart.split(separator: "/", omittingEmptySubsequences: true)
+            guard segments.count >= 2 else { continue }
+            let owner = String(segments[0])
+            if owner.wholeMatch(of: #/[A-Za-z0-9_.-]+/#) != nil {
+                return owner
             }
         }
         return nil
@@ -290,15 +351,20 @@ enum CodeRabbitCLIUsage {
         let rollingWindowMs: Int?
         let nextAvailableInMs: Int?
         let fullCapacityInMs: Int?
+        /// Timestamp when this specific CLI response arrived so sequential checkout queries anchor countdowns accurately.
+        var capturedAt: Date? = nil
     }
 
     /// Billing-period summary reported under `billingPeriod`.
     struct BillingPeriod: Equatable, Sendable {
+        var scope: String? = nil
         let usageBillingStatus: String?
         let user: String?
         let reviewsCount: Int
         let spendCents: Int
+        var capScope: String? = nil
         let capLimitCents: Int?
+        var capSpendCents: Int? = nil
         let capIsActive: Bool
         let resetsAt: Date?
     }
@@ -413,10 +479,13 @@ enum CodeRabbitCLIUsage {
                       reviewsCount >= 0, spendCents >= 0 else {
                     return .invalidFormat
                 }
+                var capScope: String?
                 var capLimitCents: Int?
+                var capSpendCents: Int?
                 var capIsActive = false
                 if let rawCap = bill["reviewSpendingCap"], !(rawCap is NSNull) {
                     guard let cap = rawCap as? [String: Any] else { return .invalidFormat }
+                    capScope = ClaudeConsole.text(cap["scope"])
                     capIsActive = (cap["isActive"] as? Bool) == true
                     if let limitField = cap["limitCents"], !(limitField is NSNull) {
                         guard let parsedCap = ClaudeConsole.integer(limitField), parsedCap >= 0 else {
@@ -424,14 +493,21 @@ enum CodeRabbitCLIUsage {
                         }
                         capLimitCents = parsedCap
                     }
+                    if let parsedCapSpend = ClaudeConsole.integer(cap["spendCents"]) ?? ClaudeConsole.integer(cap["usedCents"]),
+                       parsedCapSpend >= 0 {
+                        capSpendCents = parsedCapSpend
+                    }
                 }
                 let resetsAt = ClaudeConsole.text(bill["resetsAt"]).flatMap(Quota.timestamp)
                 billing = BillingPeriod(
+                    scope: ClaudeConsole.text(bill["scope"]),
                     usageBillingStatus: ClaudeConsole.text(bill["usageBillingStatus"]),
                     user: ClaudeConsole.text(bill["user"]),
                     reviewsCount: reviewsCount,
                     spendCents: spendCents,
+                    capScope: capScope,
                     capLimitCents: capLimitCents,
+                    capSpendCents: capSpendCents,
                     capIsActive: capIsActive,
                     resetsAt: resetsAt
                 )
@@ -509,7 +585,8 @@ enum CodeRabbitCLIUsage {
             let ends: Date?
             let idleChip: String?
             if let waitMs, waitMs > 0 {
-                ends = now.addingTimeInterval(Double(waitMs) / 1000.0)
+                let anchor = window.capturedAt ?? now
+                ends = anchor.addingTimeInterval(Double(waitMs) / 1000.0)
                 idleChip = nil
             } else {
                 ends = nil
@@ -526,9 +603,26 @@ enum CodeRabbitCLIUsage {
         }
 
         if let billing = reading.billing {
-            if billing.capIsActive, let cap = billing.capLimitCents, cap > 0 {
-                let usedPercent = min(100.0, Double(billing.spendCents) / Double(cap) * 100.0)
-                let remainingCents = max(0, cap - billing.spendCents)
+            let scopesMatch = billing.scope != nil && billing.capScope != nil
+                && billing.scope?.caseInsensitiveCompare(billing.capScope ?? "") == .orderedSame
+            let effectiveCapSpend: Int?
+            if let explicitCapSpend = billing.capSpendCents {
+                effectiveCapSpend = explicitCapSpend
+            } else if scopesMatch {
+                effectiveCapSpend = billing.spendCents
+            } else {
+                effectiveCapSpend = nil
+            }
+
+            if billing.capIsActive, let cap = billing.capLimitCents, cap > 0, let capSpend = effectiveCapSpend {
+                if !scopesMatch {
+                    lines.append(.amount(
+                        label: "Period spend",
+                        value: Quota.money(minor: billing.spendCents, exponent: 2, currency: "USD")
+                    ))
+                }
+                let usedPercent = min(100.0, Double(capSpend) / Double(cap) * 100.0)
+                let remainingCents = max(0, cap - capSpend)
                 lines.append(.meter(
                     label: "Spending cap",
                     usedPercent: usedPercent,
@@ -536,15 +630,22 @@ enum CodeRabbitCLIUsage {
                     ends: billing.resetsAt,
                     kind: .allowance
                 ))
+                lines.append(.amount(label: "Period reviews", value: "\(billing.reviewsCount)"))
             } else {
                 lines.append(.amount(
                     label: "Period spend",
                     value: Quota.money(minor: billing.spendCents, exponent: 2, currency: "USD")
                 ))
-            }
-            lines.append(.amount(label: "Period reviews", value: "\(billing.reviewsCount)"))
-            if !(billing.capIsActive && (billing.capLimitCents ?? 0) > 0), let resetsAt = billing.resetsAt {
-                lines.append(.amount(label: "Period resets", value: Quota.countdown(to: resetsAt, now: now)))
+                if billing.capIsActive, let cap = billing.capLimitCents, cap > 0 {
+                    lines.append(.amount(
+                        label: "Spending cap",
+                        value: Quota.money(minor: cap, exponent: 2, currency: "USD")
+                    ))
+                }
+                lines.append(.amount(label: "Period reviews", value: "\(billing.reviewsCount)"))
+                if let resetsAt = billing.resetsAt {
+                    lines.append(.amount(label: "Period resets", value: Quota.countdown(to: resetsAt, now: now)))
+                }
             }
         }
 
@@ -591,11 +692,13 @@ actor CodeRabbitCLISession: QuotaSource {
 
     private let defaults: UserDefaults
     private let cli: CodeRabbitCLIRunner
+    private let clock: (@Sendable () -> Date)?
     private var generation = 0
 
-    init(defaults: UserDefaults, cli: CodeRabbitCLIRunner) {
+    init(defaults: UserDefaults, cli: CodeRabbitCLIRunner, clock: (@Sendable () -> Date)? = nil) {
         self.defaults = defaults
         self.cli = cli
+        self.clock = clock
     }
 
     func snapshot() async -> ProviderSnapshot { current() }
@@ -667,15 +770,17 @@ actor CodeRabbitCLISession: QuotaSource {
     private func queryCLI(now: Date) async -> QueryResult {
         let directories = cli.checkouts()
         let firstDirectory = directories.first
-        let primaryAttempt = await runSingleQuery(in: firstDirectory)
+        let primaryAttempt = await runSingleQuery(in: firstDirectory, defaultTimestamp: now)
         switch primaryAttempt {
         case .cancelled:
             return .cancelled
         case .reading(var reading):
             if directories.count >= 2 {
-                guard await mergeSecondaryIncluded(from: directories[1], into: &reading) else { return .cancelled }
+                guard await mergeSecondaryIncluded(from: directories[1], defaultTimestamp: now, into: &reading) else {
+                    return .cancelled
+                }
             }
-            return .card(CodeRabbitCLIUsage.card(from: reading, now: now))
+            return .card(CodeRabbitCLIUsage.card(from: reading, now: clock?() ?? now))
         case .problem(let primaryProblem):
             // If querying inside a discovered git checkout failed for repository-specific reasons (e.g. unauthorized
             // remote or broken `.git`), verify global CLI usage outside any repository before reporting a session error.
@@ -687,16 +792,18 @@ actor CodeRabbitCLISession: QuotaSource {
                 blocksFallback = firstDirectory == nil
             }
             guard !blocksFallback else { return .problem(primaryProblem) }
-            switch await runSingleQuery(in: nil) {
+            switch await runSingleQuery(in: nil, defaultTimestamp: now) {
             case .cancelled:
                 return .cancelled
             case .reading(var fallbackReading):
                 if directories.count >= 2 {
-                    guard await mergeSecondaryIncluded(from: directories[1], into: &fallbackReading) else {
+                    guard await mergeSecondaryIncluded(
+                        from: directories[1], defaultTimestamp: now, into: &fallbackReading
+                    ) else {
                         return .cancelled
                     }
                 }
-                return .card(CodeRabbitCLIUsage.card(from: fallbackReading, now: now))
+                return .card(CodeRabbitCLIUsage.card(from: fallbackReading, now: clock?() ?? now))
             case .problem(let fallbackProblem):
                 return .problem(fallbackProblem)
             }
@@ -709,17 +816,23 @@ actor CodeRabbitCLISession: QuotaSource {
         case cancelled
     }
 
-    private func runSingleQuery(in directory: URL?) async -> SingleQueryOutcome {
+    private func runSingleQuery(in directory: URL?, defaultTimestamp: Date) async -> SingleQueryOutcome {
         if Task.isCancelled { return .cancelled }
         do {
             let data = try await cli.usage(in: directory)
             if Task.isCancelled { return .cancelled }
+            let stampedAt = clock?() ?? defaultTimestamp
             switch CodeRabbitCLIUsage.parse(data) {
             case .signInEnded:
                 return .problem(.signInEnded)
             case .invalidFormat:
                 return .problem(.formatChanged(rule: ProviderRule.codeRabbitCLIResponse.rawValue))
-            case .reading(let reading):
+            case .reading(var reading):
+                reading.included = reading.included.map { window in
+                    var copy = window
+                    copy.capturedAt = stampedAt
+                    return copy
+                }
                 return .reading(reading)
             }
         } catch let error as CodeRabbitCLIError {
@@ -743,15 +856,19 @@ actor CodeRabbitCLISession: QuotaSource {
 
     /// Best-effort second query when another distinct-owner git checkout exists so both organization and
     /// personal/OSS repository CLI allowances appear side by side; returns `false` only when cancelled.
-    private func mergeSecondaryIncluded(from directory: URL, into reading: inout CodeRabbitCLIUsage.Reading) async -> Bool {
+    private func mergeSecondaryIncluded(
+        from directory: URL, defaultTimestamp: Date, into reading: inout CodeRabbitCLIUsage.Reading
+    ) async -> Bool {
         if Task.isCancelled { return false }
         if let secondaryData = try? await cli.usage(in: directory),
            !Task.isCancelled,
            case .reading(let secondReading) = CodeRabbitCLIUsage.parse(secondaryData) {
+            let stampedAt = clock?() ?? defaultTimestamp
             let seenRepos = Set(reading.included.compactMap { $0.repository?.lowercased() })
-            for extra in secondReading.included {
+            for var extra in secondReading.included {
                 if let repo = extra.repository?.lowercased(), seenRepos.contains(repo) { continue }
                 if extra.repository == nil, !reading.included.isEmpty { continue }
+                extra.capturedAt = stampedAt
                 reading.included.append(extra)
             }
         }
