@@ -78,10 +78,17 @@ enum ClaudeConsole {
         /// Promotional and purchased grants that have not ended, in the response's order.
         let grants: [Grant]
 
-        /// Returns a copy appending `grant` when no promotional grant is already present.
+        /// Whether `promo_tranches` supplied a live promotional grant (as opposed to a `past_credits` fallback).
+        var hasLivePromotionalTranche: Bool {
+            grants.contains { $0.promotional && $0.endedAt == nil }
+        }
+
+        /// Returns a copy inserting `grant` when no live promotional tranche is present, superseding any historical
+        /// `past_credits` fallback while leaving purchased tranches intact.
         func addingPromotionalGrant(_ grant: Grant) -> Credits {
-            guard !grants.contains(where: \.promotional) else { return self }
-            return Credits(amount: amount, currency: currency, exponent: exponent, grants: grants + [grant])
+            guard !hasLivePromotionalTranche else { return self }
+            let withoutFallback = grants.filter { !($0.promotional && $0.endedAt != nil) }
+            return Credits(amount: amount, currency: currency, exponent: exponent, grants: withoutFallback + [grant])
         }
     }
 
@@ -670,7 +677,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
             if let position = list().firstIndex(where: { $0.id == organization.id }) {
                 events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
             }
-            if !reading.grants.contains(where: \.promotional) {
+            if !reading.hasLivePromotionalTranche {
                 supplementTargets.append((organization, signIn, reading))
             }
             return nil
@@ -987,7 +994,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
                                             with session: inout SiteCookieSession,
                                             limit: TimeInterval,
                                             account: String? = nil) async -> ClaudeConsole.Credits {
-        guard !reading.grants.contains(where: \.promotional) else { return reading }
+        guard !reading.hasLivePromotionalTranche else { return reading }
         let agent = userAgent
         guard case .body(let body) = await get(
             { ClaudeConsole.invoicesRequest(organization: organization, cookie: $0, userAgent: agent) },

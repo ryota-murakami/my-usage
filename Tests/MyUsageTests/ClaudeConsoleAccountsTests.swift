@@ -1050,7 +1050,19 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
               "remaining_amount_minor_units": 350,
               "expires_at": "2099-12-08T00:00:00Z"
             }
-          ]
+          ],
+          "past_credits": {
+            "credits": [
+              {
+                "id": "prior_max",
+                "name": "API credit (Max)",
+                "status": "used_up",
+                "purchased": false,
+                "granted_amount_minor_units": 10000,
+                "ended_at": "2026-11-10T00:00:00Z"
+              }
+            ]
+          }
         }
         """)
         let ultraInvoices = json("""
@@ -1126,9 +1138,12 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
             .amount(label: "Balance", value: "$3.51")
         ])
         XCTAssertEqual(refreshedWhenInvoicesDown.snapshot.problems, [:])
+        XCTAssertEqual(refreshedWhenInvoicesDown.snapshot.cards.first?.badge, "Max")
         XCTAssertEqual(refreshedWhenInvoicesDown.snapshot.cards.first?.lines, [
             .meter(label: "Purchased credit", usedPercent: 30, value: "$3.50 left",
                    ends: Quota.timestamp("2099-12-08T00:00:00Z"), kind: .credit),
+            .meter(label: "API credit (Max)", usedPercent: 100, value: "$0.00 left",
+                   ends: nil, kind: .credit),
             .amount(label: "Balance", value: "$3.51")
         ])
         XCTAssertEqual(refreshedWhenInvoicesRateLimited.snapshot.problems, [:])
