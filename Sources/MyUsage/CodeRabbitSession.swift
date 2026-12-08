@@ -668,15 +668,8 @@ actor CodeRabbitSession: UsageSession {
                                                        windowDays: CodeRabbitUsage.idleLookupWindowDays)
                     }, credential: &credential, deadline: pass.deadline)
                     if credential != prior, let failure = store(credential, pass: &pass) { return .finished(failure) }
-                    switch lookback {
-                    case .unauthorized:
-                        return .unauthorized
-                    case .body(let body30):
-                        if let band = CodeRabbitUsage.idleBand(from: body30) {
-                            reading = reading.withIdleBand(band)
-                        }
-                    case .stopped:
-                        break
+                    if case .body(let body30) = lookback, let band = CodeRabbitUsage.idleBand(from: body30) {
+                        reading = reading.withIdleBand(band)
                     }
                 }
                 return .finished(.ready(reading: reading, account: user.account, organization: user.organizationName))

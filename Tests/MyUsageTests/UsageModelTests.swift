@@ -248,7 +248,7 @@ private final class DiagnosticLog {
         model.willOpen()
         model.didShow()
         try await waitUntil { session.pendingCount == 1 }
-        session.complete(ready(10))
+        session.complete(ready(12))
         try await waitUntil { !model.busy }
         model.notePresentedRate(try XCTUnwrap(model.rate))
         model.willClose()
@@ -265,6 +265,7 @@ private final class DiagnosticLog {
         try await waitUntil { session.pendingCount == 1 }
         session.complete(.ready(reading: quiet, account: "github:1001", organization: "laststance"))
         try await waitUntil { !model.busy }
+        model.notePresentedRate(try XCTUnwrap(model.rate))
         XCTAssertTrue(model.noActivity)
         XCTAssertEqual(model.rate, RateReading(hourly: 10, used: 0, threshold: 50, percent: 0, observed: nil))
         XCTAssertNil(model.previousRate)
@@ -279,7 +280,7 @@ private final class DiagnosticLog {
 
         // Assert
         XCTAssertEqual(model.rate?.hourly, 8)
-        XCTAssertEqual(model.previousRate, 10)
+        XCTAssertEqual(model.previousRate, 12)
     }
 
     func testAnotherAccountHidesBothPanelsAndAnOfflineReadCannotBringThemBack() async throws {

@@ -369,7 +369,6 @@ enum ProviderOffer: Equatable {
          },
          cleanupIsolatedDirectory: @escaping (URL) -> Void = { dir in
              IsolatedChromeSignIn.removeDirectoryWhenUnlocked(dir)
-             IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 0)
          },
          openSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
          openBrowserURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
@@ -844,8 +843,10 @@ enum ProviderOffer: Equatable {
 
     private func watchIsolatedSignIn(in directory: URL) async {
         defer {
-            if activeIsolatedDirectory == directory { activeIsolatedDirectory = nil }
-            cleanupIsolatedDirectory(directory)
+            if activeIsolatedDirectory == directory {
+                activeIsolatedDirectory = nil
+                cleanupIsolatedDirectory(directory)
+            }
         }
         let launchResult = await openIsolatedInChrome(text.signInURL, directory)
         guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
