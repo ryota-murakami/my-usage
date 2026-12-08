@@ -77,6 +77,12 @@ enum ClaudeConsole {
         let exponent: Int
         /// Promotional and purchased grants that have not ended, in the response's order.
         let grants: [Grant]
+
+        /// Returns a copy appending `grant` when no promotional grant is already present.
+        func addingPromotionalGrant(_ grant: Grant) -> Credits {
+            guard !grants.contains(where: \.promotional) else { return self }
+            return Credits(amount: amount, currency: currency, exponent: exponent, grants: grants + [grant])
+        }
     }
 
     /// The single failure every decoder throws when a response does not match what MyUsage expects.
@@ -106,6 +112,18 @@ enum ClaudeConsole {
     /// - Parameter organization: The organization's `uuid`, already checked by ``organizations(from:)``.
     static func creditsRequest(organization: String, cookie: String, userAgent: String) -> URLRequest {
         request(path: "/api/organizations/\(organization)/prepaid/credits?include_past_credits=true",
+                cookie: cookie, userAgent: userAgent)
+    }
+
+    /// Builds the request for recent invoices and promotional credit grants (`type == "free_credits"`).
+    ///
+    /// Once a subscription grant such as `API credit (Ultra)` hits `$0.00 left` and the owner tops up by credit card,
+    /// `prepaid/credits` drops the depleted promotional tranche from `promo_tranches`; the current billing cycle's
+    /// active `free_credits` grant remains listed here until its `expires_at` passes.
+    ///
+    /// - Parameter organization: The organization's `uuid`, already checked by ``organizations(from:)``.
+    static func invoicesRequest(organization: String, cookie: String, userAgent: String) -> URLRequest {
+        request(path: "/api/organizations/\(organization)/invoices?limit=25&include_free_credits=true",
                 cookie: cookie, userAgent: userAgent)
     }
 
@@ -257,6 +275,64 @@ enum ClaudeConsole {
             guard left < amountBound else { throw FormatError(rule: .consoleGrantAmount) }
         }
         return Credits(amount: amount, currency: currency, exponent: exponent, grants: grants)
+    }
+
+    /// Extracts the current billing cycle's depleted promotional grant (such as `API credit (Ultra)`) from
+    /// `invoices?limit=25&include_free_credits=true` when `promo_tranches` no longer lists an active promotional grant.
+    ///
+    /// Only an unreplaced, non-void `free_credits` entry whose `effective_at` has started and whose `expires_at` is
+    /// still in the future qualifies, so expired grants from past months or cancelled plans never appear.
+    ///
+    /// - Parameters:
+    ///   - body: The body of the `invoices?limit=25&include_free_credits=true` response.
+    ///   - currency: The organization's validated ISO 4217 currency code from `prepaid/credits`.
+    ///   - now: The moment `effective_at` and `expires_at` are judged against.
+    /// - Returns: The newest active promotional grant with `remaining == 0`, or `nil` when none applies.
+    static func depletedPromotionalGrant(fromInvoices body: Data, currency: String, now: Date) -> Grant? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let list = object["invoices"] as? [Any] else { return nil }
+        let normalizedCurrency = currency.uppercased()
+        var candidates: [Grant] = []
+        for entry in list {
+            guard let item = entry as? [String: Any],
+                  text(item["type"])?.lowercased() == "free_credits" else { continue }
+            if let replaced = item["replaced_by_invoice_id"], !(replaced is NSNull) { continue }
+            if let status = text(item["invoice_status"])?.lowercased(),
+               ["void", "draft", "uncollectible"].contains(status) { continue }
+            if let own = text(item["currency"]), own.uppercased() != normalizedCurrency { continue }
+            guard let granted = integer(item["amount"])
+                ?? integer(item["total"])
+                ?? integer(item["amount_minor_units"])
+                ?? integer(item["granted_amount_minor_units"]),
+                  granted > 0 else { continue }
+            let ends = [item["shown_expires_at"], item["expires_at"]]
+                .compactMap { text($0) }
+                .compactMap { invoiceDate($0, endOfDay: true) }
+                .first
+            // Require a future expiry so historical months and churned subscriptions are never resurrected.
+            guard let ends, ends > now else { continue }
+            let effective = text(item["effective_at"]).flatMap { invoiceDate($0, endOfDay: false) }
+            if let effective, effective > now { continue }
+            candidates.append(Grant(name: text(item["name"]) ?? "API credit",
+                                    granted: granted, remaining: 0, ends: ends,
+                                    promotional: true, endedAt: effective ?? now))
+        }
+        candidates.sort { lhs, rhs in
+            let leftStart = lhs.endedAt ?? .distantPast
+            let rightStart = rhs.endedAt ?? .distantPast
+            if leftStart != rightStart { return leftStart > rightStart }
+            return (lhs.ends ?? .distantFuture) < (rhs.ends ?? .distantFuture)
+        }
+        return candidates.first
+    }
+
+    /// Parses an ISO 8601 timestamp or a `YYYY-MM-DD` UTC calendar date from an invoice entry.
+    private static func invoiceDate(_ raw: String, endOfDay: Bool) -> Date? {
+        if let exact = Quota.timestamp(raw) { return exact }
+        if raw.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+            return Quota.timestamp("\(raw)T\(endOfDay ? "23:59:59" : "00:00:00")Z")
+        }
+        return nil
     }
 
     /// Parses the recency timestamp of a `past_credits.credits` row (`ended_at` or `used_up_month`).
@@ -628,7 +704,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
             // An organization that one sign-in could read is settled: a later sign-in does not touch it.
             for organization in organizations where !settled.contains(organization.id) {
                 guard clock() < deadline else { sessionUnchecked = true; break }
-                let reading: ClaudeConsole.Credits
+                let baseReading: ClaudeConsole.Credits
                 switch await get({ ClaudeConsole.creditsRequest(organization: organization.id, cookie: $0, userAgent: agent) },
                                  with: &session, limit: Self.pressRequestLimit) {
                 case .forbidden:
@@ -645,12 +721,21 @@ actor ClaudeConsoleAccounts: QuotaSource {
                     firstProblem = firstProblem ?? problem
                     continue
                 case .body(let body):
-                    do { reading = try ClaudeConsole.credits(from: body, now: clock()) }
+                    do { baseReading = try ClaudeConsole.credits(from: body, now: clock()) }
                     catch {
                         sessionUnchecked = true
                         firstProblem = firstProblem ?? .formatChanged(rule: Self.rule(of: error))
                         continue
                     }
+                }
+                let reading: ClaudeConsole.Credits
+                let remainingPressBudget = deadline.timeIntervalSince(clock())
+                if !baseReading.grants.contains(where: \.promotional), remainingPressBudget > 1 {
+                    reading = await supplementPromotionalGrant(
+                        baseReading, organization: organization.id, with: &session,
+                        limit: min(Self.pressRequestLimit, remainingPressBudget))
+                } else {
+                    reading = baseReading
                 }
                 settled.insert(organization.id)
                 // The label is asked for once per sign-in, and only when it turned out to be of use.
@@ -866,16 +951,37 @@ actor ClaudeConsoleAccounts: QuotaSource {
             case .problem(let problem): return .problem(problem)
             }
         case .body(let body):
-            let reading: ClaudeConsole.Credits
-            do { reading = try ClaudeConsole.credits(from: body, now: clock()) }
+            let baseReading: ClaudeConsole.Credits
+            do { baseReading = try ClaudeConsole.credits(from: body, now: clock()) }
             catch { return .problem(.formatChanged(rule: Self.rule(of: error))) }
+            guard isStored(account.id) else { return nil }
+            let reading = await supplementPromotionalGrant(baseReading, organization: account.id, with: &session,
+                                                           limit: Self.requestLimit)
             guard isStored(account.id) else { return nil }
             retryAfter[account.id] = nil
             // The label is asked for until it is known.
             let email = account.email == nil ? await label(with: &session, limit: Self.requestLimit) : nil
+            guard isStored(account.id) else { return nil }
             let title = email ?? account.email ?? account.name ?? ClaudeConsole.text.name
             return .card(ClaudeConsole.card(id: account.id, title: title, credits: reading, now: clock()), email: email)
         }
+    }
+
+    /// Queries `invoices?limit=25&include_free_credits=true` on a best-effort basis when `prepaid/credits` reports no
+    /// active promotional tranche, recovering a depleted current-cycle subscription grant such as `API credit (Ultra)`.
+    private func supplementPromotionalGrant(_ reading: ClaudeConsole.Credits, organization: String,
+                                            with session: inout SiteCookieSession,
+                                            limit: TimeInterval) async -> ClaudeConsole.Credits {
+        guard !reading.grants.contains(where: \.promotional) else { return reading }
+        let agent = userAgent
+        guard case .body(let body) = await get(
+            { ClaudeConsole.invoicesRequest(organization: organization, cookie: $0, userAgent: agent) },
+            with: &session, limit: limit),
+              let grant = ClaudeConsole.depletedPromotionalGrant(
+                  fromInvoices: body, currency: reading.currency, now: clock()) else {
+            return reading
+        }
+        return reading.addingPromotionalGrant(grant)
     }
 
     /// Asks who the sign-in belongs to. Any failure gives no label and changes nothing else.

@@ -563,11 +563,12 @@ import XCTest
         )
         let cliCard = CodeRabbitCLIUsage.card(from: cliReading, now: moment)
         let usedUpUltraCredits = ClaudeConsole.Credits(
-            amount: 351, currency: "USD", exponent: 2,
+            amount: 350, currency: "USD", exponent: 2,
             grants: [
                 ClaudeConsole.Grant(name: "API credit (Ultra)", granted: 20_000, remaining: 0,
-                                    ends: nil, promotional: true),
-                ClaudeConsole.Grant(name: "Purchased credit", granted: 500, remaining: 351,
+                                    ends: moment.addingTimeInterval(12 * 86_400 + 6 * 3_600),
+                                    promotional: true, endedAt: moment.addingTimeInterval(-18 * 86_400)),
+                ClaudeConsole.Grant(name: "Purchased credit", granted: 500, remaining: 350,
                                     ends: moment.addingTimeInterval(360 * 86_400), promotional: false)
             ]
         )

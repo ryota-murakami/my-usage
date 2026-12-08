@@ -500,4 +500,147 @@ final class ClaudeConsoleTests: XCTestCase {
         XCTAssertEqual(activeCycleCard.lines.last, .amount(label: "Balance", value: "$0.04"))
         XCTAssertTrue(churnedDecoded.grants.isEmpty)
     }
+
+    func testDepletedPromotionalGrantFromInvoicesRecoversActiveCycleGrantAndSkipsExpiredOrVoidEntries() throws {
+        // Arrange
+        let referenceNow = Quota.timestamp("2026-12-09T03:00:00Z")!
+        let toppedUpCreditsBody = Data("""
+        {
+          "amount": 351,
+          "currency": "USD",
+          "promo_tranches": [],
+          "tranches": [
+            {
+              "id": "purchased_topup",
+              "name": "Purchased credit",
+              "granted_amount_minor_units": 500,
+              "remaining_amount_minor_units": 350,
+              "expires_at": "2027-12-08T00:00:00Z"
+            }
+          ]
+        }
+        """.utf8)
+        let activeInvoicesBody = Data("""
+        {
+          "invoices": [
+            {
+              "id": "inv_prepaid",
+              "type": "prepaid_credits",
+              "name": "Credit purchase",
+              "amount": 500,
+              "currency": "USD",
+              "invoice_status": "paid",
+              "effective_at": "2026-12-08T00:00:00Z",
+              "expires_at": "2027-12-08T00:00:00Z"
+            },
+            {
+              "id": "inv_current_ultra",
+              "type": "free_credits",
+              "name": "API credit (Ultra)",
+              "amount": 20000,
+              "currency": "USD",
+              "invoice_status": "free",
+              "replaced_by_invoice_id": null,
+              "effective_at": "2026-11-21T09:00:00Z",
+              "expires_at": "2026-12-21T09:00:00Z"
+            },
+            {
+              "id": "inv_last_month_ultra",
+              "type": "free_credits",
+              "name": "API credit (Ultra)",
+              "amount": 20000,
+              "currency": "USD",
+              "invoice_status": "free",
+              "replaced_by_invoice_id": null,
+              "effective_at": "2026-10-21T09:00:00Z",
+              "expires_at": "2026-11-21T09:00:00Z"
+            }
+          ]
+        }
+        """.utf8)
+        let ineligibleInvoicesBody = Data("""
+        {
+          "invoices": [
+            {
+              "id": "inv_expired",
+              "type": "free_credits",
+              "name": "API credit (Ultra)",
+              "amount": 20000,
+              "currency": "USD",
+              "invoice_status": "free",
+              "effective_at": "2026-10-21T09:00:00Z",
+              "expires_at": "2026-11-21T09:00:00Z"
+            },
+            {
+              "id": "inv_void",
+              "type": "free_credits",
+              "name": "API credit (Ultra)",
+              "amount": 20000,
+              "currency": "USD",
+              "invoice_status": "void",
+              "effective_at": "2026-12-01T00:00:00Z",
+              "expires_at": "2027-01-01T00:00:00Z"
+            },
+            {
+              "id": "inv_replaced",
+              "type": "free_credits",
+              "name": "API credit (Ultra)",
+              "amount": 20000,
+              "currency": "USD",
+              "invoice_status": "free",
+              "replaced_by_invoice_id": "inv_newer",
+              "effective_at": "2026-12-01T00:00:00Z",
+              "expires_at": "2027-01-01T00:00:00Z"
+            },
+            {
+              "id": "inv_future",
+              "type": "free_credits",
+              "name": "API credit (Ultra)",
+              "amount": 20000,
+              "currency": "USD",
+              "invoice_status": "free",
+              "effective_at": "2026-12-21T09:00:00Z",
+              "expires_at": "2027-01-21T09:00:00Z"
+            },
+            {
+              "id": "inv_eur",
+              "type": "free_credits",
+              "name": "API credit (Ultra)",
+              "amount": 20000,
+              "currency": "EUR",
+              "invoice_status": "free",
+              "effective_at": "2026-12-01T00:00:00Z",
+              "expires_at": "2027-01-01T00:00:00Z"
+            }
+          ]
+        }
+        """.utf8)
+
+        // Act
+        let baseCredits = try ClaudeConsole.credits(from: toppedUpCreditsBody, now: referenceNow)
+        let recoveredGrant = ClaudeConsole.depletedPromotionalGrant(fromInvoices: activeInvoicesBody,
+                                                                    currency: baseCredits.currency,
+                                                                    now: referenceNow)
+        let supplemented = recoveredGrant.map { baseCredits.addingPromotionalGrant($0) } ?? baseCredits
+        let card = ClaudeConsole.card(id: "fake-org", title: "fake-owner@example.invalid",
+                                      credits: supplemented, now: referenceNow)
+        let ineligibleGrant = ClaudeConsole.depletedPromotionalGrant(fromInvoices: ineligibleInvoicesBody,
+                                                                     currency: "USD",
+                                                                     now: referenceNow)
+
+        // Assert
+        XCTAssertEqual(recoveredGrant?.name, "API credit (Ultra)")
+        XCTAssertEqual(recoveredGrant?.granted, 20000)
+        XCTAssertEqual(recoveredGrant?.remaining, 0)
+        XCTAssertEqual(recoveredGrant?.ends, Quota.timestamp("2026-12-21T09:00:00Z"))
+        XCTAssertEqual(card.badge, "Ultra")
+        XCTAssertEqual(card.lines, [
+            .meter(label: "Purchased credit", usedPercent: 30, value: "$3.50 left",
+                   ends: Quota.timestamp("2027-12-08T00:00:00Z"), kind: .credit),
+            .meter(label: "API credit (Ultra)", usedPercent: 100, value: "$0.00 left",
+                   ends: Quota.timestamp("2026-12-21T09:00:00Z"), kind: .credit),
+            .amount(label: "Balance", value: "$3.51")
+        ])
+        XCTAssertNil(ineligibleGrant)
+    }
 }
