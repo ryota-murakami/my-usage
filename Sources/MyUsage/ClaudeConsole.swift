@@ -611,11 +611,15 @@ actor ClaudeConsoleAccounts: QuotaSource {
         // each is stored with what its sign-in (an index into `sessions`) ended the loop with.
         var returning: [(organization: ClaudeConsole.Organization, signIn: Int,
                          reading: ClaudeConsole.Credits, email: String?)] = []
+        // Kept organizations with no active promotional tranche in `prepaid/credits`, supplemented from `invoices`
+        // only after every mandatory organization/credits import finishes so optional lookups never starve later accounts.
+        var supplementTargets: [(organization: ClaudeConsole.Organization, signIn: Int,
+                                 reading: ClaudeConsole.Credits)] = []
 
         /// Keeps one organization this press could read: renews its account, or adds one while there is room.
         ///
         /// - Returns: The Keychain's error code when the sign-in could not be saved, which ends the press.
-        func keep(_ organization: ClaudeConsole.Organization, _ session: SiteCookieSession,
+        func keep(_ organization: ClaudeConsole.Organization, _ session: SiteCookieSession, signIn: Int,
                   _ reading: ClaudeConsole.Credits, email: String?) -> String? {
             let known = list().first { $0.id == organization.id }
             let existing = known != nil
@@ -666,6 +670,9 @@ actor ClaudeConsoleAccounts: QuotaSource {
             if let position = list().firstIndex(where: { $0.id == organization.id }) {
                 events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
             }
+            if !reading.grants.contains(where: \.promotional) {
+                supplementTargets.append((organization, signIn, reading))
+            }
             return nil
         }
 
@@ -704,7 +711,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
             // An organization that one sign-in could read is settled: a later sign-in does not touch it.
             for organization in organizations where !settled.contains(organization.id) {
                 guard clock() < deadline else { sessionUnchecked = true; break }
-                let baseReading: ClaudeConsole.Credits
+                let reading: ClaudeConsole.Credits
                 switch await get({ ClaudeConsole.creditsRequest(organization: organization.id, cookie: $0, userAgent: agent) },
                                  with: &session, limit: Self.pressRequestLimit) {
                 case .forbidden:
@@ -721,21 +728,12 @@ actor ClaudeConsoleAccounts: QuotaSource {
                     firstProblem = firstProblem ?? problem
                     continue
                 case .body(let body):
-                    do { baseReading = try ClaudeConsole.credits(from: body, now: clock()) }
+                    do { reading = try ClaudeConsole.credits(from: body, now: clock()) }
                     catch {
                         sessionUnchecked = true
                         firstProblem = firstProblem ?? .formatChanged(rule: Self.rule(of: error))
                         continue
                     }
-                }
-                let reading: ClaudeConsole.Credits
-                let remainingPressBudget = deadline.timeIntervalSince(clock())
-                if !baseReading.grants.contains(where: \.promotional), remainingPressBudget > 1 {
-                    reading = await supplementPromotionalGrant(
-                        baseReading, organization: organization.id, with: &session,
-                        limit: min(Self.pressRequestLimit, remainingPressBudget))
-                } else {
-                    reading = baseReading
                 }
                 settled.insert(organization.id)
                 // The label is asked for once per sign-in, and only when it turned out to be of use.
@@ -748,7 +746,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
                     returning.append((organization, signIn, reading, email))
                     continue
                 }
-                if let code = keep(organization, session, reading, email: email) {
+                if let code = keep(organization, session, signIn: signIn, reading, email: email) {
                     return ended(.unexpected(code: code))
                 }
             }
@@ -762,9 +760,25 @@ actor ClaudeConsoleAccounts: QuotaSource {
             && !returning.isEmpty
         if !skipReturningForIsolatedLaunch {
             for entry in returning {
-                if let code = keep(entry.organization, latest[entry.signIn], entry.reading, email: entry.email) {
+                if let code = keep(entry.organization, latest[entry.signIn], signIn: entry.signIn,
+                                   entry.reading, email: entry.email) {
                     return ended(.unexpected(code: code))
                 }
+            }
+        }
+        for target in supplementTargets {
+            let remainingPressBudget = deadline.timeIntervalSince(clock())
+            guard remainingPressBudget > 1 else { break }
+            guard isStored(target.organization.id) else { continue }
+            let supplemented = await supplementPromotionalGrant(
+                target.reading, organization: target.organization.id, with: &latest[target.signIn],
+                limit: min(Self.pressRequestLimit, remainingPressBudget), account: target.organization.id)
+            guard supplemented != target.reading, isStored(target.organization.id) else { continue }
+            update { accounts in
+                guard let index = accounts.firstIndex(where: { $0.id == target.organization.id }) else { return }
+                let title = accounts[index].email ?? accounts[index].name ?? ClaudeConsole.text.name
+                accounts[index].card = ClaudeConsole.card(id: target.organization.id, title: title,
+                                                          credits: supplemented, now: clock())
             }
         }
 
@@ -955,10 +969,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
             do { baseReading = try ClaudeConsole.credits(from: body, now: clock()) }
             catch { return .problem(.formatChanged(rule: Self.rule(of: error))) }
             guard isStored(account.id) else { return nil }
-            let reading = await supplementPromotionalGrant(baseReading, organization: account.id, with: &session,
-                                                           limit: Self.requestLimit)
-            guard isStored(account.id) else { return nil }
             retryAfter[account.id] = nil
+            let reading = await supplementPromotionalGrant(baseReading, organization: account.id, with: &session,
+                                                           limit: Self.requestLimit, account: account.id)
+            guard isStored(account.id) else { return nil }
             // The label is asked for until it is known.
             let email = account.email == nil ? await label(with: &session, limit: Self.requestLimit) : nil
             guard isStored(account.id) else { return nil }
@@ -971,12 +985,13 @@ actor ClaudeConsoleAccounts: QuotaSource {
     /// active promotional tranche, recovering a depleted current-cycle subscription grant such as `API credit (Ultra)`.
     private func supplementPromotionalGrant(_ reading: ClaudeConsole.Credits, organization: String,
                                             with session: inout SiteCookieSession,
-                                            limit: TimeInterval) async -> ClaudeConsole.Credits {
+                                            limit: TimeInterval,
+                                            account: String? = nil) async -> ClaudeConsole.Credits {
         guard !reading.grants.contains(where: \.promotional) else { return reading }
         let agent = userAgent
         guard case .body(let body) = await get(
             { ClaudeConsole.invoicesRequest(organization: organization, cookie: $0, userAgent: agent) },
-            with: &session, limit: limit),
+            with: &session, limit: limit, account: account),
               let grant = ClaudeConsole.depletedPromotionalGrant(
                   fromInvoices: body, currency: reading.currency, now: clock()) else {
             return reading

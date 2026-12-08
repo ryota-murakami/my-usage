@@ -1084,6 +1084,37 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         degradedRoutes["\(cookieA) /api/organizations/\(orgA)/invoices"] = json("{}", status: 503)
         scripted.answer(routeHandler(degradedRoutes))
         let refreshedWhenInvoicesDown = await fakes.accounts.refresh(.refresh, now: fakes.clock.now)
+        var rateLimitedInvoicesRoutes = initialRoutes
+        rateLimitedInvoicesRoutes["\(cookieA) /api/organizations/\(orgA)/invoices"] = json(
+            "{}", status: 429, headers: ["Retry-After": "600"]
+        )
+        scripted.answer(routeHandler(rateLimitedInvoicesRoutes))
+        let refreshedWhenInvoicesRateLimited = await fakes.accounts.refresh(.refresh, now: fakes.clock.now)
+        let requestsAfter429 = scripted.requests.count
+        fakes.clock.advance(300)
+        _ = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
+        let requestsAfterScheduledDuring429 = scripted.requests.count
+
+        // Verify optional invoice supplementation runs only after mandatory credits imports so a slow invoice call
+        // on orgA cannot starve orgB's mandatory import during Add Account.
+        let budgetClock = ManualClock()
+        let twoAccountRoutes = initialRoutes
+            .merging(routes(cookieB, orgB, email: "fake-b@example.invalid")) { $1 }
+        let budgetTransport = ScriptedSiteTransport { request in
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+            let path = request.url?.path ?? ""
+            if path == "/api/organizations/\(self.orgA)/invoices" {
+                budgetClock.advance(ClaudeConsoleAccounts.pressLimit)
+                return HTTPReply(status: 503)
+            }
+            return twoAccountRoutes["\(cookie) \(path)"] ?? HTTPReply(status: 404)
+        }
+        let budgetAccounts = ClaudeConsoleAccounts(
+            defaults: isolatedDefaults(), secrets: CountingSecretStore(),
+            cookies: ScriptedSiteCookieStore([session("a"), session("b")]),
+            transport: budgetTransport, userAgent: "MyUsage/9.9.9", clock: { budgetClock.now }
+        )
+        let budgetConnect = await budgetAccounts.connect(now: budgetClock.now)
 
         // Assert
         XCTAssertEqual(connected.snapshot.cards.first?.badge, "Ultra")
@@ -1100,6 +1131,10 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
                    ends: Quota.timestamp("2099-12-08T00:00:00Z"), kind: .credit),
             .amount(label: "Balance", value: "$3.51")
         ])
+        XCTAssertEqual(refreshedWhenInvoicesRateLimited.snapshot.problems, [:])
+        XCTAssertEqual(requestsAfterScheduledDuring429, requestsAfter429)
+        XCTAssertEqual(budgetConnect.result, .added(count: 2, overLimit: 0, unchecked: 0))
+        XCTAssertEqual(budgetConnect.snapshot.cards.map(\.id), [orgA, orgB])
     }
 }
 
