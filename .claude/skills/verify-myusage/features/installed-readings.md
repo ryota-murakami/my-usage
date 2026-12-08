@@ -11,7 +11,7 @@ After a release the owner's MyUsage in `/Applications` shows their real numbers:
 
 ## How to get to it (user POV)
 
-- After the release build is copied and opened (`open /Applications/MyUsage.app --args --show`), click the rabbit, then press **Refresh**.
+- After the release build is copied and opened (`open /Applications/MyUsage.app --args --show`), click the menu bar icon, then press **Refresh**.
 
 ## Driving it with myusage-verify
 
