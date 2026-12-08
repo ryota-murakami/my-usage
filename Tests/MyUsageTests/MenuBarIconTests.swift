@@ -405,23 +405,31 @@ import XCTest
         }
     }
 
-    // Value: protects=each item of the … menu's Menu Bar Icon shows a small picture of its style at menu size, the
-    //   rabbit in its own proportions; fails_when=a preview is item-sized, stretched, or loses its tint rule;
+    // Value: protects=each item of the … menu's Menu Bar Icon shows a small picture of its style at menu size, all on
+    //   one canvas so the titles line up, the rabbit in its own proportions; fails_when=a preview is item-sized, a
+    //   wider one pushes its title out of line, the rabbit is squashed, or a preview loses its tint rule;
     //   why_new=Menu Bar Icon is new; seam=MenuBarIcon.menuPreview; no_claim=how macOS lays out the menu item
-    func testEachMenuItemShowsASixteenPointPreviewOfItsStyle() throws {
+    func testEachMenuItemShowsAPreviewOfItsStyleOnOneCanvasSoTitlesLineUp() throws {
         // Arrange
-        let hare = try XCTUnwrap(NSImage(systemSymbolName: "hare.fill", accessibilityDescription: nil))
+        let canvas = NSSize(width: 22, height: 16)
 
         // Act
         let previews = MenuBarIcon.Style.allCases.map { ($0, MenuBarIcon.menuPreview($0)) }
 
         // Assert
         for (style, preview) in previews {
-            XCTAssertEqual(preview.size.height, 16, "\(style)")
+            XCTAssertEqual(preview.size, canvas, "\(style)")
             XCTAssertEqual(preview.isTemplate, style != .pastelColor, "\(style)")
         }
-        XCTAssertEqual(previews[0].1.size.width, 16)
-        XCTAssertEqual(previews[4].1.size.width, 16 * hare.size.width / hare.size.height, accuracy: 0.01)
+        // Gauge Tracks is square: the 44-pixel-wide Retina preview leaves its outer 6 columns empty on both sides.
+        let gauge = opacities(of: previews[0].1)
+        XCTAssertEqual(gauge.map { $0[2] }.max() ?? 1, 0, accuracy: 0.01)
+        XCTAssertEqual(gauge.map { $0[41] }.max() ?? 1, 0, accuracy: 0.01)
+        // Column 18 crosses the second track.
+        XCTAssertGreaterThan(gauge.map { $0[18] }.max() ?? 0, 0.9)
+        // The rabbit is wider than tall, so it reaches further out than the square styles.
+        let rabbit = opacities(of: previews[4].1)
+        XCTAssertGreaterThan(rabbit.flatMap { [$0[4], $0[39]] }.max() ?? 0, 0.5)
     }
 
     // Value: protects=a new installation shows the dot when a sign-in ends without the owner looking for the

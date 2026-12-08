@@ -426,8 +426,9 @@ enum MenuBarIcon {
     static let dotDiameter: CGFloat = 5
     /// The clear ring between the dot and the picture, in points.
     static let dotGap: CGFloat = 1.25
-    /// The height of the small pictures beside each item of the … menu's Menu Bar Icon, in points.
-    static let menuPreviewHeight: CGFloat = 16
+    /// The size of the small pictures beside each item of the … menu's Menu Bar Icon, in points. One width for all, wide
+    /// enough for the rabbit, so that the titles line up.
+    static let menuPreviewSize = NSSize(width: 22, height: 16)
 
     /// The five heights of the app icon's bars: low, tall, the valley, tall, middle.
     private static let appIconLevels: [CGFloat] = [0.62, 1.0, 0.48, 1.0, 0.70]
@@ -538,12 +539,17 @@ enum MenuBarIcon {
         return image
     }
 
-    /// The small picture beside a style's item in the … menu's Menu Bar Icon: the plain image at
-    /// ``menuPreviewHeight``, keeping its proportions.
+    /// The small picture beside a style's item in the … menu's Menu Bar Icon: the plain image scaled to the preview's
+    /// height, keeping its proportions, centred on one canvas of ``menuPreviewSize`` for every style.
     static func menuPreview(_ style: Style) -> NSImage {
-        let image = image(style, badged: false)
-        image.size = NSSize(width: image.size.width * menuPreviewHeight / image.size.height, height: menuPreviewHeight)
-        return image
+        let picture = image(style, badged: false)
+        let width = picture.size.width * menuPreviewSize.height / picture.size.height
+        let preview = NSImage(size: menuPreviewSize, flipped: false) { rect in
+            picture.draw(in: NSRect(x: rect.midX - width / 2, y: rect.minY, width: width, height: rect.height))
+            return true
+        }
+        preview.isTemplate = style.isTemplate
+        return preview
     }
 
     /// Draws a style's bars, each a vertical capsule centred in `rect` as a row, from ``barBottom`` up to its level.
