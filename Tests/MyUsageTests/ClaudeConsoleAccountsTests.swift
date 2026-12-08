@@ -1035,6 +1035,122 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertFalse(restoreFromEmpty.launchIsolatedSignIn)
         XCTAssertEqual(restoreFromEmpty.snapshot.cards.map(\.id), [orgA])
     }
+
+    func testToppedUpAccountRecoversDepletedUltraGrantFromInvoicesAndKeepsCardWhenInvoicesUnavailable() async {
+        // Arrange
+        let toppedUpCredits = json("""
+        {
+          "amount": 351,
+          "currency": "USD",
+          "promo_tranches": [],
+          "tranches": [
+            {
+              "name": "Purchased credit",
+              "granted_amount_minor_units": 500,
+              "remaining_amount_minor_units": 350,
+              "expires_at": "2099-12-08T00:00:00Z"
+            }
+          ],
+          "past_credits": {
+            "credits": [
+              {
+                "id": "prior_max",
+                "name": "API credit (Max)",
+                "status": "used_up",
+                "purchased": false,
+                "granted_amount_minor_units": 10000,
+                "ended_at": "2026-11-10T00:00:00Z"
+              }
+            ]
+          }
+        }
+        """)
+        let ultraInvoices = json("""
+        {
+          "invoices": [
+            {
+              "id": "inv_ultra_active",
+              "type": "free_credits",
+              "name": "API credit (Ultra)",
+              "amount": 20000,
+              "currency": "USD",
+              "invoice_status": "free",
+              "effective_at": "2020-01-01T00:00:00Z",
+              "expires_at": "2099-01-21T00:00:00Z"
+            }
+          ]
+        }
+        """)
+        let initialRoutes: [String: HTTPReply] = [
+            "\(cookieA) /api/organizations": organizations(orgA),
+            "\(cookieA) /api/organizations/\(orgA)/prepaid/credits": toppedUpCredits,
+            "\(cookieA) /api/organizations/\(orgA)/invoices": ultraInvoices,
+            "\(cookieA) /api/bootstrap": bootstrap("fake-a@example.invalid")
+        ]
+        let scripted = transport(initialRoutes)
+        let fakes = make(sessions: [session("a")], transport: scripted)
+
+        // Act
+        let connected = await fakes.accounts.connect(now: fakes.clock.now)
+        var degradedRoutes = initialRoutes
+        degradedRoutes["\(cookieA) /api/organizations/\(orgA)/invoices"] = json("{}", status: 503)
+        scripted.answer(routeHandler(degradedRoutes))
+        let refreshedWhenInvoicesDown = await fakes.accounts.refresh(.refresh, now: fakes.clock.now)
+        var rateLimitedInvoicesRoutes = initialRoutes
+        rateLimitedInvoicesRoutes["\(cookieA) /api/organizations/\(orgA)/invoices"] = json(
+            "{}", status: 429, headers: ["Retry-After": "600"]
+        )
+        scripted.answer(routeHandler(rateLimitedInvoicesRoutes))
+        let refreshedWhenInvoicesRateLimited = await fakes.accounts.refresh(.refresh, now: fakes.clock.now)
+        let requestsAfter429 = scripted.requests.count
+        fakes.clock.advance(300)
+        _ = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
+        let requestsAfterScheduledDuring429 = scripted.requests.count
+
+        // Verify optional invoice supplementation runs only after mandatory credits imports so a slow invoice call
+        // on orgA cannot starve orgB's mandatory import during Add Account.
+        let budgetClock = ManualClock()
+        let twoAccountRoutes = initialRoutes
+            .merging(routes(cookieB, orgB, email: "fake-b@example.invalid")) { $1 }
+        let budgetTransport = ScriptedSiteTransport { request in
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+            let path = request.url?.path ?? ""
+            if path == "/api/organizations/\(self.orgA)/invoices" {
+                budgetClock.advance(ClaudeConsoleAccounts.pressLimit)
+                return HTTPReply(status: 503)
+            }
+            return twoAccountRoutes["\(cookie) \(path)"] ?? HTTPReply(status: 404)
+        }
+        let budgetAccounts = ClaudeConsoleAccounts(
+            defaults: isolatedDefaults(), secrets: CountingSecretStore(),
+            cookies: ScriptedSiteCookieStore([session("a"), session("b")]),
+            transport: budgetTransport, userAgent: "MyUsage/9.9.9", clock: { budgetClock.now }
+        )
+        let budgetConnect = await budgetAccounts.connect(now: budgetClock.now)
+
+        // Assert
+        XCTAssertEqual(connected.snapshot.cards.first?.badge, "Ultra")
+        XCTAssertEqual(connected.snapshot.cards.first?.lines, [
+            .meter(label: "Purchased credit", usedPercent: 30, value: "$3.50 left",
+                   ends: Quota.timestamp("2099-12-08T00:00:00Z"), kind: .credit),
+            .meter(label: "API credit (Ultra)", usedPercent: 100, value: "$0.00 left",
+                   ends: Quota.timestamp("2099-01-21T00:00:00Z"), kind: .credit),
+            .amount(label: "Balance", value: "$3.51")
+        ])
+        XCTAssertEqual(refreshedWhenInvoicesDown.snapshot.problems, [:])
+        XCTAssertEqual(refreshedWhenInvoicesDown.snapshot.cards.first?.badge, "Max")
+        XCTAssertEqual(refreshedWhenInvoicesDown.snapshot.cards.first?.lines, [
+            .meter(label: "Purchased credit", usedPercent: 30, value: "$3.50 left",
+                   ends: Quota.timestamp("2099-12-08T00:00:00Z"), kind: .credit),
+            .meter(label: "API credit (Max)", usedPercent: 100, value: "$0.00 left",
+                   ends: nil, kind: .credit),
+            .amount(label: "Balance", value: "$3.51")
+        ])
+        XCTAssertEqual(refreshedWhenInvoicesRateLimited.snapshot.problems, [:])
+        XCTAssertEqual(requestsAfterScheduledDuring429, requestsAfter429)
+        XCTAssertEqual(budgetConnect.result, .added(count: 2, overLimit: 0, unchecked: 0))
+        XCTAssertEqual(budgetConnect.snapshot.cards.map(\.id), [orgA, orgB])
+    }
 }
 
 /// A gate that scripted requests wait at until the test opens it, so that a test can hold one account's read on
