@@ -6,6 +6,7 @@ The **…** menu sets how the popover looks:
 - **Appearance**: Same as macOS, Light or Dark.
 - **Frosted Background** and **Background Opacity**: they belong to Liquid Glass.
 - **Badge Icon When a Sign-In Ends**: puts a dot on the menu bar icon while a sign-in has ended.
+- **Menu Bar Icon**: Gauge Tracks, Five Bars, Three Bars, Pastel Color or Rabbit, each with a small preview.
 
 MyUsage keeps each choice in its preferences and shows it at once.
 
@@ -17,6 +18,7 @@ MyUsage keeps each choice in its preferences and shows it at once.
 - `look-opacity`: **Background Opacity > 100% … 40%** is saved as `popover-opacity-v1`, a fraction such as `0.55`.
 - `look-frosted`: **Frosted Background** is saved as `popover-frosted-v1`.
 - `look-badge`: **Badge Icon When a Sign-In Ends** is on at first. The choice is saved as `popover-dims-icon-v1`.
+- `look-menubar-icon`: **Menu Bar Icon > Gauge Tracks … Rabbit** swaps the menu bar item's picture at once. The choice is saved as `popover-menubar-icon-v1` (`gaugeTracks`, `fiveBars`, `threeBars`, `pastelColor` or `rabbit`).
 
 ## How to get to it (user POV)
 
@@ -40,5 +42,6 @@ Preconditions:
 
 - Choose opacities and **Frosted Background** before **Theme > Classic**: under Classic they are off, and `menu` stops with "is off".
 - The dot itself needs an ended sign-in, which a development run never has. Prove the drawing with `swift test` (`MenuBarIcon`) and look at the real item with `$V installed` only when a sign-in has really ended. Never end one to see it.
+- A development run's menu bar item can sit behind the notch, out of reach. Judge **Menu Bar Icon** pictures on the installed item, and choose the owner's value again afterwards.
 - Colours over the frosted background differ from the drawn snapshots. Judge them in a `$V shot`, not in `$V snapshots`.
 - These keys live in the dev preferences only, and `cleanup` restores those. Never choose a look item in the installed app without choosing the owner's value again afterwards.

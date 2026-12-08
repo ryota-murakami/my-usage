@@ -20,6 +20,7 @@ import XCTest
         XCTAssertEqual(appearance.opacity, 0.7)
         XCTAssertTrue(appearance.showsLinks)
         XCTAssertEqual(appearance.gaugeMode, .used)
+        XCTAssertEqual(appearance.menuBarIcon, .gaugeTracks)
     }
 
     // Value: protects=the owner's choices are still there after MyUsage relaunches; fails_when=a choice is not
@@ -37,6 +38,7 @@ import XCTest
         chosen.opacity = 0.4
         chosen.showsLinks = false
         chosen.gaugeMode = .remaining
+        chosen.menuBarIcon = .rabbit
         let relaunched = PopoverAppearance(defaults: defaults)
 
         // Assert
@@ -46,6 +48,8 @@ import XCTest
         XCTAssertEqual(relaunched.opacity, 0.4)
         XCTAssertFalse(relaunched.showsLinks)
         XCTAssertEqual(relaunched.gaugeMode, .remaining)
+        XCTAssertEqual(relaunched.menuBarIcon, .rabbit)
+        XCTAssertEqual(defaults.string(forKey: "popover-menubar-icon-v1"), "rabbit")
     }
 
     // Value: protects=an opacity the menu does not offer cannot leave the background invisible or unselectable;
@@ -106,6 +110,21 @@ import XCTest
         XCTAssertEqual(preview.gaugeMode, .remaining)
         XCTAssertNil(defaults.object(forKey: PopoverAppearance.Key.gaugeMode))
         XCTAssertEqual(reread.gaugeMode, .used)
+    }
+
+    // Value: protects=a menu bar icon this version does not know, such as one a later version saved, still shows a
+    //   picture; fails_when=an unknown value leaves the item without an icon or crashes; why_new=Menu Bar Icon is new;
+    //   seam=the preferences; no_claim=the drawn icon
+    func testAnUnknownSavedMenuBarIconFallsBackToGaugeTracks() {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("sparkles-from-a-later-version", forKey: PopoverAppearance.Key.menuBarIcon)
+
+        // Act
+        let appearance = PopoverAppearance(defaults: defaults)
+
+        // Assert
+        XCTAssertEqual(appearance.menuBarIcon, .gaugeTracks)
     }
 
     func testUsedGaugeModeFillsByConsumedShareAndFormatsUsedLabels() {

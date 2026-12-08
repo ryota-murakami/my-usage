@@ -137,6 +137,18 @@ struct PopoverView: View {
                     get: { model.loginEnabled },
                     set: { model.toggleLogin($0) }
                 ))
+                // The picture of the menu bar item, each with a small preview of itself.
+                Picker("Menu Bar Icon", selection: $appearance.menuBarIcon) {
+                    ForEach(MenuBarIcon.Style.allCases) { style in
+                        Label {
+                            Text(style.title)
+                        } icon: {
+                            Image(nsImage: MenuBarIcon.menuPreview(style))
+                        }
+                        .labelStyle(.titleAndIcon)
+                        .tag(style)
+                    }
+                }
                 // The icon in the menu bar carries a dot while a sign-in has ended (issue #3).
                 Toggle("Badge Icon When a Sign-In Ends", isOn: $appearance.badgesIcon)
                 // One item per stored account of the further providers, to forget it.
