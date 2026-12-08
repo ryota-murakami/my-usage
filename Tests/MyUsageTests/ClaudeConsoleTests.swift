@@ -158,7 +158,7 @@ final class ClaudeConsoleTests: XCTestCase {
         let card = ClaudeConsole.card(id: "fake", title: "Fake", credits: try credits(body), now: now)
         let labels = card.lines.map { line -> String in
             switch line {
-            case .meter(let label, _, _, _, _): return label
+            case .meter(let label, _, _, _, _, _): return label
             case .amount(let label, let value): return "\(label) \(value)"
             case .spendChart(let chart): return chart.totalLabel
             }
@@ -276,10 +276,154 @@ final class ClaudeConsoleTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(request.url?.absoluteString,
-                       "https://platform.claude.com/api/organizations/22222222-2222-4222-8222-222222222222/prepaid/credits")
+                       "https://platform.claude.com/api/organizations/22222222-2222-4222-8222-222222222222/prepaid/credits?include_past_credits=true")
         XCTAssertEqual(request.httpMethod, "GET")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "sessionKey=fake-session")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
         XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "MyUsage/9.9.9")
+    }
+
+    // MARK: Used-up promotional grants after credit-card top-up (#69)
+
+    // Value: protects=an exhausted monthly promotional grant in past_credits.credits (status: "used_up", purchased: false)
+    //   remains visible at $0.00 left (100% used) alongside a credit-card top-up and keeps the Ultra plan badge;
+    //   fails_when=topping up moves the exhausted grant out of promo_tranches and causes API credit (Ultra) and its
+    //   badge to vanish; why_new=API credit (Ultra) disappears after card top-up (#69); seam=none; no_claim=live Console
+    func testUsedUpPromotionalGrantInPastCreditsStaysVisibleBesidePurchasedTopUp() throws {
+        // Arrange
+        let referenceNow = try XCTUnwrap(Quota.timestamp("2026-12-08T12:00:00Z"))
+        let body = Data("""
+        {
+          "amount": 351,
+          "currency": "USD",
+          "promo_tranches": [],
+          "tranches": [
+            {
+              "id": "tranche_topup_1",
+              "granted_amount_minor_units": 500,
+              "remaining_amount_minor_units": 351,
+              "expires_at": "2027-12-07T00:00:00Z"
+            }
+          ],
+          "past_credits": {
+            "credits": [
+              {
+                "id": "promo_ultra_dec",
+                "name": "API credit (Ultra)",
+                "status": "used_up",
+                "purchased": false,
+                "granted_amount_minor_units": 20000,
+                "remaining_amount_minor_units": 0,
+                "ended_at": "2026-12-05T09:00:00Z",
+                "expires_at": "2026-12-31T00:00:00Z"
+              }
+            ]
+          }
+        }
+        """.utf8)
+
+        // Act
+        let decoded = try ClaudeConsole.credits(from: body, now: referenceNow)
+        let card = ClaudeConsole.card(id: "fake-org", title: "fake-owner@example.invalid", credits: decoded, now: referenceNow)
+
+        // Assert
+        XCTAssertEqual(card.badge, "Ultra")
+        XCTAssertEqual(card.lines, [
+            .meter(label: "Purchased credit", usedPercent: Double(500 - 351) / Double(500) * 100, value: "$3.51 left",
+                   ends: Quota.timestamp("2027-12-07T00:00:00Z"), kind: .credit),
+            .meter(label: "API credit (Ultra)", usedPercent: 100, value: "$0.00 left",
+                   ends: nil, kind: .credit),
+            .amount(label: "Balance", value: "$3.51")
+        ])
+    }
+
+    // Value: protects=past_credits filtering drops expired, purchased, >35-day stale, and duplicate grants, orders
+    //   newest ended_at first so the current plan badge wins, and counts only live grants toward the 1-cent rounding
+    //   tolerance on Balance; fails_when=old expired grants reappear or zero-balance past grants swallow a real small
+    //   prepaid balance; why_new=Codex Outside Voice findings on past_credits (#69); seam=none; no_claim=live Console
+    func testPastCreditsFiltersStaleExpiredPurchasedDuplicatesAndPreservesLiveBalanceTolerance() throws {
+        // Arrange
+        let referenceNow = try XCTUnwrap(Quota.timestamp("2026-12-08T12:00:00Z"))
+        let filterBody = Data("""
+        {
+          "amount": 104,
+          "currency": "USD",
+          "promo_tranches": [
+            {
+              "id": "live_promo",
+              "name": "API credit",
+              "granted_amount_minor_units": 100,
+              "remaining_amount_minor_units": 100,
+              "expires_at": "2026-12-31T00:00:00Z"
+            }
+          ],
+          "tranches": [],
+          "past_credits": {
+            "credits": [
+              {
+                "id": "live_promo",
+                "name": "API credit (Duplicate)",
+                "status": "used_up",
+                "purchased": false,
+                "granted_amount_minor_units": 5000,
+                "ended_at": "2026-12-07T00:00:00Z"
+              },
+              {
+                "id": "expired_old",
+                "name": "API credit (Team)",
+                "status": "expired",
+                "purchased": false,
+                "granted_amount_minor_units": 5000,
+                "ended_at": "2026-12-06T00:00:00Z"
+              },
+              {
+                "id": "purchased_used_up",
+                "name": "Purchased credit",
+                "status": "used_up",
+                "purchased": true,
+                "granted_amount_minor_units": 1000,
+                "ended_at": "2026-12-06T00:00:00Z"
+              },
+              {
+                "id": "stale_over_35_days",
+                "name": "API credit (Max)",
+                "status": "used_up",
+                "purchased": false,
+                "granted_amount_minor_units": 10000,
+                "ended_at": "2026-10-15T00:00:00Z"
+              },
+              {
+                "id": "older_pro",
+                "name": "API credit (Pro)",
+                "status": "used_up",
+                "purchased": false,
+                "granted_amount_minor_units": 2000,
+                "ended_at": "2026-11-10T00:00:00Z"
+              },
+              {
+                "id": "newer_ultra",
+                "name": "API credit (Ultra)",
+                "status": "used_up",
+                "purchased": false,
+                "granted_amount_minor_units": 20000,
+                "ended_at": "2026-12-05T00:00:00Z"
+              }
+            ]
+          }
+        }
+        """.utf8)
+
+        // Act
+        let decoded = try ClaudeConsole.credits(from: filterBody, now: referenceNow)
+        let card = ClaudeConsole.card(id: "fake-org", title: "fake-owner@example.invalid", credits: decoded, now: referenceNow)
+
+        // Assert: 104 - 100 = 4 cents exceeds 1 live grant's rounding tolerance, so non-promotional Balance is $0.04
+        // (not $0.00); between the two used-up grants, newer Ultra wins when live_promo has no plan suffix.
+        XCTAssertEqual(decoded.grants.map(\.name), ["API credit", "API credit (Ultra)", "API credit (Pro)"])
+        XCTAssertEqual(card.lines.last, .amount(label: "Balance", value: "$0.04"))
+        let onlyUsedUp = ClaudeConsole.Credits(amount: 0, currency: "USD", exponent: 2,
+                                               grants: Array(decoded.grants.dropFirst()))
+        XCTAssertEqual(ClaudeConsole.card(id: "fake-org", title: "fake-owner@example.invalid",
+                                          credits: onlyUsedUp, now: referenceNow).badge, "Ultra")
     }
 }

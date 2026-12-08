@@ -164,7 +164,7 @@ final class ReadingTests: XCTestCase {
         XCTAssertEqual(rate, RateReading(hourly: 12, used: 84, threshold: nil, percent: nil, observed: "Nov 28, 2026 at 18:51"))
     }
 
-    func testARefillWithoutActivityBecomesNoRate() {
+    func testARefillWithoutActivityCarriesTheResolvedBaseBandRate() {
         // Arrange
         let refill = CodeRabbitUsage.Refill.noActivity
 
@@ -172,7 +172,8 @@ final class ReadingTests: XCTestCase {
         let rate = refill.rate
 
         // Assert
-        XCTAssertNil(rate)
+        XCTAssertEqual(rate, RateReading(hourly: 10, used: 0, threshold: 50, percent: 0, observed: nil))
+        XCTAssertNil(CodeRabbitUsage.Refill.bandUnknown.rate)
     }
 
     // MARK: Saved refill panel

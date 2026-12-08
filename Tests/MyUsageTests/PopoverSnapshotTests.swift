@@ -546,8 +546,68 @@ import XCTest
         try snapshot(ready, hub: allProvidersHub, named: "55-gauge-used-classic-light", in: folder,
                      theme: .classic, gaugeMode: .used)
 
+        // Issue #69 visual states: quiet-week CodeRabbit Refill rate, used-up API credit (Ultra) after top-up,
+        // Antigravity 5h window chip, and independent CodeRabbit CLI panel across Liquid Glass & Classic (Used & Remaining).
+        let cliReading = CodeRabbitCLIUsage.Reading(
+            organization: "laststance",
+            included: [
+                .init(repository: "laststance/web", limit: 10, remaining: 7, rollingWindowMs: 3_600_000,
+                      nextAvailableInMs: nil, fullCapacityInMs: 1_920_000),
+                .init(repository: "fake-owner/my-usage", limit: 3, remaining: 3, rollingWindowMs: 3_600_000,
+                      nextAvailableInMs: nil, fullCapacityInMs: nil)
+            ],
+            billing: .init(usageBillingStatus: "active", user: "fake-owner", reviewsCount: 573, spendCents: 0,
+                           capLimitCents: nil, capIsActive: true,
+                           resetsAt: moment.addingTimeInterval(3 * 86_400 + 6 * 3_600)),
+            credits: []
+        )
+        let cliCard = CodeRabbitCLIUsage.card(from: cliReading, now: moment)
+        let usedUpUltraCredits = ClaudeConsole.Credits(
+            amount: 351, currency: "USD", exponent: 2,
+            grants: [
+                ClaudeConsole.Grant(name: "API credit (Ultra)", granted: 20_000, remaining: 0,
+                                    ends: nil, promotional: true),
+                ClaudeConsole.Grant(name: "Purchased credit", granted: 500, remaining: 351,
+                                    ends: moment.addingTimeInterval(360 * 86_400), promotional: false)
+            ]
+        )
+        let usedUpUltraCard = ClaudeConsole.card(
+            id: "fake-org-topup", title: "fake-topup@example.invalid", credits: usedUpUltraCredits, now: moment
+        )
+        let cliConnectedSource = ControlledSource(ProviderSnapshot(cards: [cliCard], problems: [:], connected: true))
+        let cliInvitationSource = ControlledSource(ProviderSnapshot())
+        let fullSixHub = ProviderHub(models: [
+            await makeProvider(CodeRabbitCLIUsage.text, cliConnectedSource),
+            await makeProvider(ClaudeConsole.text, ControlledSource(
+                ProviderSnapshot(cards: [consoleCards[0], usedUpUltraCard], problems: [:], connected: true)
+            )),
+            await makeProvider(MuseUsage.text, ControlledSource(
+                ProviderSnapshot(cards: [museCard], problems: [:], connected: true)
+            )),
+            await makeProvider(AntigravityUsage.text, ControlledSource(
+                ProviderSnapshot(cards: antigravityCards, problems: [:], connected: true)
+            )),
+            await makeProvider(VercelUsage.text, paidVercelSource)
+        ])
+        fullSixHub.visibleHeight = nil
+        try snapshot(quiet, hub: fullSixHub, named: "56-issue69-all-six-used-liquid-glass-light", in: folder,
+                     theme: .liquidGlass, gaugeMode: .used)
+        try snapshot(quiet, hub: fullSixHub, named: "57-issue69-all-six-used-liquid-glass-dark", in: folder,
+                     dark: true, theme: .liquidGlass, gaugeMode: .used)
+        try snapshot(quiet, hub: fullSixHub, named: "58-issue69-all-six-remaining-liquid-glass-dark", in: folder,
+                     dark: true, theme: .liquidGlass, gaugeMode: .remaining)
+        try snapshot(quiet, hub: fullSixHub, named: "59-issue69-all-six-classic-light", in: folder,
+                     theme: .classic, gaugeMode: .used)
+        try snapshot(quiet, hub: fullSixHub, named: "60-issue69-all-six-classic-dark", in: folder,
+                     dark: true, theme: .classic, gaugeMode: .remaining)
+
+        let cliInviteHub = ProviderHub(models: [await makeProvider(CodeRabbitCLIUsage.text, cliInvitationSource)])
+        cliInviteHub.visibleHeight = nil
+        try snapshot(quiet, hub: cliInviteHub, named: "61-coderabbit-cli-invitation-dark", in: folder,
+                     dark: true, theme: .liquidGlass)
+
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 55)
+        XCTAssertEqual(written.count, 61)
     }
 }

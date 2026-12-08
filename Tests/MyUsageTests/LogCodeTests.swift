@@ -57,7 +57,7 @@ final class LogCodeTests: XCTestCase {
         let documented = ["console_organizations", "console_organization_id", "console_credits", "console_amount",
                           "console_currency", "console_exponent", "console_tranches", "console_grant_amount",
                           "muse_action", "muse_response", "antigravity_response",
-                          "vercel_team", "vercel_charges", "vercel_credits"]
+                          "vercel_team", "vercel_charges", "vercel_credits", "coderabbit_cli_response"]
 
         // Act
         let rules = ProviderRule.allCases.map(\.rawValue)
@@ -65,12 +65,13 @@ final class LogCodeTests: XCTestCase {
         let ruleRows = rows.filter {
             $0.hasPrefix("| `console_") || $0.hasPrefix("| `muse_")
                 || $0.hasPrefix("| `antigravity_") || $0.hasPrefix("| `vercel_")
+                || $0.hasPrefix("| `coderabbit_cli_")
         }
 
         // Assert
         XCTAssertEqual(rules, documented)
         XCTAssertEqual(missing, [], "README.md has no table row for these rules")
-        XCTAssertEqual(ruleRows.count, 14, "README.md documents a rule the app never names")
+        XCTAssertEqual(ruleRows.count, 15, "README.md documents a rule the app never names")
     }
 
     // Value: protects=every status name the Console and Muse write in place of an HTTP status is explained in

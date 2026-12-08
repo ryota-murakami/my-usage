@@ -208,6 +208,23 @@ import XCTest
         XCTAssertEqual(compoundInRemaining, "25% used (1.5B tokens left)")
     }
 
+    // Value: protects=count-based meter values ("X of Y left" / "X of Y used") flip cleanly between Used and Remaining
+    //   gauge modes so CodeRabbit CLI Included review meters never mix a Remaining bar fill with a "used" number or
+    //   vice versa; fails_when=count strings bypass GaugeMode conversion; why_new=CodeRabbit CLI review meters (#69);
+    //   seam=none; no_claim=none
+    func testGaugeModeFlipsCountBasedMeterValuesBetweenUsedAndRemaining() {
+        // Arrange
+        let usedMode = PopoverAppearance.GaugeMode.used
+        let remainingMode = PopoverAppearance.GaugeMode.remaining
+
+        // Act & Assert
+        XCTAssertEqual(usedMode.displayedMeterValue("0 of 3 left", usedPercent: 100), "3 of 3 used")
+        XCTAssertEqual(remainingMode.displayedMeterValue("0 of 3 left", usedPercent: 100), "0 of 3 left")
+        XCTAssertEqual(usedMode.displayedMeterValue("2 of 10 left", usedPercent: 80), "8 of 10 used")
+        XCTAssertEqual(remainingMode.displayedMeterValue("2 of 10 left", usedPercent: 80), "2 of 10 left")
+        XCTAssertEqual(remainingMode.displayedMeterValue("3 of 10 used", usedPercent: 30), "7 of 10 left")
+    }
+
     // Value: protects=the Console's link opens its billing page in Chrome, where its sign-in lives;
     //   fails_when=the link opens another page or another browser; why_new=the link is new; seam=openInChrome;
     //   no_claim=what Chrome shows (no request is made)

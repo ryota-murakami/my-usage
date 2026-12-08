@@ -85,12 +85,13 @@ enum AntigravityUsage {
     /// The words and behaviour flags of the Antigravity section.
     static let text = ProviderText(
         name: "Antigravity", logName: "antigravity", subtitle: "Usage limits", button: "Connect Antigravity",
-        invitation: "MyUsage reads your Antigravity limits through Google’s official agy CLI at sign-in and when you press Refresh.",
+        invitation: "MyUsage reads your Antigravity limits through Google’s official agy CLI when you open MyUsage and when you press Refresh.",
         addHint: nil, signInTitle: "Install Antigravity CLI",
         signInURL: URL(string: "https://antigravity.google/docs/cli/getting-started")!,
         removeTitle: { _ in "Disconnect Antigravity" },
         removalFailed: "MyUsage couldn’t remove the private Antigravity sign-in folder, so the connection stays. Choose Disconnect Antigravity again.",
         accent: .green, removesWholeProvider: true, refreshesAutomatically: false,
+        popoverRefreshInterval: 5 * 60,
         pressProgress: "Starting Antigravity sign-in…")
 
     /// The two quota windows reported by `agy usage --json`.
@@ -178,11 +179,14 @@ enum AntigravityUsage {
         return groups.isEmpty ? nil : groups
     }
 
-    /// Builds the card of one group: one allowance meter row per bucket with share left and reset countdown.
+    /// Builds the card of one group: one allowance meter row per bucket with share left and reset countdown
+    /// (or `"5h window"` when a 5-hour rolling window has not been started yet).
     static func card(_ group: Group, now: Date) -> QuotaCard {
         let lines = group.buckets.map { bucket in
-            QuotaLine.meter(label: bucket.label, usedPercent: (1 - bucket.remaining) * 100,
-                            value: "\(Quota.percent(bucket.remaining * 100)) left", ends: bucket.resets, kind: .allowance)
+            let idleChip: String? = (bucket.window == .fiveHour && bucket.resets == nil) ? "5h window" : nil
+            return QuotaLine.meter(label: bucket.label, usedPercent: (1 - bucket.remaining) * 100,
+                                   value: "\(Quota.percent(bucket.remaining * 100)) left", ends: bucket.resets,
+                                   kind: .allowance, idleChip: idleChip)
         }
         return QuotaCard(id: "antigravity:\(group.id)", title: group.name, badge: nil, lines: lines, retrieved: now)
     }
@@ -400,9 +404,9 @@ actor AntigravityQuota: QuotaSource {
         }
     }
 
-    /// Runs `agy usage --json` ONLY on manual `.refresh`, preserving the last reading on `.scheduled` and `.popover`.
+    /// Runs `agy usage --json` on user-initiated `.refresh` and `.popover` opens, while skipping unattended `.scheduled` timers/wakes.
     func refresh(_ trigger: ReadTrigger, now: Date) async -> ProviderOutcome {
-        guard trigger == .refresh, let profile = storedProfile() else {
+        guard (trigger == .refresh || trigger == .popover), let profile = storedProfile() else {
             return ProviderOutcome(snapshot: current())
         }
         let started = generation

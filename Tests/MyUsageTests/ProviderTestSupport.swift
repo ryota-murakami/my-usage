@@ -77,8 +77,17 @@ final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
     private var answer: Result<[SiteCookieSession], ChromeStoreError>
     private var calls: [Bool] = []
     private var currentStamp: String?
+    private var isolatedEnabled = false
+    private var isolatedAnswers: [URL: Result<[SiteCookieSession], ChromeStoreError>] = [:]
+    private var isolatedStamps: [URL: String] = [:]
+    private var isolatedCalls: [(URL, Bool)] = []
 
-    init(_ sessions: [SiteCookieSession] = []) { answer = .success(sessions) }
+    init(_ sessions: [SiteCookieSession] = [], supportsIsolatedSignIn: Bool = false) {
+        answer = .success(sessions)
+        isolatedEnabled = supportsIsolatedSignIn
+    }
+
+    var supportsIsolatedSignIn: Bool { lock.withLock { isolatedEnabled } }
 
     /// The `interactive` flag of every read so far.
     var interactiveFlags: [Bool] { lock.withLock { calls } }
@@ -86,8 +95,18 @@ final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
     /// The number of reads of the store so far.
     var readCount: Int { lock.withLock { calls.count } }
 
+    /// Every isolated directory read `(directory, interactive)` so far.
+    var isolatedReads: [(URL, Bool)] { lock.withLock { isolatedCalls } }
+
+    func enableIsolatedSignIn(_ enabled: Bool = true) { lock.withLock { isolatedEnabled = enabled } }
     func hold(_ sessions: [SiteCookieSession]) { lock.withLock { answer = .success(sessions) } }
     func fail(_ error: ChromeStoreError) { lock.withLock { answer = .failure(error) } }
+    func holdIsolated(_ sessions: [SiteCookieSession], in directory: URL) {
+        lock.withLock { isolatedAnswers[directory.standardizedFileURL] = .success(sessions) }
+    }
+    func setIsolatedStamp(_ stamp: String?, in directory: URL) {
+        lock.withLock { isolatedStamps[directory.standardizedFileURL] = stamp }
+    }
 
     /// Sets the token ``stamp()`` returns, so a test can act as Chrome writing its cookie files.
     func setStamp(_ stamp: String?) { lock.withLock { currentStamp = stamp } }
@@ -101,7 +120,18 @@ final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
         return try answer.get()
     }
 
+    func sessions(in directory: URL, host: String, required: String?, only: Set<String>?,
+                  interactive: Bool, now: Date) throws -> [SiteCookieSession] {
+        let answer = lock.withLock { () -> Result<[SiteCookieSession], ChromeStoreError> in
+            let key = directory.standardizedFileURL
+            isolatedCalls.append((key, interactive))
+            return isolatedAnswers[key] ?? .success([])
+        }
+        return try answer.get()
+    }
+
     func stamp() -> String? { lock.withLock { currentStamp } }
+    func stamp(in directory: URL) -> String? { lock.withLock { isolatedStamps[directory.standardizedFileURL] } }
 }
 
 /// A secret store in memory that counts its calls and can be made to fail, in place of the Keychain.
@@ -181,6 +211,7 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
     private var log: [String] = []
     private var keptSignIn: ProviderEvent?
     private var currentStamp: String?
+    private var isolatedStamps: [URL: String] = [:]
     private let interactiveSignIn: Bool
     private let tokenSignIn: Bool
 
@@ -209,8 +240,14 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
     /// Sets the token ``signInStamp()`` returns, so a test can act as Chrome writing its cookie files while the
     /// model waits for a sign-in.
     func setStamp(_ stamp: String?) { lock.withLock { currentStamp = stamp } }
+    func setIsolatedStamp(_ stamp: String?, in directory: URL) {
+        lock.withLock { isolatedStamps[directory.standardizedFileURL] = stamp }
+    }
 
     func signInStamp() async -> String? { lock.withLock { currentStamp } }
+    func isolatedSignInStamp(in directory: URL) async -> String? {
+        lock.withLock { isolatedStamps[directory.standardizedFileURL] }
+    }
     var pendingRefreshes: Int { lock.withLock { refreshWaiters.count } }
     var pendingConnects: Int { lock.withLock { connectWaiters.count } }
 
@@ -225,6 +262,15 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
         await withCheckedContinuation { continuation in
             lock.withLock {
                 log.append("connect")
+                connectWaiters.append(continuation)
+            }
+        }
+    }
+
+    func connectIsolated(in directory: URL, now: Date) async -> ProviderOutcome {
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                log.append("connectIsolated:\(directory.lastPathComponent)")
                 connectWaiters.append(continuation)
             }
         }

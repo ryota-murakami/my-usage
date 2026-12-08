@@ -9,10 +9,13 @@ import Foundation
 enum SectionOrder {
     /// Section identifier for CodeRabbit (matches `ProviderModel.id` conventions for the other sections).
     static let codeRabbitID = "coderabbit"
+    /// Section identifier for the independent CodeRabbit CLI panel (`coderabbit usage --agent`).
+    static let codeRabbitCLIID = CodeRabbitCLIUsage.text.logName
 
     /// Default vertical order of sections in a fresh installation.
     static let defaultIDs = [
         codeRabbitID,
+        codeRabbitCLIID,
         ClaudeConsole.text.logName,
         MuseUsage.text.logName,
         AntigravityUsage.text.logName,

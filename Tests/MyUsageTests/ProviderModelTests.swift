@@ -1280,32 +1280,65 @@ private final class DiagnosticSink {
         XCTAssertEqual(offers, [true, false, false, true, true, true])
     }
 
-    // Value: protects=Antigravity never triggers automatic reads on willOpen, scheduledRead, or didWake, and runs
-    //   only on manual refresh(); fails_when=Antigravity polls in the background against Google guidance;
-    //   why_new=manual-refresh-only policy (#59); seam=ControlledSource; no_claim=real NSBackgroundActivityScheduler
-    func testAntigravitySkipsAutomaticRefreshesAndRunsOnlyOnManualRefresh() async throws {
+    // Value: protects=Antigravity never polls on background timers (scheduledRead) or wake (didWake), while
+    //   user-initiated popover opens refresh at most once per 5-minute cooldown or when a displayed window has newly
+    //   crossed its reset boundary (and never retry in a loop while offline); fails_when=Antigravity polls unattended
+    //   or fails to refresh stale 5-hour countdowns on open; why_new=5-minute popover cooldown (#69);
+    //   seam=ControlledSource; no_claim=real NSBackgroundActivityScheduler
+    func testAntigravitySkipsBackgroundPollingAndRefreshesOnPopoverOpenWithFiveMinuteCooldown() async throws {
         // Arrange
         let clock = ManualClock()
-        let source = ControlledSource(connected(["antigravity:gemini"]), supportsInteractiveCodeSignIn: true)
+        let expiringReset = clock.now.addingTimeInterval(600)
+        let expiringCard = QuotaCard(
+            id: "antigravity:gemini", title: "Gemini Models",
+            lines: [.meter(label: "5-hour", usedPercent: 1, value: "99% left", ends: expiringReset, kind: .allowance)],
+            retrieved: clock.now.addingTimeInterval(-900)
+        )
+        let initialSnapshot = ProviderSnapshot(cards: [expiringCard], problems: [:], connected: true)
+        let source = ControlledSource(initialSnapshot, supportsInteractiveCodeSignIn: true)
         let model = ProviderModel(source: source, text: AntigravityUsage.text, now: { clock.now },
                                   openInChrome: { _ in .opened }, openSettings: { _ in true },
                                   version: "9.9.9", recordDiagnostic: { _ in })
         await model.restore().value
 
-        // Act
-        model.willOpen()
+        // Act 1: Background timer and wake never start a read.
         let scheduled = model.scheduledRead()
-        clock.advance(2 * 3_600)
         let wake = model.didWake(interval: 30 * 60)
+
+        // Act 2: First popover open refreshes; reopening 2 minutes later stays inside the 5-minute cooldown.
+        model.willOpen()
+        await settle { source.pendingRefreshes == 1 }
+        source.finishRefresh(ProviderOutcome(snapshot: initialSnapshot))
+        await settle { !model.busy }
+        clock.advance(120)
+        model.willOpen()
+        let callsDuringCooldown = source.calls
+
+        // Act 3: Crossing the displayed 5-hour meter's reset time bypasses the cooldown once; if that read fails
+        // offline while the meter remains expired, an immediate reopen does NOT loop again inside the 5-minute cooldown.
+        clock.advance(500) // clock is now t+620, past expiringReset (t+600)
+        model.willOpen()
+        await settle { source.pendingRefreshes == 1 }
+        source.finishRefresh(ProviderOutcome(
+            snapshot: ProviderSnapshot(cards: [expiringCard], problems: ["antigravity:gemini": .offline], connected: true)
+        ))
+        await settle { !model.busy }
+        clock.advance(30) // still < 300s since lastReadEnded, and ends <= lastReadEnded
+        model.willOpen()
+        let callsAfterOfflineReopen = source.calls
+
+        // Act 4: Manual refresh always runs immediately.
         let manual = try XCTUnwrap(model.refresh())
         await settle { source.pendingRefreshes == 1 }
-        source.finishRefresh(ProviderOutcome(snapshot: connected(["antigravity:gemini"])))
+        source.finishRefresh(ProviderOutcome(snapshot: initialSnapshot))
         await manual.value
 
         // Assert
         XCTAssertNil(scheduled)
         XCTAssertNil(wake)
-        XCTAssertEqual(source.calls, ["snapshot", "refresh:refresh"])
+        XCTAssertEqual(callsDuringCooldown, ["snapshot", "refresh:popover"])
+        XCTAssertEqual(callsAfterOfflineReopen, ["snapshot", "refresh:popover", "refresh:popover"])
+        XCTAssertEqual(source.calls, ["snapshot", "refresh:popover", "refresh:popover", "refresh:refresh"])
     }
 
     // Value: protects=Antigravity interactive OAuth paste state survives popover close/reopen (willOpen), opens or
@@ -1445,6 +1478,91 @@ private final class DiagnosticSink {
         XCTAssertTrue(model.connected)
         XCTAssertEqual(model.cards.map(\.id), ["antigravity:gemini"])
         XCTAssertEqual(model.removals.map(\.title), ["Disconnect Antigravity"])
+    }
+
+    // Value: protects=pressing Add Account when existing Claude Console accounts are already healthy launches an
+    //   isolated Chrome --user-data-dir window, ignores initial unsigned cookie writes, imports the second account
+    //   from the isolated directory without disturbing Account 1, and cleans up the isolated directory;
+    //   fails_when=Add Account tells the owner to sign out in shared Chrome (revoking Account 1's sessionKey);
+    //   why_new=isolated multi-account Claude Console sign-in (#69); seam=ControlledSource; no_claim=live Chrome process
+    func testLaunchIsolatedSignInWatchesIsolatedDirectoryImportsSecondAccountAndCleansUp() async throws {
+        // Arrange
+        let isolatedDir = URL(fileURLWithPath: "/tmp/myusage-test-isolated/dir-1", isDirectory: true)
+        var openedIsolated: [(URL, URL)] = []
+        var cleanedUp: [URL] = []
+        let source = ControlledSource(connected(["org-a"]))
+        let model = ProviderModel(
+            source: source, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { isolatedDir },
+            openIsolatedInChrome: { url, dir in openedIsolated.append((url, dir)); return .opened },
+            cleanupIsolatedDirectory: { cleanedUp.append($0) },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await model.restore().value
+
+        // Act 1: Press Add Account -> source reports renewed + launchIsolatedSignIn = true.
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(
+            snapshot: connected(["org-a"]),
+            result: .renewed(count: 1, unchecked: 0),
+            launchIsolatedSignIn: true
+        ))
+        await press.value
+        await settle { model.waitingForSignIn && openedIsolated.count == 1 }
+
+        // Act 2: Isolated Chrome creates its initial unsigned Cookies file -> .noSignIn keeps watching.
+        source.setIsolatedStamp("stamp-initial", in: isolatedDir)
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .noSignIn))
+
+        // Act 3: Owner finishes signing in inside the isolated Chrome window -> .added imports org-b and stops watch.
+        source.setIsolatedStamp("stamp-signed-in", in: isolatedDir)
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(
+            snapshot: connected(["org-a", "org-b"]),
+            result: .added(count: 1, overLimit: 0, unchecked: 0)
+        ))
+        await settle { !model.waitingForSignIn }
+
+        // Assert
+        XCTAssertEqual(openedIsolated.map(\.0), [ClaudeConsole.text.signInURL])
+        XCTAssertEqual(openedIsolated.map(\.1), [isolatedDir])
+        XCTAssertEqual(source.calls, [
+            "snapshot", "connect", "connectIsolated:dir-1", "connectIsolated:dir-1"
+        ])
+        XCTAssertEqual(model.cards.map(\.id), ["org-a", "org-b"])
+        XCTAssertEqual(model.notice, "Added 1 account.")
+        XCTAssertEqual(cleanedUp, [isolatedDir])
+    }
+
+    // Value: protects=when CodeRabbit CLI is missing, Connect CodeRabbit CLI offers Install CodeRabbit CLI and opens
+    //   docs.coderabbit.ai/cli/overview in the system default browser even when Google Chrome is absent;
+    //   fails_when=cliMissing shows a generic unavailability error or requires Chrome; why_new=CodeRabbit CLI (#69);
+    //   seam=ControlledSource; no_claim=NSWorkspace
+    func testCodeRabbitCLIMissingOffersInstallLinkInDefaultBrowser() async {
+        // Arrange
+        let source = ControlledSource(ProviderSnapshot())
+        var opened: [URL] = []
+        let model = ProviderModel(source: source, text: CodeRabbitCLIUsage.text, openInChrome: { _ in .notInstalled },
+                                  openSettings: { _ in true }, openBrowserURL: { opened.append($0); return true },
+                                  version: "9.9.9", recordDiagnostic: { _ in })
+        await model.restore().value
+
+        // Act
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(),
+                                             result: .problem(.unavailable(status: CodeRabbitCLIUsage.cliMissing))))
+        await press.value
+        let noticeAfterPress = model.notice
+        await model.signIn().value
+
+        // Assert
+        XCTAssertEqual(noticeAfterPress, "Install the CodeRabbit CLI (coderabbit) and run coderabbit auth login, then press Connect CodeRabbit CLI again.")
+        XCTAssertEqual(model.offer, .signIn)
+        XCTAssertEqual(opened, [CodeRabbitCLIUsage.text.signInURL])
     }
 
     /// Lays the popover out off screen and returns the height it settles at.

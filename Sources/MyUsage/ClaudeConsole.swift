@@ -28,11 +28,21 @@ enum ClaudeConsole {
     static let text = ProviderText(
         name: "Claude Console", logName: "claude_console", subtitle: "API credit", button: "Add Account",
         invitation: "MyUsage can show the API credit of your Claude Console organizations. It reads your Console sign-in from Google Chrome when you press Add Account.",
-        addHint: "To add another account, sign in to it in Chrome, then press Add Account.",
+        addHint: "Press Add Account to sign in to another account in a separate Chrome window without signing out of existing ones.",
         signInTitle: "Sign In to Claude Console", signInURL: billingURL,
         removeTitle: { "Remove \($0)" },
         removalFailed: "MyUsage couldn’t delete this account’s sign-in from the Keychain, so the account stays. Choose Remove again, and allow it if macOS asks.",
         dashboardTitle: "Open Claude Console", dashboardURL: billingURL, accent: .blue)
+
+    /// Claude Console-specific error captions so multi-account users never click Log out in a shared Chrome profile.
+    static func caption(for problem: QuotaProblem, button: String, pressed: Bool) -> String? {
+        switch problem {
+        case .signInEnded:
+            return "Sign-in ended (signing out on platform.claude.com ends that session). Press \(button) to sign in again in a separate Chrome window."
+        default:
+            return nil
+        }
+    }
 
     // MARK: Results
 
@@ -43,16 +53,18 @@ enum ClaudeConsole {
         let name: String?
     }
 
-    /// One grant of credit that has not ended.
+    /// One grant of credit that has not ended (or a promotional grant used up in the current billing cycle).
     struct Grant: Equatable, Sendable {
         let name: String
         /// Granted and remaining amounts in minor units; `remaining` lies between 0 and `granted`.
         let granted: Int
         let remaining: Int
-        /// When the grant ends; `nil` when the response names no end that parses.
+        /// When the grant ends; `nil` when the response names no end that parses or when already used up.
         let ends: Date?
         /// Whether the grant was given (for example with a subscription) and not bought.
         let promotional: Bool
+        /// When a used-up promotional grant from `past_credits` hit zero, used to order recent grants newest first.
+        var endedAt: Date? = nil
     }
 
     /// A validated reading of `prepaid/credits`.
@@ -85,11 +97,16 @@ enum ClaudeConsole {
         request(path: "/api/organizations", cookie: cookie, userAgent: userAgent)
     }
 
-    /// Builds the request for one organization's balance and grants.
+    /// Builds the request for one organization's balance, active grants, and recently used-up promotional grants.
+    ///
+    /// Passing `include_past_credits=true` matches `platform.claude.com/settings/billing`, which moves depleted
+    /// subscription grants (such as `API credit (Ultra)`) out of `promo_tranches` into `past_credits.credits` once the
+    /// owner tops up via credit card.
     ///
     /// - Parameter organization: The organization's `uuid`, already checked by ``organizations(from:)``.
     static func creditsRequest(organization: String, cookie: String, userAgent: String) -> URLRequest {
-        request(path: "/api/organizations/\(organization)/prepaid/credits", cookie: cookie, userAgent: userAgent)
+        request(path: "/api/organizations/\(organization)/prepaid/credits?include_past_credits=true",
+                cookie: cookie, userAgent: userAgent)
     }
 
     /// Builds the request whose answer names the signed-in account. Its only use is the account's label.
@@ -168,11 +185,13 @@ enum ClaudeConsole {
             }
         }
         var grants: [Grant] = []
+        var seenIDs: Set<String> = []
         for (field, promotional) in [("promo_tranches", true), ("tranches", false)] {
             guard let value = object[field], !(value is NSNull) else { continue }
             guard let list = value as? [Any] else { throw FormatError(rule: .consoleTranches) }
             for entry in list {
                 guard let tranche = entry as? [String: Any] else { throw FormatError(rule: .consoleTranches) }
+                if let id = text(tranche["id"]) { seenIDs.insert(id) }
                 guard let granted = integer(tranche["granted_amount_minor_units"]),
                       let remaining = integer(tranche["remaining_amount_minor_units"]) else {
                     throw FormatError(rule: .consoleGrantAmount)
@@ -187,6 +206,34 @@ enum ClaudeConsole {
                 grants.append(Grant(name: text(tranche["name"]) ?? (promotional ? "API credit" : "Purchased credit"),
                                     granted: granted, remaining: min(max(0, remaining), granted), ends: ends,
                                     promotional: promotional))
+            }
+        }
+        // Parse `past_credits.credits` for promotional grants (`API credit (Ultra)`) that hit $0 in the current
+        // ~monthly billing cycle (within 35 days of `now`) and moved out of `promo_tranches` after a card top-up.
+        if let pastField = object["past_credits"], !(pastField is NSNull) {
+            guard let pastObject = pastField as? [String: Any] else { throw FormatError(rule: .consoleTranches) }
+            if let listField = pastObject["credits"], !(listField is NSNull) {
+                guard let list = listField as? [Any] else { throw FormatError(rule: .consoleTranches) }
+                let recentCutoff = now.addingTimeInterval(-35 * 86_400)
+                var pastGrants: [Grant] = []
+                for entry in list {
+                    guard let item = entry as? [String: Any] else { throw FormatError(rule: .consoleTranches) }
+                    if (item["purchased"] as? Bool) == true { continue }
+                    guard text(item["status"]) == "used_up" else { continue }
+                    if let id = text(item["id"]), !seenIDs.insert(id).inserted { continue }
+                    guard let granted = integer(item["granted_amount_minor_units"]) else {
+                        throw FormatError(rule: .consoleGrantAmount)
+                    }
+                    if let own = text(item["currency"]), own.uppercased() != currency { continue }
+                    guard granted > 0 else { continue }
+                    let endedAt = text(item["ended_at"]).flatMap(Quota.timestamp)
+                    if let endedAt, endedAt < recentCutoff { continue }
+                    pastGrants.append(Grant(name: text(item["name"]) ?? "API credit",
+                                            granted: granted, remaining: 0, ends: nil,
+                                            promotional: true, endedAt: endedAt))
+                }
+                pastGrants.sort { ($0.endedAt ?? .distantPast) > ($1.endedAt ?? .distantPast) }
+                grants.append(contentsOf: pastGrants)
             }
         }
         // The card adds up what is left of the grants. Each term is below the bound and the total is checked after
@@ -220,10 +267,13 @@ enum ClaudeConsole {
     /// not positive, the amount is shown as it is. A negative figure is what the page calls the unpaid balance.
     static func balanceFigure(_ credits: Credits) -> Int {
         let amount = credits.amount
-        let promotional = credits.grants.filter(\.promotional).reduce(0) { $0 + $1.remaining }
+        // Count only live grants (`remaining > 0`) for the 1-cent-per-grant rounding tolerance so exhausted
+        // `past_credits` rows never alter the displayed balance.
+        let liveGrants = credits.grants.filter { $0.remaining > 0 }
+        let promotional = liveGrants.filter(\.promotional).reduce(0) { $0 + $1.remaining }
         guard amount > 0, promotional > 0 else { return amount }
-        let purchased = credits.grants.filter { !$0.promotional }.reduce(0) { $0 + $1.remaining }
-        if amount - purchased - promotional <= credits.grants.count { return min(purchased, amount) }
+        let purchased = liveGrants.filter { !$0.promotional }.reduce(0) { $0 + $1.remaining }
+        if amount - purchased - promotional <= liveGrants.count { return min(purchased, amount) }
         return max(0, amount - promotional)
     }
 
@@ -243,7 +293,10 @@ enum ClaudeConsole {
         }
         let spendablePromotional = credits.grants.filter { $0.promotional && $0.remaining > 0 }.sorted(by: soonestFirst)
         let spendablePurchased = credits.grants.filter { !$0.promotional && $0.remaining > 0 }.sorted(by: soonestFirst)
-        let usedUp = credits.grants.filter { $0.promotional && $0.remaining == 0 }.sorted(by: soonestFirst)
+        let usedUp = credits.grants.filter { $0.promotional && $0.remaining == 0 }.sorted { lhs, rhs in
+            if lhs.ends != rhs.ends { return soonestFirst(lhs, rhs) }
+            return (lhs.endedAt ?? .distantPast) > (rhs.endedAt ?? .distantPast)
+        }
         let ordered = spendablePromotional + spendablePurchased + usedUp
         func money(_ minor: Int) -> String {
             Quota.money(minor: minor, exponent: credits.exponent, currency: credits.currency)
@@ -379,6 +432,8 @@ actor ClaudeConsoleAccounts: QuotaSource {
     /// no cookie, so it carries no `interactive` flag and shows no Keychain prompt.
     func signInStamp() async -> String? { cookies.stamp() }
 
+    func isolatedSignInStamp(in directory: URL) async -> String? { cookies.stamp(in: directory) }
+
     func connect(now: Date) async -> ProviderOutcome {
         let sessions: [SiteCookieSession]
         do {
@@ -391,13 +446,44 @@ actor ClaudeConsoleAccounts: QuotaSource {
         } catch {
             return ended(.unexpected(code: storeErrorCode(error)))
         }
-        guard !sessions.isEmpty else { return ended(.noSignIn) }
+        return await importSessions(sessions, fromIsolatedWindow: false, now: now)
+    }
+
+    func connectIsolated(in directory: URL, now: Date) async -> ProviderOutcome {
+        let sessions: [SiteCookieSession]
+        do {
+            sessions = try await cookies.sessions(in: directory, host: ClaudeConsole.host,
+                                                  required: ClaudeConsole.sessionCookieName,
+                                                  only: [ClaudeConsole.sessionCookieName], interactive: false, now: now)
+        } catch ChromeStoreError.permissionNeeded {
+            return ended(.permissionNeeded)
+        } catch ChromeStoreError.dataBlocked {
+            return ended(.chromeDataBlocked)
+        } catch {
+            return ended(.unexpected(code: storeErrorCode(error)))
+        }
+        // An isolated Chrome window writes an empty `Default/Cookies` file at startup before login completes; keep
+        // waiting quietly without logging `no_sign_in` until a `sessionKey` cookie arrives.
+        guard !sessions.isEmpty else {
+            return ProviderOutcome(snapshot: current(), events: [], result: .noSignIn, launchIsolatedSignIn: true)
+        }
+        return await importSessions(sessions, fromIsolatedWindow: true, now: now)
+    }
+
+    private func importSessions(_ sessions: [SiteCookieSession], fromIsolatedWindow: Bool, now: Date) async -> ProviderOutcome {
+        guard !sessions.isEmpty else {
+            var outcome = ended(.noSignIn)
+            outcome.launchIsolatedSignIn = cookies.supportsIsolatedSignIn && !fromIsolatedWindow
+            return outcome
+        }
         let removed = removedSinceLastPress
-        removedSinceLastPress = []
+        if !cookies.supportsIsolatedSignIn || fromIsolatedWindow {
+            removedSinceLastPress = []
+        }
 
         // The limit covers the requests only: the time the owner spent at the macOS prompt is over by now.
         let deadline = clock().addingTimeInterval(Self.pressLimit)
-        var added = 0, renewed = 0, overLimit = 0, unchecked = 0, worked = 0
+        var added = 0, renewed = 0, repaired = 0, overLimit = 0, unchecked = 0, worked = 0
         // Whether the Console rejected a sign-in only when its credits were asked for.
         var rejectedLate = false
         var firstProblem: QuotaProblem?
@@ -415,6 +501,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
                   _ reading: ClaudeConsole.Credits, email: String?) -> String? {
             let known = list().first { $0.id == organization.id }
             let existing = known != nil
+            let wasBroken = known?.problem != nil || known?.card == nil
             if !existing, list().count >= ProviderLimits.accounts {
                 overLimit += 1
                 return nil
@@ -452,7 +539,12 @@ actor ClaudeConsoleAccounts: QuotaSource {
                 return storeErrorCode(error)
             }
             retryAfter[organization.id] = nil
-            if existing { renewed += 1 } else { added += 1 }
+            if existing {
+                renewed += 1
+                if wasBroken { repaired += 1 }
+            } else {
+                added += 1
+            }
             if let position = list().firstIndex(where: { $0.id == organization.id }) {
                 events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
             }
@@ -535,10 +627,17 @@ actor ClaudeConsoleAccounts: QuotaSource {
             }
             if sessionUnchecked { unchecked += 1 }
         }
-        // The organizations removed since the last press come back last, each while there is room.
-        for entry in returning {
-            if let code = keep(entry.organization, latest[entry.signIn], entry.reading, email: entry.email) {
-                return ended(.unexpected(code: code))
+        // When isolated sign-in is enabled and main Chrome holds only an account the owner just removed (plus no new or
+        // repaired account), keep that freed slot open and launch the isolated Chrome sign-in window instead of
+        // immediately re-importing the removed account from main Chrome.
+        let skipReturningForIsolatedLaunch = cookies.supportsIsolatedSignIn && !fromIsolatedWindow
+            && added == 0 && repaired == 0 && !returning.isEmpty
+        if !skipReturningForIsolatedLaunch {
+            removedSinceLastPress = []
+            for entry in returning {
+                if let code = keep(entry.organization, latest[entry.signIn], entry.reading, email: entry.email) {
+                    return ended(.unexpected(code: code))
+                }
             }
         }
 
@@ -562,13 +661,23 @@ actor ClaudeConsoleAccounts: QuotaSource {
             // Chrome held sign-ins, and every one was rejected.
             result = .signInEnded
         }
+        let shouldLaunchIsolated: Bool
+        if fromIsolatedWindow {
+            // Inside the dedicated isolated window, wait only while the session is not yet accepted; any valid
+            // completed login (including `.renewed` on an already-connected org or `.noReadableOrganization`) settles.
+            shouldLaunchIsolated = (result == .noSignIn || result == .signInEnded) && !rejectedLate
+        } else {
+            shouldLaunchIsolated = cookies.supportsIsolatedSignIn
+                && added == 0 && repaired == 0 && overLimit == 0 && firstProblem == nil && unchecked == 0
+        }
         if events.isEmpty {
-            events = [result.event]
+            events = shouldLaunchIsolated ? [] : [result.event]
         } else if let firstProblem {
             // A press that settled accounts still says why another sign-in could not be checked.
             events.append(ProviderEvent(account: nil, code: firstProblem.logCode, detail: firstProblem.logDetail))
         }
-        return ProviderOutcome(snapshot: current(), events: events, result: result)
+        return ProviderOutcome(snapshot: current(), events: events, result: result,
+                               launchIsolatedSignIn: shouldLaunchIsolated)
     }
 
     func refresh(_ trigger: ReadTrigger, now: Date) async -> ProviderOutcome {

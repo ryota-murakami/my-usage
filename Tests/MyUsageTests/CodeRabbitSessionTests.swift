@@ -2360,4 +2360,85 @@ final class CodeRabbitSessionTests: XCTestCase {
         // Assert
         XCTAssertEqual(result.outcome, .permissionNeeded)
     }
+
+    // MARK: Quiet-week 30-day base band lookup (#69)
+
+    // Value: protects=a quiet 7-day history triggers a best-effort 30-day reviewCapacityUserHistory lookup that
+    //   adopts the organization's actual 0-band rate, falls back to 10 reviews/hour (0 of 50) when the 30-day lookup
+    //   fails, and never runs on an active week; fails_when=quiet weeks omit the 30-day lookup, fail the whole read on
+    //   a 30-day error, or double-fetch on active weeks; why_new=CodeRabbit Refill rate on quiet weeks (#69);
+    //   seam=ScriptedTransport; no_claim=live CodeRabbit tRPC
+    func testQuietSevenDayHistoryFetchesThirtyDayBaseBandFallsBackOnErrorAndSkipsActiveWeeks() async throws {
+        // Arrange 1: 7-day history has no activity; 30-day history carries a custom 0-99 band at 20 reviews/hour.
+        let defaults1 = isolatedDefaults()
+        defaults1.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults1.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock1 = TestClock(start)
+        let stored = SessionCredential(value: "sess_fake_stored", expires: instant("2026-11-30T10:00:00Z"))
+        let customThirtyDay = HTTPReply(status: 200, body: Data("""
+        {"result":{"data":{"json":{
+          "windowStart":"2026-10-29T09:51:12.345Z","windowEnd":"2026-11-28T09:51:12.345Z","bucketTimeZone":"Asia/Tokyo",
+          "days":[],"events":[
+            {"created_at":"2026-11-14T10:00:00.000Z","bucket_label":"50-99","reviews_per_hour":8,"rolling_seven_day_attempts":54},
+            {"created_at":"2026-11-10T10:00:00.000Z","bucket_label":"0-99","reviews_per_hour":20,"rolling_seven_day_attempts":12}
+          ],"transitions":[]
+        }}}}
+        """.utf8))
+        let transport1 = ScriptedTransport(clock: clock1, [
+            getSession: [.reply(try fixtureReply("session"))],
+            getUser: [.reply(try fixtureReply("user"))],
+            getHistory: [.reply(try fixtureReply("history_no_activity")), .reply(customThirtyDay)]
+        ])
+        let session1 = makeSession(defaults: defaults1, vault: MemorySessionVault(stored),
+                                   chrome: ScriptedChromeStore(), transport: transport1, clock: clock1)
+
+        // Arrange 2: 7-day history has no activity; 30-day history fails with 503 -> still ready with 10/50 fallback.
+        let defaults2 = isolatedDefaults()
+        defaults2.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults2.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock2 = TestClock(start)
+        let transport2 = ScriptedTransport(clock: clock2, [
+            getSession: [.reply(try fixtureReply("session"))],
+            getUser: [.reply(try fixtureReply("user"))],
+            getHistory: [.reply(try fixtureReply("history_no_activity")),
+                         .reply(HTTPReply(status: 503, body: Data("unavailable".utf8)))]
+        ])
+        let session2 = makeSession(defaults: defaults2, vault: MemorySessionVault(stored),
+                                   chrome: ScriptedChromeStore(), transport: transport2, clock: clock2)
+
+        // Arrange 3: Active 7-day history -> sends only one history request (windowDays: 7).
+        let defaults3 = isolatedDefaults()
+        defaults3.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults3.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock3 = TestClock(start)
+        let transport3 = ScriptedTransport(clock: clock3, [
+            getSession: [.reply(try fixtureReply("session"))],
+            getUser: [.reply(try fixtureReply("user"))],
+            getHistory: [.reply(try fixtureReply("history_bounded"))]
+        ])
+        let session3 = makeSession(defaults: defaults3, vault: MemorySessionVault(stored),
+                                   chrome: ScriptedChromeStore(), transport: transport3, clock: clock3)
+
+        // Act
+        let customQuiet = await session1.read(.scheduled)
+        let fallbackQuiet = await session2.read(.scheduled)
+        let activeWeek = await session3.read(.scheduled)
+
+        // Assert
+        guard case .ready(let customReading, _, _) = customQuiet.outcome else {
+            return XCTFail("Expected custom quiet reading, got \(customQuiet.outcome)")
+        }
+        guard case .ready(let fallbackReading, _, _) = fallbackQuiet.outcome else {
+            return XCTFail("Expected fallback quiet reading, got \(fallbackQuiet.outcome)")
+        }
+        guard case .ready = activeWeek.outcome else {
+            return XCTFail("Expected active reading, got \(activeWeek.outcome)")
+        }
+        XCTAssertEqual(customReading.refill, .quiet(CodeRabbitUsage.IdleBand(hourly: 20, threshold: 100)))
+        XCTAssertEqual(transport1.requests.map(\.procedure), [getSession, getUser, getHistory, getHistory])
+        XCTAssertTrue(transport1.requests[2].url.contains("windowDays%22%3A7"))
+        XCTAssertTrue(transport1.requests[3].url.contains("windowDays%22%3A30"))
+        XCTAssertEqual(fallbackReading.refill, .noActivity)
+        XCTAssertEqual(transport3.requests.map(\.procedure), [getSession, getUser, getHistory])
+    }
 }

@@ -657,7 +657,21 @@ actor CodeRabbitSession: UsageSession {
         case .stopped(let outcome): return .finished(outcome)
         case .body(let data):
             do {
-                let reading = try CodeRabbitUsage.reading(from: data, locale: locale)
+                var reading = try CodeRabbitUsage.reading(from: data, locale: locale)
+                // When the 7-day window has zero events/transitions, perform a best-effort 30-day lookup so a
+                // non-default organization base band (0-*) is picked up instead of hiding the Refill rate.
+                if reading.refill.isNoActivity, pass.deadline.timeIntervalSince(now()) > 1 {
+                    let prior = credential
+                    let lookback = await call({
+                        CodeRabbitUsage.historyRequest(cookie: $0, userAgent: agent, userName: user.userName,
+                                                       organizationID: user.organizationID, timeZoneID: zone,
+                                                       windowDays: CodeRabbitUsage.idleLookupWindowDays)
+                    }, credential: &credential, deadline: pass.deadline)
+                    if credential != prior, let failure = store(credential, pass: &pass) { return .finished(failure) }
+                    if case .body(let body30) = lookback, let band = CodeRabbitUsage.idleBand(from: body30) {
+                        reading = reading.withIdleBand(band)
+                    }
+                }
                 return .finished(.ready(reading: reading, account: user.account, organization: user.organizationName))
             } catch { return .finished(.formatChanged(rule: Self.rule(of: error))) }
         }

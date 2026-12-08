@@ -116,6 +116,10 @@ import SwiftUI
         let defaults = installed ? UserDefaults.standard : (UserDefaults(suiteName: "\(identifier).dev") ?? UserDefaults())
         let secrets: SecretStore = installed ? KeychainSecretStore() : MemorySecretStore()
         let cookies: SiteCookieStore = installed ? ChromeSiteCookieStore() : EmptySiteCookieStore()
+        let codeRabbitCLIRunner: CodeRabbitCLIRunner = installed ? CodeRabbitCLI() : DisabledCodeRabbitCLI()
+        let codeRabbitCLI = ProviderModel(
+            source: CodeRabbitCLISession(defaults: defaults, cli: codeRabbitCLIRunner),
+            text: CodeRabbitCLIUsage.text)
         let console = ProviderModel(
             source: ClaudeConsoleAccounts(defaults: defaults, secrets: secrets, cookies: cookies,
                                           transport: URLSessionTransport(allowing: ClaudeConsole.rules)),
@@ -131,6 +135,7 @@ import SwiftUI
             // Run filesystem cleanup off the main actor so startup stays responsive even on slow volumes.
             Task.detached(priority: .utility) {
                 AntigravityQuota.recoverInterruptedSignIns(defaults: defaults, cli: antigravityCLI)
+                IsolatedChromeSignIn.pruneStaleDirectories()
             }
         }
         let antigravity = ProviderModel(
@@ -140,7 +145,7 @@ import SwiftUI
             source: VercelSession(defaults: defaults, secrets: secrets,
                                   transport: URLSessionTransport(allowing: VercelUsage.rules)),
             text: VercelUsage.text)
-        return ProviderHub(models: [console, muse, antigravity, vercel])
+        return ProviderHub(models: [codeRabbitCLI, console, muse, antigravity, vercel])
     }
 
     /// Quits the normal way on SIGTERM, which `pkill -x MyUsage` sends before a new build takes the app's place.
@@ -240,6 +245,7 @@ import SwiftUI
     /// AppKit can terminate from Quit, logout or a SIGTERM before closing the transient popover.
     func applicationWillTerminate(_ notification: Notification) {
         AntigravityCLI.stopAll()
+        CodeRabbitCLI.stopAll()
         model.willClose()
         model.didClose()
     }

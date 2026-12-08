@@ -322,7 +322,7 @@ final class VercelUsageTests: XCTestCase {
         // Pro card: included credit meter ($7.70 left, 61.5% used), $20.00/mo subscription, spend chart ($12.30).
         XCTAssertEqual(cards[0].title, "Laststance")
         XCTAssertEqual(cards[0].badge, "Pro")
-        guard case .meter(let proLabel, let proUsed, let proValue, let proEnds, let proKind) = cards[0].lines[0] else {
+        guard case .meter(let proLabel, let proUsed, let proValue, let proEnds, let proKind, _) = cards[0].lines[0] else {
             return XCTFail("Expected included credit meter on Pro card")
         }
         XCTAssertEqual(proLabel, "Included credit")
@@ -351,7 +351,7 @@ final class VercelUsageTests: XCTestCase {
         // AI Gateway card: Free tier gauge ($4.94 left) + honest empty chart when FOCUS has no dated rows.
         XCTAssertEqual(cards[2].title, "AI Gateway")
         XCTAssertEqual(cards[2].badge, "Free")
-        guard case .meter(let aiLabel, let aiUsed, let aiValue, let aiEnds, let aiKind) = cards[2].lines[0] else {
+        guard case .meter(let aiLabel, let aiUsed, let aiValue, let aiEnds, let aiKind, _) = cards[2].lines[0] else {
             return XCTFail("Expected Free tier meter on AI Gateway card")
         }
         XCTAssertEqual(aiLabel, "Free tier")
@@ -487,7 +487,7 @@ final class VercelUsageTests: XCTestCase {
 
         // Assert: AI Gateway switches to Paid badge, Paid credits meter (no cycle expiry), purchased amount, & chart.
         XCTAssertEqual(cards[2].badge, "Paid")
-        guard case .meter(let label, let used, let value, let ends, let kind) = cards[2].lines[0] else {
+        guard case .meter(let label, let used, let value, let ends, let kind, _) = cards[2].lines[0] else {
             return XCTFail("Expected Paid credits meter")
         }
         XCTAssertEqual(label, "Paid credits")

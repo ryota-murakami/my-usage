@@ -261,4 +261,47 @@ final class QuotaTests: XCTestCase {
             "Included credit, $7.70 left, resets in 16d"
         ])
     }
+
+    // Value: protects=stored 1.11.0 QuotaCard JSON without idleChip decodes cleanly on upgrade, and VoiceOver reads
+    //   idleChip ("5h window") without saying "resets in"; fails_when=adding idleChip breaks stored UserDefaults cards
+    //   or VoiceOver says "resets in 5h window"; why_new=Antigravity 5-hour idleChip (#69); seam=JSONDecoder;
+    //   no_claim=live VoiceOver speech synthesizer
+    func testLegacyMeterJSONWithoutIdleChipDecodesAndVoiceOverSpeaksIdleChipCleanly() throws {
+        // Arrange: exact synthesized Codable shape written by MyUsage 1.11.0 (no idleChip key).
+        let legacyJSON = Data("""
+        {
+          "id": "antigravity:3p",
+          "title": "Claude and GPT models",
+          "lines": [
+            {
+              "meter": {
+                "label": "5-hour",
+                "usedPercent": 0,
+                "value": "100% left",
+                "kind": "allowance"
+              }
+            }
+          ],
+          "retrieved": 1000
+        }
+        """.utf8)
+
+        // Act
+        let decoded = try JSONDecoder().decode(QuotaCard.self, from: legacyJSON)
+        let spokenUsed = QuotaCardView.spokenMeter(
+            label: "5-hour", usedPercent: 0, value: "100% left", countdown: nil, idleChip: "5h window",
+            kind: .allowance, mode: .used
+        )
+        let spokenRemaining = QuotaCardView.spokenMeter(
+            label: "5-hour", usedPercent: 0, value: "100% left", countdown: nil, idleChip: "5h window",
+            kind: .allowance, mode: .remaining
+        )
+
+        // Assert
+        XCTAssertEqual(decoded.lines, [
+            .meter(label: "5-hour", usedPercent: 0, value: "100% left", ends: nil, kind: .allowance, idleChip: nil)
+        ])
+        XCTAssertEqual(spokenUsed, "5-hour, 0% used, 5h window")
+        XCTAssertEqual(spokenRemaining, "5-hour, 100% left, 5h window")
+    }
 }

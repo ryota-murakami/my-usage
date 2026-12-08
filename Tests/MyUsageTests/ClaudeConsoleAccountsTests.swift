@@ -616,7 +616,7 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
     /// What is left on the first row of each card, in the order of the cards.
     private func leftOnEachCard(_ cards: [QuotaCard]) -> [String] {
         cards.map { card in
-            guard case .meter(_, _, let value, _, _) = card.lines.first else { return "" }
+            guard case .meter(_, _, let value, _, _, _) = card.lines.first else { return "" }
             return value
         }
     }
@@ -959,6 +959,73 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         // Assert
         XCTAssertEqual(readsAfterThePress, 1)
         XCTAssertEqual(fakes.cookies.readCount, 1)
+    }
+
+    // MARK: Isolated multi-account sign-in (#69)
+
+    // Value: protects=pressing Add Account when existing accounts are healthy sets launchIsolatedSignIn = true,
+    //   connectIsolated imports ONLY from the isolated Chrome directory without touching Account 1 or reviving a
+    //   removed account in main Chrome, and repairing a broken account in main Chrome skips isolated launch;
+    //   fails_when=signing in a second account requires logging out Account 1 (causing 403 Not refreshed) or
+    //   connectIsolated reads main Chrome; why_new=Claude Console multi-account Not refreshed fix (#69);
+    //   seam=ScriptedSiteCookieStore; no_claim=live Chrome process
+    func testIsolatedSignInTriggersOnlyWhenNoAccountWasAddedOrRepairedAndImportsOnlyFromIsolatedDirectory() async {
+        // Arrange
+        let orgC = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        let cookieC = "sessionKey=fake-session-c"
+        let cookieARenewed = "sessionKey=fake-session-a2"
+        let allRoutes = routes(cookieA, orgA, email: "fake-a@example.invalid")
+            .merging(routes(cookieB, orgB, email: "fake-b@example.invalid")) { $1 }
+            .merging(routes(cookieC, orgC, email: "fake-c@example.invalid")) { $1 }
+            .merging(routes(cookieARenewed, orgA, email: "fake-a@example.invalid")) { $1 }
+        let scripted = transport(allRoutes)
+        let cookies = ScriptedSiteCookieStore([session("a"), session("c")], supportsIsolatedSignIn: true)
+        let secrets = CountingSecretStore()
+        let defaults = isolatedDefaults()
+        let clock = ManualClock()
+        let accounts = ClaudeConsoleAccounts(defaults: defaults, secrets: secrets, cookies: cookies, transport: scripted,
+                                             userAgent: "MyUsage/9.9.9", clock: { clock.now })
+        let isolatedDir = URL(fileURLWithPath: "/tmp/myusage-isolated-accounts-test", isDirectory: true)
+
+        // Act 1: Initial connect adds A & C (launchIsolatedSignIn == false). Remove C so C stays in main Chrome as removed.
+        let initial = await accounts.connect(now: clock.now)
+        _ = await accounts.remove(orgC)
+
+        // Act 2: Press Add Account while A is healthy and C was removed -> renews A, does not re-add C when isolated
+        // sign-in is supported, wait: connect(now:) returns C if C is in main Chrome unless only A is in main Chrome.
+        cookies.hold([session("a")])
+        let secondPress = await accounts.connect(now: clock.now)
+
+        // Act 3: Put removed C back into main Chrome AND put new B into isolatedDir; connectIsolated must read ONLY
+        // isolatedDir (adding B, leaving A healthy, and NOT reviving removed C from main Chrome).
+        cookies.hold([session("a"), session("c")])
+        cookies.holdIsolated([session("b")], in: isolatedDir)
+        let isolatedImport = await accounts.connectIsolated(in: isolatedDir, now: clock.now)
+
+        // Act 4: Expire A's stored cookie, put fresh a2 in main Chrome, and press Add Account -> repairs A in place
+        // without launching an isolated sign-in window.
+        var expiredARoutes = allRoutes
+        expiredARoutes["\(cookieA) /api/organizations/\(orgA)/prepaid/credits"] = endedSession()
+        expiredARoutes["\(cookieA) /api/organizations"] = endedSession()
+        let frozenExpiredRoutes = expiredARoutes
+        scripted.answer { request in
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+            return frozenExpiredRoutes["\(cookie) \(request.url?.path ?? "")"] ?? HTTPReply(status: 404)
+        }
+        _ = await accounts.refresh(.refresh, now: clock.now)
+        cookies.hold([session("a2")])
+        let repairPress = await accounts.connect(now: clock.now)
+
+        // Assert
+        XCTAssertFalse(initial.launchIsolatedSignIn)
+        XCTAssertTrue(secondPress.launchIsolatedSignIn)
+        XCTAssertEqual(secondPress.result, .renewed(count: 1, unchecked: 0))
+        XCTAssertEqual(isolatedImport.result, .added(count: 1, overLimit: 0, unchecked: 0))
+        XCTAssertEqual(isolatedImport.snapshot.cards.map(\.id), [orgA, orgB])
+        XCTAssertEqual(isolatedImport.snapshot.problems, [:])
+        XCTAssertEqual(cookies.isolatedReads.map(\.1), [false])
+        XCTAssertFalse(repairPress.launchIsolatedSignIn)
+        XCTAssertEqual(repairPress.snapshot.problems, [:])
     }
 }
 
