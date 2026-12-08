@@ -111,12 +111,21 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
         let emptyUnavailable = Data("""
         {"type":"status","phase":"usage","includedReviews":{"state":"unavailable","reason":"not_git_repository"}}
         """.utf8)
+        let nullErrorField = Data("""
+        {"type":"status","phase":"usage","error":null,
+         "billingPeriod":{"state":"available","reviewsCount":5,"spendCents":0}}
+        """.utf8)
         let malformed = Data("not json at all".utf8)
 
         // Act & Assert
         XCTAssertEqual(CodeRabbitCLIUsage.parse(errorFrame), .signInEnded)
         XCTAssertEqual(CodeRabbitCLIUsage.parse(unauthField), .signInEnded)
         XCTAssertEqual(CodeRabbitCLIUsage.parse(emptyUnavailable), .invalidFormat)
+        if case .reading(let parsedWithNullError) = CodeRabbitCLIUsage.parse(nullErrorField) {
+            XCTAssertEqual(parsedWithNullError.billing?.reviewsCount, 5)
+        } else {
+            XCTFail("Expected reading when error field is null")
+        }
         XCTAssertEqual(CodeRabbitCLIUsage.parse(malformed), .invalidFormat)
     }
 
@@ -145,12 +154,19 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
             let index = git.appendingPathComponent("index")
             try Data("idx".utf8).write(to: index)
             try fm.setAttributes([.modificationDate: now.addingTimeInterval(-ageSeconds)], ofItemAtPath: index.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-ageSeconds)], ofItemAtPath: repo.path)
             return repo
         }
 
-        let newestOrg = try makeRepo("org-newest", url: "git@github.com:LastStance/web-app.git", ageSeconds: 10)
-        _ = try makeRepo("org-second", url: "https://github.com/laststance/api-service.git", ageSeconds: 20)
-        let personalRepo = try makeRepo("personal", url: "https://github.com/fake-owner/my-tool", ageSeconds: 30)
+        // Populate 70 alphabetically-earlier stale non-repo folders so sorting before prefix(64) is exercised.
+        for idx in 0..<70 {
+            let filler = sandbox.appendingPathComponent(String(format: "aaa-stale-%03d", idx), isDirectory: true)
+            try fm.createDirectory(at: filler, withIntermediateDirectories: true)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-86_400)], ofItemAtPath: filler.path)
+        }
+        let newestOrg = try makeRepo("zzz-org-newest", url: "git@github.com:LastStance/web-app.git", ageSeconds: 10)
+        _ = try makeRepo("zzz-org-second", url: "https://github.com/laststance/api-service.git", ageSeconds: 20)
+        let personalRepo = try makeRepo("zzz-personal", url: "https://github.com/fake-owner/my-tool", ageSeconds: 30)
         _ = try makeRepo("third-older", url: "git@github.com:third-org/legacy.git", ageSeconds: 90)
         try fm.createDirectory(at: sandbox.appendingPathComponent("not-a-repo"), withIntermediateDirectories: true)
 
@@ -187,7 +203,7 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
         let pidFile = sandbox.appendingPathComponent("hung.pid")
         let hungScript = try writeScript("coderabbit-hung", mode: 0o755, body: """
         echo $$ > "\(pidFile.path)"
-        sleep 30
+        exec sleep 30
         """)
 
         // Act
@@ -238,9 +254,14 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
          "includedReviews":{"state":"available","repository":"fake-user/oss","limit":3,"remaining":3,"rollingWindowMs":3600000},
          "billingPeriod":{"state":"available","usageBillingStatus":"active","user":"fake-user","reviewsCount":120,"spendCents":0,"resetsAt":"2026-12-20T00:00:00Z"}}
         """.utf8)
+        let outsideFallbackOutput = Data("""
+        {"type":"status","phase":"usage","organization":"laststance",
+         "includedReviews":{"state":"unavailable","reason":"not_git_repository"},
+         "billingPeriod":{"state":"available","usageBillingStatus":"active","user":"fake-user","reviewsCount":120,"spendCents":0,"resetsAt":"2026-12-20T00:00:00Z"}}
+        """.utf8)
         let runner = ScriptedCLIRunner(
             checkouts: [dirOrg, dirPersonal],
-            replies: [dirOrg: .success(orgOutput), dirPersonal: .success(personalOutput)]
+            replies: [dirOrg: .success(orgOutput), dirPersonal: .success(personalOutput), nil: .success(outsideFallbackOutput)]
         )
         let session = CodeRabbitCLISession(defaults: defaults, cli: runner)
 
@@ -248,11 +269,15 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
         let connected = await session.connect(now: now)
         let relaunchedSnapshot = await CodeRabbitCLISession(defaults: defaults, cli: runner).snapshot()
 
-        // Act 2: Refresh fails with expired auth -> preserves stored card and attaches .signInEnded problem.
+        // Act 2: Repo-specific failure on primary checkout falls back to outside-repo global CLI reading + healthy secondary repo.
         runner.setReply(.failure(.signInExpired), for: dirOrg)
+        let repoScopedFailureRefresh = await session.refresh(.refresh, now: now)
+
+        // Act 3: Real session expiry (outside-repo query ALSO fails with .signInExpired) attaches .signInEnded problem.
+        runner.setReply(.failure(.signInExpired), for: nil)
         let expiredRefresh = await session.refresh(.refresh, now: now)
 
-        // Act 3: Disconnect clears connection and stored card.
+        // Act 4: Disconnect clears connection and stored card.
         let removed = await session.remove("coderabbit_cli")
 
         // Assert
@@ -264,6 +289,12 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
         }
         XCTAssertEqual(labels, ["Included (laststance/app)", "Included (fake-user/oss)"])
         XCTAssertEqual(relaunchedSnapshot, connected.snapshot)
+        XCTAssertEqual(repoScopedFailureRefresh.snapshot.problems, [:])
+        let fallbackLabels = repoScopedFailureRefresh.snapshot.cards[0].lines.compactMap { line -> String? in
+            if case .meter(let label, _, _, _, _, _) = line { return label }
+            return nil
+        }
+        XCTAssertEqual(fallbackLabels, ["Included (fake-user/oss)"])
         XCTAssertEqual(expiredRefresh.snapshot.cards.count, 1)
         XCTAssertEqual(expiredRefresh.snapshot.problems["coderabbit_cli"], .signInEnded)
         XCTAssertEqual(removed.snapshot, ProviderSnapshot())
@@ -273,14 +304,14 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
 private final class ScriptedCLIRunner: CodeRabbitCLIRunner, @unchecked Sendable {
     private let lock = NSLock()
     private let directories: [URL]
-    private var replies: [URL: Result<Data, CodeRabbitCLIError>]
+    private var replies: [URL?: Result<Data, CodeRabbitCLIError>]
 
-    init(checkouts: [URL], replies: [URL: Result<Data, CodeRabbitCLIError>]) {
+    init(checkouts: [URL], replies: [URL?: Result<Data, CodeRabbitCLIError>]) {
         self.directories = checkouts
         self.replies = replies
     }
 
-    func setReply(_ reply: Result<Data, CodeRabbitCLIError>, for directory: URL) {
+    func setReply(_ reply: Result<Data, CodeRabbitCLIError>, for directory: URL?) {
         lock.withLock { replies[directory] = reply }
     }
 
@@ -288,10 +319,7 @@ private final class ScriptedCLIRunner: CodeRabbitCLIRunner, @unchecked Sendable 
 
     func usage(in directory: URL?) async throws -> Data {
         let result = lock.withLock { () -> Result<Data, CodeRabbitCLIError> in
-            guard let directory, let configured = replies[directory] else {
-                return .failure(.cliMissing)
-            }
-            return configured
+            replies[directory] ?? .failure(.cliMissing)
         }
         return try result.get()
     }

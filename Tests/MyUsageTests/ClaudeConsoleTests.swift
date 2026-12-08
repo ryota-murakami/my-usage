@@ -337,36 +337,45 @@ final class ClaudeConsoleTests: XCTestCase {
         ])
     }
 
-    // Value: protects=past_credits filtering drops expired, purchased, >35-day stale, and duplicate grants, orders
-    //   newest ended_at first so the current plan badge wins, and counts only live grants toward the 1-cent rounding
-    //   tolerance on Balance; fails_when=old expired grants reappear or zero-balance past grants swallow a real small
-    //   prepaid balance; why_new=Codex Outside Voice findings on past_credits (#69); seam=none; no_claim=live Console
+    // Value: protects=past_credits filtering drops missing ended_at, expired cycle (expires_at <= now), status expired,
+    //   purchased, >35-day stale, and older-cycle used_up grants, suppresses past_credits whenever promo_tranches already
+    //   holds an active promotional grant, and counts only live grants toward Balance rounding tolerance;
+    //   fails_when=old cycles duplicate active grants or missing ended_at fails open; why_new=review findings (#69);
+    //   seam=none; no_claim=live Console
     func testPastCreditsFiltersStaleExpiredPurchasedDuplicatesAndPreservesLiveBalanceTolerance() throws {
         // Arrange
         let referenceNow = try XCTUnwrap(Quota.timestamp("2026-12-08T12:00:00Z"))
-        let filterBody = Data("""
+        let noActivePromoBody = Data("""
         {
-          "amount": 104,
+          "amount": 100,
           "currency": "USD",
-          "promo_tranches": [
+          "promo_tranches": [],
+          "tranches": [
             {
-              "id": "live_promo",
-              "name": "API credit",
+              "id": "live_purchased",
+              "name": "Purchased credit",
               "granted_amount_minor_units": 100,
               "remaining_amount_minor_units": 100,
-              "expires_at": "2026-12-31T00:00:00Z"
+              "expires_at": "2027-12-31T00:00:00Z"
             }
           ],
-          "tranches": [],
           "past_credits": {
             "credits": [
               {
-                "id": "live_promo",
-                "name": "API credit (Duplicate)",
+                "id": "missing_ended_at",
+                "name": "API credit (Enterprise)",
                 "status": "used_up",
                 "purchased": false,
-                "granted_amount_minor_units": 5000,
-                "ended_at": "2026-12-07T00:00:00Z"
+                "granted_amount_minor_units": 50000
+              },
+              {
+                "id": "expired_cycle_window",
+                "name": "API credit (Max)",
+                "status": "used_up",
+                "purchased": false,
+                "granted_amount_minor_units": 10000,
+                "ended_at": "2026-12-07T00:00:00Z",
+                "expires_at": "2026-12-08T00:00:00Z"
               },
               {
                 "id": "expired_old",
@@ -406,7 +415,37 @@ final class ClaudeConsoleTests: XCTestCase {
                 "status": "used_up",
                 "purchased": false,
                 "granted_amount_minor_units": 20000,
-                "ended_at": "2026-12-05T00:00:00Z"
+                "ended_at": "2026-12-05T00:00:00Z",
+                "expires_at": "2026-12-25T00:00:00Z"
+              }
+            ]
+          }
+        }
+        """.utf8)
+
+        let activePromoCycleBody = Data("""
+        {
+          "amount": 20004,
+          "currency": "USD",
+          "promo_tranches": [
+            {
+              "id": "new_cycle_ultra",
+              "name": "API credit (Ultra)",
+              "granted_amount_minor_units": 20000,
+              "remaining_amount_minor_units": 20000,
+              "expires_at": "2027-01-08T00:00:00Z"
+            }
+          ],
+          "tranches": [],
+          "past_credits": {
+            "credits": [
+              {
+                "id": "last_cycle_ultra",
+                "name": "API credit (Ultra)",
+                "status": "used_up",
+                "purchased": false,
+                "granted_amount_minor_units": 20000,
+                "ended_at": "2026-12-01T00:00:00Z"
               }
             ]
           }
@@ -414,16 +453,18 @@ final class ClaudeConsoleTests: XCTestCase {
         """.utf8)
 
         // Act
-        let decoded = try ClaudeConsole.credits(from: filterBody, now: referenceNow)
-        let card = ClaudeConsole.card(id: "fake-org", title: "fake-owner@example.invalid", credits: decoded, now: referenceNow)
+        let noActiveDecoded = try ClaudeConsole.credits(from: noActivePromoBody, now: referenceNow)
+        let noActiveCard = ClaudeConsole.card(id: "fake-org", title: "fake-owner@example.invalid",
+                                              credits: noActiveDecoded, now: referenceNow)
+        let activeCycleDecoded = try ClaudeConsole.credits(from: activePromoCycleBody, now: referenceNow)
+        let activeCycleCard = ClaudeConsole.card(id: "fake-org", title: "fake-owner@example.invalid",
+                                                 credits: activeCycleDecoded, now: referenceNow)
 
-        // Assert: 104 - 100 = 4 cents exceeds 1 live grant's rounding tolerance, so non-promotional Balance is $0.04
-        // (not $0.00); between the two used-up grants, newer Ultra wins when live_promo has no plan suffix.
-        XCTAssertEqual(decoded.grants.map(\.name), ["API credit", "API credit (Ultra)", "API credit (Pro)"])
-        XCTAssertEqual(card.lines.last, .amount(label: "Balance", value: "$0.04"))
-        let onlyUsedUp = ClaudeConsole.Credits(amount: 0, currency: "USD", exponent: 2,
-                                               grants: Array(decoded.grants.dropFirst()))
-        XCTAssertEqual(ClaudeConsole.card(id: "fake-org", title: "fake-owner@example.invalid",
-                                          credits: onlyUsedUp, now: referenceNow).badge, "Ultra")
+        // Assert
+        XCTAssertEqual(noActiveDecoded.grants.map(\.name), ["Purchased credit", "API credit (Ultra)"])
+        XCTAssertEqual(noActiveCard.badge, "Ultra")
+        XCTAssertEqual(noActiveCard.lines.last, .amount(label: "Balance", value: "$1.00"))
+        XCTAssertEqual(activeCycleDecoded.grants.map(\.name), ["API credit (Ultra)"])
+        XCTAssertEqual(activeCycleCard.lines.last, .amount(label: "Balance", value: "$0.04"))
     }
 }

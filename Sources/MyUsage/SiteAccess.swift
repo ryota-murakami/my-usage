@@ -238,8 +238,8 @@ struct EmptySiteCookieStore: SiteCookieStore {
 /// Safe Storage key is asked for, and the cleanup of copies an interrupted read left behind are the reader's. This
 /// type chooses, per profile, the cookies a request to the site would carry.
 struct ChromeSiteCookieStore: SiteCookieStore {
-    /// Reads Chrome's store. Tests pass one over a fake Chrome in a temporary folder and a fake Keychain.
-    var reader = ChromeCookieReader(extraDataFolders: { IsolatedChromeSignIn.existingDirectories() })
+    /// Reads Chrome's main store. Isolated sign-in windows are read only through ``sessions(in:host:required:only:interactive:now:)``.
+    var reader = ChromeCookieReader()
     var supportsIsolatedSignIn = true
 
     func sessions(host: String, required: String?, only: Set<String>?,

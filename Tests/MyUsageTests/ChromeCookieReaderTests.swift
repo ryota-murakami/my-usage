@@ -581,11 +581,17 @@ final class ChromeCookieReaderTests: XCTestCase {
         let keychain = mainChrome.keychain
         let reader = ChromeCookieReader(
             homes: [mainChrome.home],
-            extraDataFolders: { [isolatedDataDir] },
             temporaryDirectory: mainChrome.copies,
             keychain: { keychain.answer(allowInteraction: $0) }
         )
         let store = ChromeSiteCookieStore(reader: reader)
+        let blockedHome = root.appendingPathComponent("blocked-home", isDirectory: true)
+        let blockedStore = ChromeSiteCookieStore(reader: ChromeCookieReader(
+            homes: [blockedHome],
+            temporaryDirectory: mainChrome.copies,
+            keychain: { keychain.answer(allowInteraction: $0) },
+            access: { .blocked }
+        ))
 
         // Act
         let liveLockedBefore = IsolatedChromeSignIn.isLocked(liveDir)
@@ -598,20 +604,29 @@ final class ChromeCookieReaderTests: XCTestCase {
             in: isolatedDataDir, host: "platform.claude.com", required: "sessionKey",
             only: ["sessionKey"], interactive: false, now: now
         )
-        let combinedSessions = try await store.sessions(
+        let unscopedSessions = try await store.sessions(
             host: "platform.claude.com", required: "sessionKey",
             only: ["sessionKey"], interactive: false, now: now
         )
+        var blockedError: Error?
+        do {
+            _ = try await blockedStore.sessions(
+                host: "platform.claude.com", required: "sessionKey",
+                only: ["sessionKey"], interactive: false, now: now
+            )
+        } catch {
+            blockedError = error
+        }
         let isolatedStamp = store.stamp(in: isolatedDataDir)
 
-        // Assert
+        // Assert: unscoped reads ignore isolated sign-in directories (no resurrection, no masking of TCC blocks).
         XCTAssertEqual(livePermissions, 0o700)
         XCTAssertTrue(liveLockedBefore)
         XCTAssertFalse(deadLockedBefore)
         XCTAssertEqual(remainingDirs, [liveDir.lastPathComponent, youngUnlockedDir.lastPathComponent])
         XCTAssertEqual(scopedSessions.flatMap(\.cookies).map(\.value), ["fake-isolated-session"])
-        XCTAssertEqual(Set(combinedSessions.flatMap(\.cookies).map(\.value)),
-                       ["fake-main-session", "fake-isolated-session"])
+        XCTAssertEqual(unscopedSessions.flatMap(\.cookies).map(\.value), ["fake-main-session"])
+        XCTAssertEqual(blockedError as? ChromeStoreError, .dataBlocked)
         XCTAssertNotNil(isolatedStamp)
     }
 

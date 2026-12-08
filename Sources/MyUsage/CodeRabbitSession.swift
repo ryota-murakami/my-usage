@@ -662,11 +662,13 @@ actor CodeRabbitSession: UsageSession {
                 // non-default organization base band (0-*) is picked up instead of hiding the Refill rate.
                 if reading.refill.isNoActivity, pass.deadline.timeIntervalSince(now()) > 1 {
                     let prior = credential
+                    let savedRetryAfter = retryAfter
                     let lookback = await call({
                         CodeRabbitUsage.historyRequest(cookie: $0, userAgent: agent, userName: user.userName,
                                                        organizationID: user.organizationID, timeZoneID: zone,
                                                        windowDays: CodeRabbitUsage.idleLookupWindowDays)
                     }, credential: &credential, deadline: pass.deadline)
+                    retryAfter = savedRetryAfter
                     if credential != prior, let failure = store(credential, pass: &pass) { return .finished(failure) }
                     if case .body(let body30) = lookback, let band = CodeRabbitUsage.idleBand(from: body30) {
                         reading = reading.withIdleBand(band)

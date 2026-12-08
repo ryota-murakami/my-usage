@@ -135,7 +135,7 @@ import SwiftUI
             // Run filesystem cleanup off the main actor so startup stays responsive even on slow volumes.
             Task.detached(priority: .utility) {
                 AntigravityQuota.recoverInterruptedSignIns(defaults: defaults, cli: antigravityCLI)
-                IsolatedChromeSignIn.pruneStaleDirectories()
+                IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 0)
             }
         }
         let antigravity = ProviderModel(
@@ -246,6 +246,9 @@ import SwiftUI
     func applicationWillTerminate(_ notification: Notification) {
         AntigravityCLI.stopAll()
         CodeRabbitCLI.stopAll()
+        if CodeRabbitSession.stores(forBundleIdentifier: Bundle.main.bundleIdentifier) == .installed {
+            IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 0)
+        }
         model.willClose()
         model.didClose()
     }

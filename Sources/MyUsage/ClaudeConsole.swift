@@ -208,12 +208,13 @@ enum ClaudeConsole {
                                     promotional: promotional))
             }
         }
-        // Parse `past_credits.credits` for promotional grants (`API credit (Ultra)`) that hit $0 in the current
-        // ~monthly billing cycle (within 35 days of `now`) and moved out of `promo_tranches` after a card top-up.
+        // Parse `past_credits.credits` for the current billing cycle's promotional grant (`API credit (Ultra)`) when no
+        // active promotional tranche remains in `promo_tranches` (as happens after exhausting it and topping up by card).
         if let pastField = object["past_credits"], !(pastField is NSNull) {
             guard let pastObject = pastField as? [String: Any] else { throw FormatError(rule: .consoleTranches) }
             if let listField = pastObject["credits"], !(listField is NSNull) {
                 guard let list = listField as? [Any] else { throw FormatError(rule: .consoleTranches) }
+                let hasActivePromotionalGrant = grants.contains(where: \.promotional)
                 let recentCutoff = now.addingTimeInterval(-35 * 86_400)
                 var pastGrants: [Grant] = []
                 for entry in list {
@@ -225,15 +226,20 @@ enum ClaudeConsole {
                         throw FormatError(rule: .consoleGrantAmount)
                     }
                     if let own = text(item["currency"]), own.uppercased() != currency { continue }
-                    guard granted > 0 else { continue }
-                    let endedAt = text(item["ended_at"]).flatMap(Quota.timestamp)
-                    if let endedAt, endedAt < recentCutoff { continue }
+                    guard granted > 0, !hasActivePromotionalGrant else { continue }
+                    let ends = [item["shown_expires_at"], item["expires_at"]]
+                        .compactMap { text($0) }.compactMap { Quota.timestamp($0) }.first
+                    if let ends, ends <= now { continue }
+                    guard let endedAt = text(item["ended_at"]).flatMap(Quota.timestamp),
+                          endedAt >= recentCutoff else { continue }
                     pastGrants.append(Grant(name: text(item["name"]) ?? "API credit",
                                             granted: granted, remaining: 0, ends: nil,
                                             promotional: true, endedAt: endedAt))
                 }
                 pastGrants.sort { ($0.endedAt ?? .distantPast) > ($1.endedAt ?? .distantPast) }
-                grants.append(contentsOf: pastGrants)
+                if let latestPromotionalGrant = pastGrants.first {
+                    grants.append(latestPromotionalGrant)
+                }
             }
         }
         // The card adds up what is left of the grants. Each term is below the bound and the total is checked after
@@ -473,11 +479,11 @@ actor ClaudeConsoleAccounts: QuotaSource {
     private func importSessions(_ sessions: [SiteCookieSession], fromIsolatedWindow: Bool, now: Date) async -> ProviderOutcome {
         guard !sessions.isEmpty else {
             var outcome = ended(.noSignIn)
-            outcome.launchIsolatedSignIn = cookies.supportsIsolatedSignIn && !fromIsolatedWindow
+            outcome.launchIsolatedSignIn = cookies.supportsIsolatedSignIn && !fromIsolatedWindow && !list().isEmpty
             return outcome
         }
         let removed = removedSinceLastPress
-        if !cookies.supportsIsolatedSignIn || fromIsolatedWindow {
+        if !fromIsolatedWindow {
             removedSinceLastPress = []
         }
 
@@ -627,13 +633,13 @@ actor ClaudeConsoleAccounts: QuotaSource {
             }
             if sessionUnchecked { unchecked += 1 }
         }
-        // When isolated sign-in is enabled and main Chrome holds only an account the owner just removed (plus no new or
-        // repaired account), keep that freed slot open and launch the isolated Chrome sign-in window instead of
-        // immediately re-importing the removed account from main Chrome.
-        let skipReturningForIsolatedLaunch = cookies.supportsIsolatedSignIn && !fromIsolatedWindow
-            && added == 0 && repaired == 0 && !returning.isEmpty
+        // When isolated sign-in is enabled, at least one account remains stored, and main Chrome holds only an account
+        // the owner just removed (with no new or repaired account and no blocking failure), keep that freed slot open
+        // and launch the isolated Chrome sign-in window instead of immediately re-importing the removed account.
+        let skipReturningForIsolatedLaunch = cookies.supportsIsolatedSignIn && !fromIsolatedWindow && !list().isEmpty
+            && added == 0 && repaired == 0 && overLimit == 0 && firstProblem == nil && unchecked == 0
+            && !returning.isEmpty
         if !skipReturningForIsolatedLaunch {
-            removedSinceLastPress = []
             for entry in returning {
                 if let code = keep(entry.organization, latest[entry.signIn], entry.reading, email: entry.email) {
                     return ended(.unexpected(code: code))
@@ -667,7 +673,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
             // completed login (including `.renewed` on an already-connected org or `.noReadableOrganization`) settles.
             shouldLaunchIsolated = (result == .noSignIn || result == .signInEnded) && !rejectedLate
         } else {
-            shouldLaunchIsolated = cookies.supportsIsolatedSignIn
+            shouldLaunchIsolated = cookies.supportsIsolatedSignIn && !list().isEmpty
                 && added == 0 && repaired == 0 && overLimit == 0 && firstProblem == nil && unchecked == 0
         }
         if events.isEmpty {

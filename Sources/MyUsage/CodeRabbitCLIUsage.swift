@@ -116,8 +116,13 @@ struct CodeRabbitCLI: CodeRabbitCLIRunner {
                 at: root, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
                 options: [.skipsHiddenFiles]
             ) else { continue }
-            for entry in entries.prefix(maxEntriesPerRoot) {
-                guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            let recentDirectories = entries.prefix(512).compactMap { entry -> (url: URL, modified: Date)? in
+                guard let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey]),
+                      values.isDirectory == true else { return nil }
+                return (entry, values.contentModificationDate ?? .distantPast)
+            }.sorted { $0.modified > $1.modified }
+            for item in recentDirectories.prefix(maxEntriesPerRoot) {
+                let entry = item.url
                 let gitURL = entry.appendingPathComponent(".git")
                 guard (try? fm.attributesOfItem(atPath: gitURL.path)) != nil else { continue }
                 let configURL = gitURL.appendingPathComponent("config")
@@ -125,7 +130,7 @@ struct CodeRabbitCLI: CodeRabbitCLIRunner {
                 let indexURL = gitURL.appendingPathComponent("index")
                 let modified = (try? fm.attributesOfItem(atPath: indexURL.path)[.modificationDate] as? Date)
                     ?? (try? fm.attributesOfItem(atPath: gitURL.path)[.modificationDate] as? Date)
-                    ?? .distantPast
+                    ?? item.modified
                 candidates.append((entry, owner.lowercased(), modified))
             }
         }
@@ -360,7 +365,7 @@ enum CodeRabbitCLIUsage {
 
     private static func evaluateTopLevelObject(_ object: [String: Any], rawData: Data) -> ParseOutcome? {
         let type = ClaudeConsole.text(object["type"])
-        if type == "error" || object["error"] != nil {
+        if type == "error" || (object["error"] != nil && !(object["error"] is NSNull)) {
             return indicatesAuthFailure(stdout: rawData, stderr: Data()) ? .signInEnded : .invalidFormat
         }
         guard type == "status", ClaudeConsole.text(object["phase"]) == "usage" else { return nil }
@@ -661,27 +666,61 @@ actor CodeRabbitCLISession: QuotaSource {
 
     private func queryCLI(now: Date) async -> QueryResult {
         let directories = cli.checkouts()
+        let firstDirectory = directories.first
+        let primaryAttempt = await runSingleQuery(in: firstDirectory)
+        switch primaryAttempt {
+        case .cancelled:
+            return .cancelled
+        case .reading(var reading):
+            if directories.count >= 2 {
+                guard await mergeSecondaryIncluded(from: directories[1], into: &reading) else { return .cancelled }
+            }
+            return .card(CodeRabbitCLIUsage.card(from: reading, now: now))
+        case .problem(let primaryProblem):
+            // If querying inside a discovered git checkout failed for repository-specific reasons (e.g. unauthorized
+            // remote or broken `.git`), verify global CLI usage outside any repository before reporting a session error.
+            let blocksFallback: Bool
+            switch primaryProblem {
+            case .unavailable(status: CodeRabbitCLIUsage.cliMissing), .offline:
+                blocksFallback = true
+            default:
+                blocksFallback = firstDirectory == nil
+            }
+            guard !blocksFallback else { return .problem(primaryProblem) }
+            switch await runSingleQuery(in: nil) {
+            case .cancelled:
+                return .cancelled
+            case .reading(var fallbackReading):
+                if directories.count >= 2 {
+                    guard await mergeSecondaryIncluded(from: directories[1], into: &fallbackReading) else {
+                        return .cancelled
+                    }
+                }
+                return .card(CodeRabbitCLIUsage.card(from: fallbackReading, now: now))
+            case .problem(let fallbackProblem):
+                return .problem(fallbackProblem)
+            }
+        }
+    }
+
+    private enum SingleQueryOutcome {
+        case reading(CodeRabbitCLIUsage.Reading)
+        case problem(QuotaProblem)
+        case cancelled
+    }
+
+    private func runSingleQuery(in directory: URL?) async -> SingleQueryOutcome {
+        if Task.isCancelled { return .cancelled }
         do {
-            let primaryData = try await cli.usage(in: directories.first)
-            switch CodeRabbitCLIUsage.parse(primaryData) {
+            let data = try await cli.usage(in: directory)
+            if Task.isCancelled { return .cancelled }
+            switch CodeRabbitCLIUsage.parse(data) {
             case .signInEnded:
                 return .problem(.signInEnded)
             case .invalidFormat:
                 return .problem(.formatChanged(rule: ProviderRule.codeRabbitCLIResponse.rawValue))
-            case .reading(var reading):
-                // Best-effort second query when another distinct-owner git checkout exists so both organization and
-                // personal/OSS repository CLI allowances appear side by side.
-                if directories.count >= 2,
-                   let secondaryData = try? await cli.usage(in: directories[1]),
-                   case .reading(let secondReading) = CodeRabbitCLIUsage.parse(secondaryData) {
-                    let seenRepos = Set(reading.included.compactMap { $0.repository?.lowercased() })
-                    for extra in secondReading.included {
-                        if let repo = extra.repository?.lowercased(), seenRepos.contains(repo) { continue }
-                        if extra.repository == nil, !reading.included.isEmpty { continue }
-                        reading.included.append(extra)
-                    }
-                }
-                return .card(CodeRabbitCLIUsage.card(from: reading, now: now))
+            case .reading(let reading):
+                return .reading(reading)
             }
         } catch let error as CodeRabbitCLIError {
             switch error {
@@ -700,6 +739,23 @@ actor CodeRabbitCLISession: QuotaSource {
             if Task.isCancelled { return .cancelled }
             return .problem(.unavailable(status: CodeRabbitCLIUsage.cliFailed))
         }
+    }
+
+    /// Best-effort second query when another distinct-owner git checkout exists so both organization and
+    /// personal/OSS repository CLI allowances appear side by side; returns `false` only when cancelled.
+    private func mergeSecondaryIncluded(from directory: URL, into reading: inout CodeRabbitCLIUsage.Reading) async -> Bool {
+        if Task.isCancelled { return false }
+        if let secondaryData = try? await cli.usage(in: directory),
+           !Task.isCancelled,
+           case .reading(let secondReading) = CodeRabbitCLIUsage.parse(secondaryData) {
+            let seenRepos = Set(reading.included.compactMap { $0.repository?.lowercased() })
+            for extra in secondReading.included {
+                if let repo = extra.repository?.lowercased(), seenRepos.contains(repo) { continue }
+                if extra.repository == nil, !reading.included.isEmpty { continue }
+                reading.included.append(extra)
+            }
+        }
+        return !Task.isCancelled
     }
 
     private func loadReading() -> StoredReading {

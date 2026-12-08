@@ -991,14 +991,13 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         let initial = await accounts.connect(now: clock.now)
         _ = await accounts.remove(orgC)
 
-        // Act 2: Press Add Account while A is healthy and C was removed -> renews A, does not re-add C when isolated
-        // sign-in is supported, wait: connect(now:) returns C if C is in main Chrome unless only A is in main Chrome.
-        cookies.hold([session("a")])
+        // Act 2: While orgA stays connected and removed orgC is STILL in main Chrome, pressing Add Account keeps orgC's
+        // freed slot open and requests an isolated Chrome sign-in window instead of immediately re-importing orgC.
+        cookies.hold([session("a"), session("c")])
         let secondPress = await accounts.connect(now: clock.now)
 
-        // Act 3: Put removed C back into main Chrome AND put new B into isolatedDir; connectIsolated must read ONLY
+        // Act 3: Put removed C in main Chrome AND put new B into isolatedDir; connectIsolated must read ONLY
         // isolatedDir (adding B, leaving A healthy, and NOT reviving removed C from main Chrome).
-        cookies.hold([session("a"), session("c")])
         cookies.holdIsolated([session("b")], in: isolatedDir)
         let isolatedImport = await accounts.connectIsolated(in: isolatedDir, now: clock.now)
 
@@ -1016,9 +1015,16 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         cookies.hold([session("a2")])
         let repairPress = await accounts.connect(now: clock.now)
 
+        // Act 5: Remove every stored account individually so 0 accounts remain and removedSinceLastPress contains orgA,
+        // then press Add Account -> restores orgA directly from main Chrome (launchIsolatedSignIn == false).
+        _ = await accounts.remove(orgA)
+        _ = await accounts.remove(orgB)
+        let restoreFromEmpty = await accounts.connect(now: clock.now)
+
         // Assert
         XCTAssertFalse(initial.launchIsolatedSignIn)
         XCTAssertTrue(secondPress.launchIsolatedSignIn)
+        XCTAssertEqual(secondPress.snapshot.cards.map(\.id), [orgA])
         XCTAssertEqual(secondPress.result, .renewed(count: 1, unchecked: 0))
         XCTAssertEqual(isolatedImport.result, .added(count: 1, overLimit: 0, unchecked: 0))
         XCTAssertEqual(isolatedImport.snapshot.cards.map(\.id), [orgA, orgB])
@@ -1026,6 +1032,8 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(cookies.isolatedReads.map(\.1), [false])
         XCTAssertFalse(repairPress.launchIsolatedSignIn)
         XCTAssertEqual(repairPress.snapshot.problems, [:])
+        XCTAssertFalse(restoreFromEmpty.launchIsolatedSignIn)
+        XCTAssertEqual(restoreFromEmpty.snapshot.cards.map(\.id), [orgA])
     }
 }
 

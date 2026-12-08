@@ -328,6 +328,8 @@ enum ProviderOffer: Equatable {
 
     private var task: Task<Void, Never>?
     private var press: Task<Void, Never>?
+    private var pressGeneration = 0
+    private var activeWatchPress = false
     /// Active removal task so a subsequent connect or refresh waits for Disconnect to finish first.
     private var removal: Task<Void, Never>?
     private var removalGeneration = 0
@@ -358,11 +360,17 @@ enum ProviderOffer: Equatable {
     init(source: QuotaSource, text: ProviderText,
          now: @escaping () -> Date = Date.init,
          openInChrome: @escaping (URL) async -> ChromeOpening = UsageModel.openInChrome,
-         prepareIsolatedDirectory: @escaping () throws -> URL = { try IsolatedChromeSignIn.createDirectory() },
+         prepareIsolatedDirectory: @escaping () throws -> URL = {
+             IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 0)
+             return try IsolatedChromeSignIn.createDirectory()
+         },
          openIsolatedInChrome: @escaping (URL, URL) async -> ChromeOpening = { url, dir in
              await IsolatedChromeSignIn.open(url, userDataDirectory: dir)
          },
-         cleanupIsolatedDirectory: @escaping (URL) -> Void = { IsolatedChromeSignIn.removeDirectoryIfUnlocked($0) },
+         cleanupIsolatedDirectory: @escaping (URL) -> Void = { dir in
+             IsolatedChromeSignIn.removeDirectoryIfUnlocked(dir)
+             IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 0)
+         },
          openSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
          openBrowserURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
          copyToPasteboard: @escaping (String) -> Void = { text in
@@ -464,7 +472,7 @@ enum ProviderOffer: Equatable {
     ///
     /// - Returns: The press. Await it to observe when its result was applied.
     @discardableResult func connect() -> Task<Void, Never> {
-        if let press { return press }
+        if let press, !activeWatchPress || waitingForSignIn { return press }
         // A watch from a press that found no sign-in is already reading Chrome for this provider, so a re-press
         // joins it rather than starting a second read.
         if let signInWatch { return signInWatch }
@@ -697,16 +705,26 @@ enum ProviderOffer: Equatable {
     private func startPress(forWatch: Bool) -> Task<Void, Never> {
         let running = task
         let pendingRemoval = removal
+        let priorPress = press
+        pressGeneration += 1
+        let token = pressGeneration
+        activeWatchPress = forWatch
         // The click shows at once: a press that waits for a running read would otherwise look like no press.
         pressing = true
         busy = true
-        pressWaits = running != nil || pendingRemoval != nil
+        pressWaits = running != nil || pendingRemoval != nil || priorPress != nil
         let started = Task { [weak self, source] in
             await pendingRemoval?.value
             await running?.value
+            await priorPress?.value
             guard let self else { return }
-            defer { self.press = nil }
-            self.pressWaits = false
+            defer {
+                if self.pressGeneration == token {
+                    self.press = nil
+                    self.activeWatchPress = false
+                }
+            }
+            if self.pressGeneration == token { self.pressWaits = false }
             // The watch's baseline is taken before the read, so a sign-in Chrome saves while the read runs still
             // changes the token the watch compares against. The watch takes its own token before each of its reads.
             var baseline: String?
@@ -716,8 +734,10 @@ enum ProviderOffer: Equatable {
             self.show(outcome.snapshot)
             self.log(outcome.events, trigger: .signIn, since: begun)
             self.lastReadEnded = self.now()
-            self.pressing = false
-            self.busy = false
+            if self.pressGeneration == token {
+                self.pressing = false
+                self.busy = self.task != nil
+            }
             if forWatch {
                 // Cancel while the read ran: its accounts are shown above, and the wait stays ended.
                 guard self.waitingForSignIn else { return }
@@ -859,22 +879,34 @@ enum ProviderOffer: Equatable {
     private func startIsolatedWatchPress(in directory: URL) -> Task<Void, Never> {
         let running = task
         let pendingRemoval = removal
+        let priorPress = press
+        pressGeneration += 1
+        let token = pressGeneration
+        activeWatchPress = true
         pressing = true
         busy = true
-        pressWaits = running != nil || pendingRemoval != nil
+        pressWaits = running != nil || pendingRemoval != nil || priorPress != nil
         let started = Task { [weak self, source] in
             await pendingRemoval?.value
             await running?.value
+            await priorPress?.value
             guard let self else { return }
-            defer { self.press = nil }
-            self.pressWaits = false
+            defer {
+                if self.pressGeneration == token {
+                    self.press = nil
+                    self.activeWatchPress = false
+                }
+            }
+            if self.pressGeneration == token { self.pressWaits = false }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.connectIsolated(in: directory, now: self.now())
             self.show(outcome.snapshot)
             if !outcome.events.isEmpty { self.log(outcome.events, trigger: .signIn, since: begun) }
             self.lastReadEnded = self.now()
-            self.pressing = false
-            self.busy = false
+            if self.pressGeneration == token {
+                self.pressing = false
+                self.busy = self.task != nil
+            }
             guard self.waitingForSignIn else { return }
             if case .noSignIn = outcome.result { return }
             if outcome.launchIsolatedSignIn { return }
@@ -983,16 +1015,17 @@ enum ProviderOffer: Equatable {
         let runningPress = press
         if interactiveSignInActive { cancelInteractiveSignIn() }
         if tokenSignInActive { cancelTokenSignIn() }
-        // Cancel an in-flight manual CLI refresh too so its subprocess stops before the profile folder is removed.
+        // Cancel an in-flight CLI or whole-provider refresh so its subprocess stops before credentials are removed.
         let runningRefresh = task
-        if source.supportsInteractiveCodeSignIn { runningRefresh?.cancel() }
+        let cancelsRefresh = source.supportsInteractiveCodeSignIn || text.removesWholeProvider
+        if cancelsRefresh { runningRefresh?.cancel() }
         let priorRemoval = removal
         removalGeneration += 1
         let token = removalGeneration
         let started = Task { [weak self, source] in
             await priorRemoval?.value
             await runningPress?.value
-            if source.supportsInteractiveCodeSignIn { await runningRefresh?.value }
+            if cancelsRefresh { await runningRefresh?.value }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.remove(id)
             guard let self else { return }

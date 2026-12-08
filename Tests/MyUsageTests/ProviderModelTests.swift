@@ -1565,6 +1565,52 @@ private final class DiagnosticSink {
         XCTAssertEqual(opened, [CodeRabbitCLIUsage.text.signInURL])
     }
 
+    // Value: protects=Disconnect on a whole-provider section (CodeRabbit CLI) immediately cancels an in-flight refresh,
+    //   and pressing Add Account immediately after Cancel during a watch read queues a real press instead of dropping it;
+    //   fails_when=Disconnect stalls 20s on coderabbit or a fast Cancel+Add Account click is ignored;
+    //   why_new=pre-landing review findings (#69); seam=ControlledSource; no_claim=live subprocess
+    func testDisconnectCancelsWholeProviderRefreshAndPostCancelConnectQueuesBehindWatchRead() async {
+        // Arrange 1: CodeRabbit CLI connected with an in-flight refresh that observes Task.isCancelled.
+        let cliSource = ControlledSource(connected(["coderabbit_cli"]))
+        let cliModel = ProviderModel(
+            source: cliSource, text: CodeRabbitCLIUsage.text, openInChrome: { _ in .opened },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in }
+        )
+        await cliModel.restore().value
+
+        // Act 1: Start refresh, then immediately invoke Disconnect CodeRabbit CLI.
+        _ = cliModel.refresh()
+        await settle { cliSource.pendingRefreshes == 1 }
+        await cliModel.remove("coderabbit_cli").value
+
+        // Arrange 2: Waiting model enters watch read, Cancel is clicked while read is in flight, then Connect is clicked.
+        let watchSource = ControlledSource()
+        watchSource.setStamp("v1")
+        let opened = OpenedURLs()
+        let watchModel = makeWaitingModel(watchSource, opened: opened)
+        watchModel.connect()
+        await settle { watchSource.pendingConnects == 1 }
+        watchSource.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+        await settle { watchModel.waitingForSignIn }
+        watchSource.setStamp("v2")
+        await settle { watchSource.pendingConnects == 1 }
+
+        // Act 2: Cancel while watch read #2 is in flight, and immediately press Connect (#3) before #2 finishes.
+        watchModel.cancelWaiting()
+        let queuedConnect = watchModel.connect()
+        watchSource.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+        await settle { watchSource.pendingConnects == 1 }
+        watchSource.finishConnect(ProviderOutcome(snapshot: connected(["a"]),
+                                                  result: .added(count: 1, overLimit: 0, unchecked: 0)))
+        await queuedConnect.value
+
+        // Assert
+        XCTAssertEqual(cliSource.cancellations, 1)
+        XCTAssertFalse(cliModel.connected)
+        XCTAssertEqual(watchModel.cards.map(\.id), ["a"])
+        XCTAssertEqual(watchModel.notice, "Added 1 account.")
+    }
+
     /// Lays the popover out off screen and returns the height it settles at.
     ///
     /// It is not `async`: SwiftUI measures the sections over a few turns of the run loop, and the run loop can
