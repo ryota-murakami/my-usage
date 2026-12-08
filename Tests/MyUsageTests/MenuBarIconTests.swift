@@ -249,6 +249,181 @@ import XCTest
         XCTAssertEqual(differing, 0)
     }
 
+    /// The colour of each pixel of an image drawn at twice its size in points, in the given appearance: the top row
+    /// first, each row from left to right.
+    private func colors(of image: NSImage, appearance: NSAppearance.Name = .aqua) -> [[NSColor]] {
+        let width = Int(image.size.width * 2), height = Int(image.size.height * 2)
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
+                                      samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                      bytesPerRow: 0, bitsPerPixel: 0)!
+        bitmap.size = image.size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+        NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
+            image.draw(in: NSRect(origin: .zero, size: image.size))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return (0..<height).map { y in (0..<width).map { x in bitmap.colorAt(x: x, y: y) ?? .clear } }
+    }
+
+    // Value: protects=the … menu offers the five pictures the owner agreed to on 2026-12-08, in that order;
+    //   fails_when=a style is missing, renamed or moved; why_new=Menu Bar Icon is new; seam=MenuBarIcon.Style;
+    //   no_claim=how macOS draws the menu
+    func testTheMenuBarIconMenuOffersTheFiveAgreedStylesInOrder() {
+        // Arrange
+        let styles = MenuBarIcon.Style.allCases
+
+        // Act
+        let titles = styles.map(\.title)
+
+        // Assert
+        XCTAssertEqual(titles, ["Gauge Tracks", "Five Bars", "Three Bars", "Pastel Color", "Rabbit"])
+    }
+
+    // Value: protects=Five Bars shows the app icon's five bars at their own heights, solid, with nothing faint behind
+    //   them; fails_when=a bar is missing or moves, or Gauge Tracks' faint tracks leak into it; why_new=Menu Bar Icon
+    //   is new; seam=MenuBarIcon.image; no_claim=AppKit's tint
+    func testFiveBarsShowsTheAppIconsFiveBarsWithNothingFaintBehindThem() {
+        // Arrange
+        let barColumns = [4, 11, 17, 24, 31]
+
+        // Act
+        let image = MenuBarIcon.image(.fiveBars, badged: false)
+        let pixels = opacities(of: image)
+
+        // Assert
+        XCTAssertTrue(image.isTemplate)
+        XCTAssertEqual(image.size, NSSize(width: 18, height: 18))
+        // Row 24 (5.75 pt up) lies inside every bar.
+        for column in barColumns { XCTAssertEqual(pixels[24][column], 1, accuracy: 0.02) }
+        // Row 10 (12.75 pt up) reaches only the two tall bars; the others leave it empty, not faint.
+        XCTAssertEqual(barColumns.map { pixels[10][$0] }, [0, 1, 0, 1, 0])
+        // Row 2 (16.75 pt up) is above every bar.
+        XCTAssertEqual(barColumns.map { pixels[2][$0] }, [0, 0, 0, 0, 0])
+    }
+
+    // Value: protects=Three Bars shows three bold bars, tall, the low valley, then middle; fails_when=a bar is missing
+    //   or the valley moves; why_new=Menu Bar Icon is new; seam=MenuBarIcon.image; no_claim=AppKit's tint
+    func testThreeBarsShowsThreeBoldBarsWithTheValleyInTheMiddle() {
+        // Arrange
+        let barColumns = [6, 17, 29]
+        let gapColumn = 12
+
+        // Act
+        let image = MenuBarIcon.image(.threeBars, badged: false)
+        let pixels = opacities(of: image)
+
+        // Assert
+        XCTAssertTrue(image.isTemplate)
+        XCTAssertEqual(barColumns.map { pixels[24][$0] }, [1, 1, 1])
+        // Row 18 (8.75 pt up) is above only the middle bar, the valley.
+        XCTAssertEqual(barColumns.map { pixels[18][$0] }, [1, 0, 1])
+        // Row 10 (12.75 pt up) reaches only the tall first bar.
+        XCTAssertEqual(barColumns.map { pixels[10][$0] }, [1, 0, 0])
+        XCTAssertEqual(pixels[24][gapColumn], 0, accuracy: 0.01)
+    }
+
+    // Value: protects=Pastel Color keeps the app icon's blue, sage and apricot, and the menu bar does not tint it away;
+    //   fails_when=the image is a template or a bar takes another colour; why_new=Menu Bar Icon is new;
+    //   seam=MenuBarIcon.image; no_claim=the exact shades on screen
+    func testPastelColorKeepsTheAppIconsColoursAndIsNotTintedByTheMenuBar() {
+        // Arrange
+        let image = MenuBarIcon.image(.pastelColor, badged: false)
+
+        // Act
+        let pixels = colors(of: image)
+        let blue = pixels[24][4], sage = pixels[24][11], apricot = pixels[24][17]
+
+        // Assert
+        XCTAssertFalse(image.isTemplate)
+        XCTAssertGreaterThan(blue.blueComponent, blue.redComponent + 0.3)
+        XCTAssertGreaterThan(sage.greenComponent, sage.redComponent + 0.2)
+        XCTAssertGreaterThan(sage.greenComponent, sage.blueComponent + 0.05)
+        XCTAssertGreaterThan(apricot.redComponent, apricot.blueComponent + 0.4)
+        XCTAssertEqual(pixels[24][31].blueComponent, blue.blueComponent, accuracy: 0.02)
+    }
+
+    // Value: protects=Pastel Color's dot reads on a light and on a dark menu bar, since the menu bar does not tint it;
+    //   fails_when=the dot keeps one colour, or a cached drawing keeps the first look's dot; why_new=Menu Bar Icon is
+    //   new; seam=MenuBarIcon.image in an appearance; no_claim=which appearance the menu bar picks
+    func testPastelColorsDotIsDarkOnALightMenuBarAndLightOnADarkOne() {
+        // Arrange
+        let image = MenuBarIcon.image(.pastelColor, badged: true)
+        let width = Int(image.size.width * 2)
+
+        // Act: the same image drawn in both looks, in turn.
+        let light = colors(of: image, appearance: .aqua)[5][width - 5]
+        let dark = colors(of: image, appearance: .darkAqua)[5][width - 5]
+
+        // Assert
+        XCTAssertGreaterThan(light.alphaComponent, 0.8)
+        XCTAssertLessThan(light.redComponent, 0.2)
+        XCTAssertGreaterThan(dark.alphaComponent, 0.8)
+        XCTAssertGreaterThan(dark.redComponent, 0.8)
+    }
+
+    // Value: protects=Rabbit is exactly the hare.fill item the menu bar showed from 2026-12-03 to 2026-12-08;
+    //   fails_when=the rabbit is drawn at another size, cut, or not as a template; why_new=Rabbit comes back as a
+    //   choice; seam=MenuBarIcon.image; no_claim=where the menu bar puts the item
+    func testRabbitIsTheHareSymbolTheMenuBarShowedBefore() throws {
+        // Arrange
+        let hare = try XCTUnwrap(NSImage(systemSymbolName: "hare.fill", accessibilityDescription: nil))
+
+        // Act
+        let rabbit = MenuBarIcon.image(.rabbit, badged: false)
+
+        // Assert
+        XCTAssertTrue(rabbit.isTemplate)
+        XCTAssertEqual(rabbit.size, hare.size)
+        let differing = zip(opacities(of: rabbit).joined(), opacities(of: hare).joined()).filter { abs($0 - $1) > 0.01 }
+        XCTAssertEqual(differing.count, 0)
+    }
+
+    // Value: protects=whichever tinted style the owner picks, an ended sign-in shows as the same dot and the picture
+    //   is not dimmed; fails_when=a style loses the dot, moves it, or draws the rest fainter; why_new=Menu Bar Icon is
+    //   new; seam=MenuBarIcon.image; no_claim=AppKit's tint
+    func testEveryTintedStyleGetsTheDotInTheTopRightCornerAndKeepsTheRestAsItIs() {
+        // Arrange
+        let styles: [MenuBarIcon.Style] = [.gaugeTracks, .fiveBars, .threeBars, .rabbit]
+
+        for style in styles {
+            // Act
+            let plain = opacities(of: MenuBarIcon.image(style, badged: false))
+            let badged = opacities(of: MenuBarIcon.image(style, badged: true))
+
+            // Assert
+            let width = badged[0].count
+            XCTAssertEqual(badged[5][width - 5], 1, accuracy: 0.01, "\(style) has no dot")
+            var differing = 0
+            for (y, row) in badged.enumerated() {
+                for (x, opacity) in row.enumerated()
+                where hypot(Double(x) + 0.5 - Double(width - 5), Double(y) + 0.5 - 5) > 9 && abs(opacity - plain[y][x]) > 0.01 {
+                    differing += 1
+                }
+            }
+            XCTAssertEqual(differing, 0, "\(style) changes outside the dot")
+        }
+    }
+
+    // Value: protects=each item of the … menu's Menu Bar Icon shows a small picture of its style at menu size, the
+    //   rabbit in its own proportions; fails_when=a preview is item-sized, stretched, or loses its tint rule;
+    //   why_new=Menu Bar Icon is new; seam=MenuBarIcon.menuPreview; no_claim=how macOS lays out the menu item
+    func testEachMenuItemShowsASixteenPointPreviewOfItsStyle() throws {
+        // Arrange
+        let hare = try XCTUnwrap(NSImage(systemSymbolName: "hare.fill", accessibilityDescription: nil))
+
+        // Act
+        let previews = MenuBarIcon.Style.allCases.map { ($0, MenuBarIcon.menuPreview($0)) }
+
+        // Assert
+        for (style, preview) in previews {
+            XCTAssertEqual(preview.size.height, 16, "\(style)")
+            XCTAssertEqual(preview.isTemplate, style != .pastelColor, "\(style)")
+        }
+        XCTAssertEqual(previews[0].1.size.width, 16)
+        XCTAssertEqual(previews[4].1.size.width, 16 * hare.size.width / hare.size.height, accuracy: 0.01)
+    }
+
     // Value: protects=a new installation shows the dot when a sign-in ends without the owner looking for the
     //   choice; fails_when=the choice starts off; why_new=the choice is new (#3); seam=the preferences;
     //   no_claim=the menu item

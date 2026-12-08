@@ -14,9 +14,9 @@ import SwiftUI
     private var appearanceSink: AnyCancellable?
     /// Keeps the menu bar item's look in step with the sign-ins and the owner's choice, as ``MenuBarIcon`` decides.
     private var itemLookSink: AnyCancellable?
-    /// The gauge tracks in the menu bar, plain and with the dot of an ended sign-in, as ``MenuBarIcon`` draws them.
-    /// Made once, so that a change of look only swaps the image.
-    private let icon = (plain: MenuBarIcon.image(badged: false), badged: MenuBarIcon.image(badged: true))
+    /// The pictures of the chosen Menu Bar Icon, plain and with the dot of an ended sign-in, as ``MenuBarIcon`` draws
+    /// them. Made again only when the owner picks another style, so that a change of look only swaps the image.
+    private var icon = AppDelegate.icons(for: .gaugeTracks)
     private var terminationSignal: DispatchSourceSignal?
     /// The global monitor that closes the popover on a click outside MyUsage. It exists only while the popover
     /// is shown.
@@ -26,7 +26,8 @@ import SwiftUI
         NSApp.setActivationPolicy(.accessory)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         guard let button = item.button else { return }
-        // The gauge tracks of the app icon (#04 Matcha Dew Bars), which the owner chose on 2026-12-08.
+        // The owner's pick in the … menu's Menu Bar Icon; Gauge Tracks until they pick another.
+        icon = Self.icons(for: appearance.menuBarIcon)
         button.image = icon.plain
         button.toolTip = "MyUsage"
         button.setAccessibilityLabel("MyUsage")
@@ -177,11 +178,21 @@ import SwiftUI
         }
         let look = MenuBarIcon.look(codeRabbit: model.state, sections: providers,
                                     badgesWhenASignInEnds: appearance.badgesIcon)
-        // A dot, not AppKit's dimming of the item, which made it look disabled (owner, 2026-12-03). The image is
-        // swapped only when the look changes, because the models announce every step of a read.
+        // A dot, not AppKit's dimming of the item, which made it look disabled (owner, 2026-12-03). The images are
+        // made again only when the owner picks another style, and swapped only when the look changes, because the
+        // models announce every step of a read.
+        if icon.style != appearance.menuBarIcon { icon = Self.icons(for: appearance.menuBarIcon) }
         let image = look.badged ? icon.badged : icon.plain
         if button.image !== image { button.image = image }
         button.toolTip = look.toolTip
+    }
+
+    /// Both pictures of one Menu Bar Icon style, made once per pick.
+    ///
+    /// - Parameter style: The owner's pick in the … menu.
+    /// - Returns: The style with its plain image and its image with the dot of an ended sign-in.
+    private static func icons(for style: MenuBarIcon.Style) -> (style: MenuBarIcon.Style, plain: NSImage, badged: NSImage) {
+        (style, MenuBarIcon.image(style, badged: false), MenuBarIcon.image(style, badged: true))
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -341,14 +352,14 @@ enum PopoverDismissal {
     }
 }
 
-/// Decides how MyUsage's menu bar item looks: the gauge tracks of the app icon, with a dot while a sign-in has ended,
-/// and a tooltip that names the sign-ins that ended.
+/// Decides how MyUsage's menu bar item looks: the icon the owner picked in the … menu's Menu Bar Icon, with a dot while
+/// a sign-in has ended, and a tooltip that names the sign-ins that ended.
 ///
 /// It exists for issue #3: the owner sees without opening the popover that a sign-in needs them, and nothing is
 /// posted as a notification. Up to 1.6.3 the item was a gauge that AppKit dimmed instead, and a dimmed item looks
-/// disabled (owner, 2026-12-03); from 2026-12-03 to 2026-12-08 it was the `hare.fill` rabbit. `AppDelegate` asks it
-/// whenever the CodeRabbit model, a further provider or the … menu's Badge Icon When a Sign-In Ends changes, and only
-/// applies the answer.
+/// disabled (owner, 2026-12-03); from 2026-12-03 to 2026-12-08 it was the `hare.fill` rabbit, then the gauge tracks of
+/// the app icon, and since 2026-12-08 the owner picks one of ``Style``. `AppDelegate` asks it whenever the CodeRabbit
+/// model, a further provider or the … menu's look changes, and only applies the answer.
 enum MenuBarIcon {
     /// What the item shows.
     struct Look: Equatable {
@@ -358,24 +369,87 @@ enum MenuBarIcon {
         let toolTip: String
     }
 
-    /// The icon's size in points: square, so that it fits the status item's square length.
+    /// The pictures the … menu's Menu Bar Icon offers, in the menu's order.
+    ///
+    /// ``PopoverAppearance`` keeps the owner's pick; ``image(_:badged:)`` draws it. The first four echo the app icon
+    /// (#04 Matcha Dew Bars); Rabbit is the item of 2026-12-03 to 2026-12-08.
+    enum Style: String, CaseIterable, Identifiable, Sendable {
+        /// Four faint tracks with solid levels, like the popover's gauges. The default.
+        case gaugeTracks
+        /// The five bars of the app icon at their own heights.
+        case fiveBars
+        /// The app icon's bars cut to three bold ones, keeping their valley.
+        case threeBars
+        /// Five Bars in the app icon's own colours. The only style the menu bar does not tint.
+        case pastelColor
+        /// The `hare.fill` SF Symbol.
+        case rabbit
+
+        var id: String { rawValue }
+
+        /// The menu item's title.
+        var title: String {
+            switch self {
+            case .gaugeTracks: return "Gauge Tracks"
+            case .fiveBars: return "Five Bars"
+            case .threeBars: return "Three Bars"
+            case .pastelColor: return "Pastel Color"
+            case .rabbit: return "Rabbit"
+            }
+        }
+
+        /// Whether the image is a template the menu bar tints for its light or dark look and for a press.
+        var isTemplate: Bool { self != .pastelColor }
+    }
+
+    /// The rounded bars of one style: their width and the space between them in points, the filled level of each
+    /// from 0 to 1, whether each sits on a faint full-height track, and their colours when the menu bar does not
+    /// tint them. Levels are a fixed picture, not live usage.
+    private struct Bars {
+        let width: CGFloat
+        let gap: CGFloat
+        let levels: [CGFloat]
+        var tracks = false
+        var colors: [NSColor]? = nil
+    }
+
+    /// The size of the bar styles in points: square, so that they fit the status item's square length.
     static let size = NSSize(width: 18, height: 18)
-    /// The filled level of each track, from 0 to 1, left to right. Fixed, not live usage: the rhythm of the app
-    /// icon's bars (#04 Matcha Dew Bars), with the low third track as its valley.
-    static let levels: [CGFloat] = [0.6, 0.9, 0.45, 0.75]
-    /// The width of one track, in points.
-    static let trackWidth: CGFloat = 3
-    /// The space between two tracks, in points.
-    static let trackGap: CGFloat = 1.2
-    /// Where the tracks start above the icon's bottom edge, and how tall they are, in points.
-    static let trackBottom: CGFloat = 2.5
-    static let trackHeight: CGFloat = 13
-    /// How strongly an empty track is drawn, as a share of the menu bar's tint. The filled level is drawn solid.
+    /// Where every bar starts above the icon's bottom edge, and how tall a full bar is, in points.
+    static let barBottom: CGFloat = 2.5
+    static let barHeight: CGFloat = 13
+    /// How strongly an empty track of Gauge Tracks is drawn, as a share of the menu bar's tint.
     static let trackOpacity: CGFloat = 0.3
-    /// The dot's diameter, in points. With its clear ring it sits in the top-right corner over the last track's top.
+    /// The SF Symbol of the Rabbit style.
+    static let rabbitSymbol = "hare.fill"
+    /// The dot's diameter, in points. With its clear ring it sits in the top-right corner of every style.
     static let dotDiameter: CGFloat = 5
-    /// The clear ring between the dot and the tracks, in points.
+    /// The clear ring between the dot and the picture, in points.
     static let dotGap: CGFloat = 1.25
+    /// The height of the small pictures beside each item of the … menu's Menu Bar Icon, in points.
+    static let menuPreviewHeight: CGFloat = 16
+
+    /// The five heights of the app icon's bars: low, tall, the valley, tall, middle.
+    private static let appIconLevels: [CGFloat] = [0.62, 1.0, 0.48, 1.0, 0.70]
+
+    /// The bars a style draws, or `nil` for Rabbit, which draws its symbol.
+    private static func bars(for style: Style) -> Bars? {
+        switch style {
+        case .gaugeTracks:
+            return Bars(width: 3, gap: 1.2, levels: [0.6, 0.9, 0.45, 0.75], tracks: true)
+        case .fiveBars:
+            return Bars(width: 2.4, gap: 1, levels: appIconLevels)
+        case .threeBars:
+            return Bars(width: 3.6, gap: 2.2, levels: [1.0, 0.45, 0.72])
+        case .pastelColor:
+            let blue = NSColor(calibratedRed: 0.46, green: 0.61, blue: 0.91, alpha: 1)
+            let sage = NSColor(calibratedRed: 0.43, green: 0.72, blue: 0.58, alpha: 1)
+            let apricot = NSColor(calibratedRed: 0.97, green: 0.61, blue: 0.37, alpha: 1)
+            return Bars(width: 2.4, gap: 1, levels: appIconLevels, colors: [blue, sage, apricot, sage, blue])
+        case .rabbit:
+            return nil
+        }
+    }
 
     /// The look of the item for what the models hold.
     ///
@@ -416,58 +490,94 @@ enum MenuBarIcon {
         return Look(badged: true, toolTip: "MyUsage\nSign-in ended: \(list(ended))")
     }
 
-    /// The gauge tracks as a template image, which the menu bar tints for its light or dark look and for a press.
+    /// The picture of one style, plain or with the dot of an ended sign-in.
     ///
-    /// Four rounded tracks, each drawn faint at ``trackOpacity`` and filled solid up to its entry in ``levels``, as the
-    /// popover's gauges are. `AppDelegate` makes both images once, at launch. The dot is knocked out of the top-right
-    /// corner with a clear ring around it, as SF Symbols draw their badges, so that the image stays one colour the
-    /// menu bar can tint.
+    /// The bar styles are 18 × 18 points; Rabbit keeps the SF Symbol's own size, as it had before. The dot is knocked
+    /// out of the top-right corner with a clear ring around it, as SF Symbols draw their badges. Every style but Pastel
+    /// Color is a one-colour template the menu bar tints; Pastel Color keeps its colours and draws its dot in the label
+    /// colour of the appearance it is drawn in, so the dot reads on a light and a dark menu bar alike. `AppDelegate`
+    /// makes both images of the chosen style, again only when the owner picks another.
     ///
-    /// - Parameter badged: Whether to draw the dot of an ended sign-in.
-    /// - Returns: An 18 × 18 point template image.
-    static func image(badged: Bool) -> NSImage {
+    /// - Parameters:
+    ///   - style: The owner's pick in the … menu's Menu Bar Icon. A Mac without the rabbit's symbol gets Gauge Tracks.
+    ///   - badged: Whether to draw the dot of an ended sign-in.
+    /// - Returns: The image the status item shows.
+    static func image(_ style: Style = .gaugeTracks, badged: Bool) -> NSImage {
+        let symbolSize = style == .rabbit
+            ? NSImage(systemSymbolName: rabbitSymbol, accessibilityDescription: nil)?.size : nil
+        // Without the symbol, which macOS 14 and later all have, the rabbit falls back to the default.
+        let style: Style = style == .rabbit && symbolSize == nil ? .gaugeTracks : style
+        let canvas = symbolSize ?? size
         // Drawn whenever the menu bar draws the item, at the scale of its screen.
-        let image = NSImage(size: size, flipped: false) { rect in
+        let image = NSImage(size: canvas, flipped: false) { rect in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
-            let scale = rect.width / Self.size.width
-            let total = CGFloat(Self.levels.count) * Self.trackWidth + CGFloat(Self.levels.count - 1) * Self.trackGap
-            let left = rect.minX + (rect.width - total * scale) / 2
-            let width = Self.trackWidth * scale
-            let bottom = rect.minY + Self.trackBottom * scale
-            let full = Self.trackHeight * scale
-            /// A vertical capsule of the track width, from the tracks' bottom up to `height`.
-            func capsule(x: CGFloat, height: CGFloat) -> CGPath {
-                CGPath(roundedRect: CGRect(x: x, y: bottom, width: width, height: max(width, height)),
-                       cornerWidth: width / 2, cornerHeight: width / 2, transform: nil)
-            }
-            // A layer of its own, so that the dot's clear ring cuts only the tracks.
+            let scale = rect.height / canvas.height
+            // A layer of its own, so that the dot's clear ring cuts only the picture.
             context.beginTransparencyLayer(auxiliaryInfo: nil)
-            for (index, level) in Self.levels.enumerated() {
-                let x = left + CGFloat(index) * (Self.trackWidth + Self.trackGap) * scale
-                // The empty track, faint, then its filled level, solid.
-                context.setFillColor(NSColor.black.withAlphaComponent(Self.trackOpacity).cgColor)
-                context.addPath(capsule(x: x, height: full))
-                context.fillPath()
-                context.setFillColor(NSColor.black.cgColor)
-                context.addPath(capsule(x: x, height: full * level))
-                context.fillPath()
+            if let bars = bars(for: style) {
+                drawBars(bars, in: rect, scale: scale, context: context)
+            } else if let symbol = NSImage(systemSymbolName: rabbitSymbol, accessibilityDescription: nil) {
+                symbol.draw(in: rect)
             }
-            // The plain icon is complete; the badged one gets its dot in the top-right corner.
+            // The plain picture is complete; the badged one gets its dot in the top-right corner.
             if badged {
-                let diameter = Self.dotDiameter * scale
+                let diameter = dotDiameter * scale
                 let dot = CGRect(x: rect.maxX - diameter, y: rect.maxY - diameter, width: diameter, height: diameter)
                 context.setBlendMode(.clear)
-                context.fillEllipse(in: dot.insetBy(dx: -Self.dotGap * scale, dy: -Self.dotGap * scale))
+                context.fillEllipse(in: dot.insetBy(dx: -dotGap * scale, dy: -dotGap * scale))
                 context.setBlendMode(.normal)
-                context.setFillColor(NSColor.black.cgColor)
+                // A template's tint comes from the menu bar; colours of their own need a dot that follows the look.
+                context.setFillColor(style.isTemplate ? NSColor.black.cgColor : NSColor.labelColor.cgColor)
                 context.fillEllipse(in: dot)
             }
             context.endTransparencyLayer()
             return true
         }
-        image.isTemplate = true
+        image.isTemplate = style.isTemplate
         image.accessibilityDescription = "MyUsage"
         return image
+    }
+
+    /// The small picture beside a style's item in the … menu's Menu Bar Icon: the plain image at
+    /// ``menuPreviewHeight``, keeping its proportions.
+    static func menuPreview(_ style: Style) -> NSImage {
+        let image = image(style, badged: false)
+        image.size = NSSize(width: image.size.width * menuPreviewHeight / image.size.height, height: menuPreviewHeight)
+        return image
+    }
+
+    /// Draws a style's bars, each a vertical capsule centred in `rect` as a row, from ``barBottom`` up to its level.
+    ///
+    /// - Parameters:
+    ///   - bars: The style's bars.
+    ///   - rect: The image's bounds.
+    ///   - scale: Points of `rect` per point of the 18 × 18 design.
+    ///   - context: The image's drawing context.
+    private static func drawBars(_ bars: Bars, in rect: NSRect, scale: CGFloat, context: CGContext) {
+        let count = CGFloat(bars.levels.count)
+        let total = count * bars.width + (count - 1) * bars.gap
+        let left = rect.minX + (rect.width - total * scale) / 2
+        let width = bars.width * scale
+        let bottom = rect.minY + barBottom * scale
+        let full = barHeight * scale
+        /// A vertical capsule of the bar width, from the bars' bottom up to `height`.
+        func capsule(x: CGFloat, height: CGFloat) -> CGPath {
+            CGPath(roundedRect: CGRect(x: x, y: bottom, width: width, height: max(width, height)),
+                   cornerWidth: width / 2, cornerHeight: width / 2, transform: nil)
+        }
+        for (index, level) in bars.levels.enumerated() {
+            let x = left + CGFloat(index) * (bars.width + bars.gap) * scale
+            let color = bars.colors?[index] ?? .black
+            // Gauge Tracks draws the empty track faint under the filled level.
+            if bars.tracks {
+                context.setFillColor(color.withAlphaComponent(trackOpacity).cgColor)
+                context.addPath(capsule(x: x, height: full))
+                context.fillPath()
+            }
+            context.setFillColor(color.cgColor)
+            context.addPath(capsule(x: x, height: full * level))
+            context.fillPath()
+        }
     }
 
     /// Joins names as an English sentence does: "A", "A and B", "A, B and C".

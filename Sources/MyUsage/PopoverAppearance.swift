@@ -159,6 +159,7 @@ import SwiftUI
         static let activityFolded = "popover-activity-folded-v1"
         static let sectionOrder = "popover-section-order-v1"
         static let gaugeMode = "popover-gauge-mode-v1"
+        static let menuBarIcon = "popover-menubar-icon-v1"
     }
 
     @Published var theme: Theme { didSet { defaults?.set(theme.rawValue, forKey: Key.theme) } }
@@ -173,6 +174,11 @@ import SwiftUI
     /// Whether the icon in the menu bar carries a dot while a sign-in has ended, the … menu's Badge Icon When a
     /// Sign-In Ends (issue #3). On until the owner turns it off. ``MenuBarIcon`` reads it.
     @Published var badgesIcon: Bool { didSet { defaults?.set(badgesIcon, forKey: Key.badgesIcon) } }
+    /// Which picture the menu bar item shows, the … menu's Menu Bar Icon. Gauge Tracks until the owner picks another.
+    /// `AppDelegate` swaps the item's image when it changes.
+    @Published var menuBarIcon: MenuBarIcon.Style {
+        didSet { defaults?.set(menuBarIcon.rawValue, forKey: Key.menuBarIcon) }
+    }
     /// Whether each section shows its link to the service's own page, as CodeRabbit's Open Personal Usage.
     @Published var showsLinks: Bool { didSet { defaults?.set(showsLinks, forKey: Key.showsLinks) } }
     /// Whether the CodeRabbit section's Daily activity chart is folded away to its title, so that all sections
@@ -196,6 +202,8 @@ import SwiftUI
         let saved = defaults?.object(forKey: Key.opacity) as? Double
         opacity = saved.flatMap { Self.opacities.contains($0) ? $0 : nil } ?? 0.7
         badgesIcon = defaults?.object(forKey: Key.badgesIcon) as? Bool ?? true
+        // A style this version does not know, such as one a later version wrote, falls back to the default.
+        menuBarIcon = defaults?.string(forKey: Key.menuBarIcon).flatMap(MenuBarIcon.Style.init(rawValue:)) ?? .gaugeTracks
         showsLinks = defaults?.object(forKey: Key.showsLinks) as? Bool ?? true
         activityFolded = defaults?.object(forKey: Key.activityFolded) as? Bool ?? false
         let savedOrder = defaults?.stringArray(forKey: Key.sectionOrder) ?? SectionOrder.defaultIDs
