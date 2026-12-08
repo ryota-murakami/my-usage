@@ -313,9 +313,9 @@ final class ClaudeConsoleTests: XCTestCase {
                 "status": "used_up",
                 "purchased": false,
                 "granted_amount_minor_units": 20000,
-                "remaining_amount_minor_units": 0,
-                "ended_at": "2026-12-05T09:00:00Z",
-                "expires_at": "2026-12-31T00:00:00Z"
+                "unused_amount_minor_units": 0,
+                "ended_at": null,
+                "used_up_month": "2026-12-01"
               }
             ]
           }
@@ -410,13 +410,22 @@ final class ClaudeConsoleTests: XCTestCase {
                 "ended_at": "2026-11-10T00:00:00Z"
               },
               {
+                "id": "stale_used_up_month",
+                "name": "API credit (Max)",
+                "status": "used_up",
+                "purchased": false,
+                "granted_amount_minor_units": 10000,
+                "ended_at": null,
+                "used_up_month": "2026-10-01"
+              },
+              {
                 "id": "newer_ultra",
                 "name": "API credit (Ultra)",
                 "status": "used_up",
                 "purchased": false,
                 "granted_amount_minor_units": 20000,
-                "ended_at": "2026-12-05T00:00:00Z",
-                "expires_at": "2026-12-25T00:00:00Z"
+                "ended_at": null,
+                "used_up_month": "2026-12-01"
               }
             ]
           }
@@ -452,6 +461,28 @@ final class ClaudeConsoleTests: XCTestCase {
         }
         """.utf8)
 
+        let churnedUndatedBody = Data("""
+        {
+          "amount": 0,
+          "currency": "USD",
+          "promo_tranches": [],
+          "tranches": [],
+          "past_credits": {
+            "credits": [
+              {
+                "id": "undated_without_topup",
+                "name": "API credit (Ultra)",
+                "status": "used_up",
+                "purchased": false,
+                "granted_amount_minor_units": 20000,
+                "ended_at": null,
+                "used_up_month": null
+              }
+            ]
+          }
+        }
+        """.utf8)
+
         // Act
         let noActiveDecoded = try ClaudeConsole.credits(from: noActivePromoBody, now: referenceNow)
         let noActiveCard = ClaudeConsole.card(id: "fake-org", title: "fake-owner@example.invalid",
@@ -459,6 +490,7 @@ final class ClaudeConsoleTests: XCTestCase {
         let activeCycleDecoded = try ClaudeConsole.credits(from: activePromoCycleBody, now: referenceNow)
         let activeCycleCard = ClaudeConsole.card(id: "fake-org", title: "fake-owner@example.invalid",
                                                  credits: activeCycleDecoded, now: referenceNow)
+        let churnedDecoded = try ClaudeConsole.credits(from: churnedUndatedBody, now: referenceNow)
 
         // Assert
         XCTAssertEqual(noActiveDecoded.grants.map(\.name), ["Purchased credit", "API credit (Ultra)"])
@@ -466,5 +498,6 @@ final class ClaudeConsoleTests: XCTestCase {
         XCTAssertEqual(noActiveCard.lines.last, .amount(label: "Balance", value: "$1.00"))
         XCTAssertEqual(activeCycleDecoded.grants.map(\.name), ["API credit (Ultra)"])
         XCTAssertEqual(activeCycleCard.lines.last, .amount(label: "Balance", value: "$0.04"))
+        XCTAssertTrue(churnedDecoded.grants.isEmpty)
     }
 }
