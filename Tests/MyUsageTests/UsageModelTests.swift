@@ -248,7 +248,7 @@ private final class DiagnosticLog {
         model.willOpen()
         model.didShow()
         try await waitUntil { session.pendingCount == 1 }
-        session.complete(ready(10))
+        session.complete(ready(12))
         try await waitUntil { !model.busy }
         model.notePresentedRate(try XCTUnwrap(model.rate))
         model.willClose()
@@ -265,8 +265,10 @@ private final class DiagnosticLog {
         try await waitUntil { session.pendingCount == 1 }
         session.complete(.ready(reading: quiet, account: "github:1001", organization: "laststance"))
         try await waitUntil { !model.busy }
+        model.notePresentedRate(try XCTUnwrap(model.rate))
         XCTAssertTrue(model.noActivity)
-        XCTAssertNil(model.rate)
+        XCTAssertEqual(model.rate, RateReading(hourly: 10, used: 0, threshold: 50, percent: 0, observed: nil))
+        XCTAssertNil(model.previousRate)
         model.willClose()
         model.didClose()
         clock.now = Date(timeIntervalSince1970: 1_200)
@@ -278,7 +280,7 @@ private final class DiagnosticLog {
 
         // Assert
         XCTAssertEqual(model.rate?.hourly, 8)
-        XCTAssertEqual(model.previousRate, 10)
+        XCTAssertEqual(model.previousRate, 12)
     }
 
     func testAnotherAccountHidesBothPanelsAndAnOfflineReadCannotBringThemBack() async throws {
@@ -1387,7 +1389,7 @@ private final class DiagnosticLog {
 
     // MARK: Refill forms
 
-    func testAReadingWithoutReviewActivityShowsNoRateButBothRetrievalDates() async throws {
+    func testAReadingWithoutReviewActivityShowsBaseBandRateAndBothRetrievalDates() async throws {
         // Arrange
         let session = ControlledSession()
         let model = makeModel(session: session, defaults: isolatedDefaults())
@@ -1405,7 +1407,7 @@ private final class DiagnosticLog {
         // Assert
         XCTAssertEqual(model.state, .ready)
         XCTAssertTrue(model.noActivity)
-        XCTAssertNil(model.rate)
+        XCTAssertEqual(model.rate, RateReading(hourly: 10, used: 0, threshold: 50, percent: 0, observed: nil))
         XCTAssertTrue(model.showsReading)
         XCTAssertEqual(model.rateRetrieved, Self.launchDate)
         XCTAssertEqual(model.activityRetrieved, Self.launchDate)

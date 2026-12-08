@@ -620,6 +620,9 @@ struct PopoverView: View {
                 }
                 if let observed = rate.observed, !observed.isEmpty {
                     Text("Observed \(observed)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                } else if model.noActivity {
+                    Text(RateReading.noActivityText).font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("MyUsage.noActivity")
                 }
             }
             .padding(.horizontal, 17).padding(.vertical, 10)

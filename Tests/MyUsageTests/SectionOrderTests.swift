@@ -5,19 +5,27 @@ import XCTest
 /// Verifies top-level popover section ordering, oscillation-free vertical drag-and-drop midpoint swap math,
 /// and `PopoverAppearance` persistence across launches.
 final class SectionOrderTests: XCTestCase {
-    private let allFive = ["coderabbit", "claude_console", "muse", "antigravity", "vercel"]
+    private let allSix = ["coderabbit", "coderabbit_cli", "claude_console", "muse", "antigravity", "vercel"]
 
     // MARK: Pure Reconciliation & Movement
+
+    // Value: protects=SectionOrder.defaultIDs lists all six top-level sections with CodeRabbit CLI right below
+    //   CodeRabbit; fails_when=a provider ID is missing or out of default order; why_new=CodeRabbit CLI panel (#69);
+    //   seam=none; no_claim=none
+    func testDefaultIDsListsAllSixProvidersWithCodeRabbitCLISecond() {
+        // Assert
+        XCTAssertEqual(SectionOrder.defaultIDs, allSix)
+    }
 
     func testReconcilePreservesSavedOrderDeduplicatesDropsUnknownAndAppendsNewProviders() {
         // Arrange
         let saved = ["vercel", "unknown_old", "muse", "vercel", "coderabbit"]
 
         // Act
-        let reconciled = SectionOrder.reconcile(saved: saved, available: allFive)
+        let reconciled = SectionOrder.reconcile(saved: saved, available: allSix)
 
         // Assert
-        XCTAssertEqual(reconciled, ["vercel", "muse", "coderabbit", "claude_console", "antigravity"])
+        XCTAssertEqual(reconciled, ["vercel", "muse", "coderabbit", "coderabbit_cli", "claude_console", "antigravity"])
     }
 
     func testMovedShiftsOneStepAndClampsAtBoundaries() {
@@ -93,20 +101,20 @@ final class SectionOrderTests: XCTestCase {
         let first = PopoverAppearance(defaults: defaults)
 
         // Act
-        XCTAssertFalse(first.hasCustomSectionOrder(available: allFive))
-        first.moveSection("vercel", by: -1, available: allFive)
-        first.swapSections(from: 0, to: 3, available: allFive)
+        XCTAssertFalse(first.hasCustomSectionOrder(available: allSix))
+        first.moveSection("vercel", by: -1, available: allSix)
+        first.swapSections(from: 0, to: 3, available: allSix)
         let relaunched = PopoverAppearance(defaults: defaults)
-        let savedOrder = relaunched.orderedSections(available: allFive)
-        let wasCustom = relaunched.hasCustomSectionOrder(available: allFive)
+        let savedOrder = relaunched.orderedSections(available: allSix)
+        let wasCustom = relaunched.hasCustomSectionOrder(available: allSix)
 
-        relaunched.resetSectionOrder(available: allFive)
+        relaunched.resetSectionOrder(available: allSix)
         let afterReset = PopoverAppearance(defaults: defaults)
 
         // Assert
         XCTAssertTrue(wasCustom)
-        XCTAssertEqual(savedOrder, ["vercel", "claude_console", "muse", "coderabbit", "antigravity"])
-        XCTAssertEqual(afterReset.orderedSections(available: allFive), allFive)
-        XCTAssertFalse(afterReset.hasCustomSectionOrder(available: allFive))
+        XCTAssertEqual(savedOrder, ["muse", "coderabbit_cli", "claude_console", "coderabbit", "vercel", "antigravity"])
+        XCTAssertEqual(afterReset.orderedSections(available: allSix), allSix)
+        XCTAssertFalse(afterReset.hasCustomSectionOrder(available: allSix))
     }
 }

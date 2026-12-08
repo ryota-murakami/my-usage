@@ -112,6 +112,9 @@ struct ChromeCookieReader: Sendable {
 
     /// The home folders whose Chrome data folder is searched.
     let homes: [URL]
+    /// Supplies Chrome user-data directories dynamically on each profile scan so newly created isolated sign-in
+    /// folders are discovered without recreating the reader.
+    private let resolveFolders: @Sendable () -> [URL]
     /// The folder copies are made in: the user's temporary directory. Tests pass a folder of their own.
     let temporaryDirectory: URL
     /// Reads Chrome's Safe Storage item; the argument says whether macOS may show its prompt. Tests pass their
@@ -122,21 +125,36 @@ struct ChromeCookieReader: Sendable {
 
     /// - Parameters:
     ///   - homes: The home folders to search. The default is SweetCookieKit's list, ``defaultHomes()``.
+    ///   - extraDataFolders: Dynamic supplier of additional Chrome `--user-data-dir` roots.
     ///   - temporaryDirectory: Where copies of a database are made and leftovers are looked for.
     ///   - keychain: Reads the Chrome Safe Storage item. The default asks the login keychain.
     ///   - access: Tells a Chrome without profiles from a data folder that could not be listed. The default lists
     ///     the data folders of `homes`; tests pass their own, because macOS's refusal cannot be staged.
     init(homes: [URL] = ChromeCookieReader.defaultHomes(),
+         extraDataFolders: @escaping @Sendable () -> [URL] = { [] },
          temporaryDirectory: URL = FileManager.default.temporaryDirectory,
          keychain: @escaping @Sendable (_ allowInteraction: Bool) -> SafeStorageAnswer = {
              ChromeCookieReader.lookUpSafeStorage(allowInteraction: $0)
          },
          access: (@Sendable () -> ChromeDataAccess)? = nil) {
         self.homes = homes
+        let primaryFolders = Self.dataFolders(homes: homes)
+        self.resolveFolders = { Self.unique(primaryFolders + extraDataFolders()) }
         self.temporaryDirectory = temporaryDirectory
         self.keychain = keychain
-        let folders = Self.dataFolders(homes: homes)
-        self.access = access ?? { ChromeCookieReader.dataAccess(folders: folders) }
+        self.access = access ?? { ChromeCookieReader.dataAccess(folders: primaryFolders) }
+    }
+
+    /// Returns a copy of this reader restricted to specific Chrome `--user-data-dir` folders while keeping the same
+    /// Keychain reader and temporary directory.
+    func scoped(to dataFolders: [URL]) -> ChromeCookieReader {
+        ChromeCookieReader(
+            homes: [],
+            extraDataFolders: { dataFolders },
+            temporaryDirectory: temporaryDirectory,
+            keychain: keychain,
+            access: { ChromeCookieReader.dataAccess(folders: dataFolders) }
+        )
     }
 
     // MARK: Where Chrome's profiles are
@@ -177,7 +195,7 @@ struct ChromeCookieReader: Sendable {
     /// profiles. The adapters call this before the prompt and again after it; ``ChromeCookieStore/stamp()`` too.
     func profiles() -> [ChromeProfile] {
         var found: [ChromeProfile] = []
-        for folder in Self.dataFolders(homes: homes) {
+        for folder in resolveFolders() {
             guard let entries = try? FileManager.default.contentsOfDirectory(
                 at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
                 continue

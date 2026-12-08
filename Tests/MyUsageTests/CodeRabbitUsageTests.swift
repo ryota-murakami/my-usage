@@ -577,4 +577,69 @@ final class CodeRabbitUsageTests: XCTestCase {
             }
         }
     }
+
+    // MARK: Quiet-week 30-day base band (#69)
+
+    // Value: protects=historyRequest encodes custom windowDays (such as 30 for quiet-week base-band discovery) while
+    //   defaulting to 7; fails_when=windowDays is hardcoded to 7; why_new=quiet-week Refill rate (#69);
+    //   seam=none; no_claim=live tRPC endpoint
+    func testHistoryRequestEncodesCustomWindowDays() {
+        // Arrange & Act
+        let thirtyDay = CodeRabbitUsage.historyRequest(
+            cookie: "sess_fake_1", userAgent: "MyUsage/2.0", userName: "octo-user",
+            organizationID: "org_test_1", timeZoneID: "Asia/Tokyo", windowDays: 30
+        )
+
+        // Assert
+        XCTAssertTrue(thirtyDay.url?.absoluteString.contains("windowDays%22%3A30") == true)
+        XCTAssertEqual(thirtyDay.value(forHTTPHeaderField: "x-coderabbitai-organization"), "org_test_1")
+    }
+
+    // Value: protects=idleBand scans across ALL events and transitions in 30-day history to find the base band whose
+    //   lower bound is 0 even when newer higher-band (50-79, 80+) records sit ahead of it, supports open-ended 0+, and
+    //   returns nil when no 0-band exists; fails_when=only events.first is checked or 0+ is mishandled;
+    //   why_new=quiet-week Refill rate (#69); seam=none; no_claim=live 30-day payload
+    func testIdleBandExtractsZeroLowerBoundBandBehindHigherBandsAndHandlesOpenZeroBand() throws {
+        // Arrange: newer events hit 80+ and 50-79; an older transition records the org's custom 0-99 band at 20/hr.
+        let behindHigherBands = try historyData("history_no_activity") { data in
+            data["events"] = [
+                ["created_at": "2026-11-15T12:00:00.000Z", "bucket_label": "80+",
+                 "reviews_per_hour": 1, "rolling_seven_day_attempts": 85],
+                ["created_at": "2026-11-14T12:00:00.000Z", "bucket_label": "50-79",
+                 "reviews_per_hour": 5, "rolling_seven_day_attempts": 52]
+            ]
+            data["transitions"] = [
+                ["changed_at": "2026-11-10T09:00:00.000Z", "bucket_label": "0-99",
+                 "reviews_per_hour": 20, "rolling_seven_day_attempts": 10]
+            ]
+        }
+        let openZeroBand = try historyData("history_no_activity") { data in
+            data["events"] = [
+                ["created_at": "2026-11-12T08:00:00.000Z", "bucket_label": "0+",
+                 "reviews_per_hour": 15, "rolling_seven_day_attempts": 3]
+            ]
+        }
+        let noZeroBand = try historyData("history_no_activity") { data in
+            data["events"] = [
+                ["created_at": "2026-11-15T12:00:00.000Z", "bucket_label": "50-79",
+                 "reviews_per_hour": 5, "rolling_seven_day_attempts": 52]
+            ]
+            data["transitions"] = []
+        }
+
+        // Act
+        let extractedCustom = CodeRabbitUsage.idleBand(from: behindHigherBands)
+        let extractedOpen = CodeRabbitUsage.idleBand(from: openZeroBand)
+        let extractedMissing = CodeRabbitUsage.idleBand(from: noZeroBand)
+        let quietWithCustom = try CodeRabbitUsage.reading(from: fixture("history_no_activity"), locale: enUS)
+            .withIdleBand(try XCTUnwrap(extractedCustom))
+
+        // Assert
+        XCTAssertEqual(extractedCustom, CodeRabbitUsage.IdleBand(hourly: 20, threshold: 100))
+        XCTAssertEqual(extractedOpen, CodeRabbitUsage.IdleBand(hourly: 15, threshold: nil))
+        XCTAssertNil(extractedMissing)
+        XCTAssertEqual(quietWithCustom.refill, .quiet(CodeRabbitUsage.IdleBand(hourly: 20, threshold: 100)))
+        XCTAssertEqual(quietWithCustom.refill.rate,
+                       RateReading(hourly: 20, used: 0, threshold: 100, percent: 0, observed: nil))
+    }
 }

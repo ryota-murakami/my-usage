@@ -128,8 +128,22 @@ import SwiftUI
             return (1...3).contains(digits.count) && digits.allSatisfy { $0.isASCII && $0.isNumber }
         }
 
-        /// Syncs pure percentage meter values (`"9% used"`, `"41% left"`) with the active gauge mode while leaving
-        /// money or token balances (`"$124.75 left"`, `"1.5B tokens left"`) unchanged.
+        /// Parses bounded count meter values such as `"0 of 3 left"` or `"1 of 3 used"` into `(used, total)`.
+        ///
+        /// Keeps exact integer counts across `.used` and `.remaining` modes without rounding drift from `usedPercent`.
+        private static func parsedCountValue(_ value: String) -> (used: Int, total: Int)? {
+            guard let match = value.wholeMatch(of: #/(\d+) of (\d+) (left|used)/#),
+                  let first = Int(match.1), let total = Int(match.2),
+                  total > 0, first >= 0, first <= total else {
+                return nil
+            }
+            let used = match.3 == "left" ? (total - first) : first
+            return (used, total)
+        }
+
+        /// Syncs pure percentage meter values (`"9% used"`, `"41% left"`) and bounded count meter values
+        /// (`"0 of 3 left"`, `"3 of 3 used"`) with the active gauge mode while leaving money or token balances
+        /// (`"$124.75 left"`, `"1.5B tokens left"`) unchanged.
         ///
         /// Called by ``QuotaCardView`` so switching modes updates cached `QuotaCard` rows immediately without
         /// changing the persisted `Codable` schema.
@@ -139,6 +153,12 @@ import SwiftUI
         ///   - usedPercent: The row's consumed share (`0...100`).
         /// - Returns: The mode-appropriate display text.
         func displayedMeterValue(_ value: String, usedPercent: Double) -> String {
+            if let counts = Self.parsedCountValue(value) {
+                switch self {
+                case .used: return "\(counts.used) of \(counts.total) used"
+                case .remaining: return "\(counts.total - counts.used) of \(counts.total) left"
+                }
+            }
             guard Self.isPurePercentageValue(value) else { return value }
             return percentLabel(usedPercent: usedPercent)
         }

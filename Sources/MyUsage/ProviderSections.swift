@@ -361,6 +361,7 @@ extension ProviderAccent {
         case .violet: return .purple
         case .green: return .green
         case .teal: return .teal
+        case .orange: return .orange
         }
     }
 }
@@ -438,7 +439,7 @@ struct QuotaCardView: View {
 
     @ViewBuilder private func row(_ line: QuotaLine) -> some View {
         switch line {
-        case .meter(let label, let usedPercent, let value, let ends, let kind):
+        case .meter(let label, let usedPercent, let value, let ends, let kind, let idleChip):
             let countdown = ends.map { Quota.countdown(to: $0, now: clock) }
             let shownValue = gaugeMode.displayedMeterValue(value, usedPercent: usedPercent)
             VStack(alignment: .leading, spacing: 4) {
@@ -463,13 +464,16 @@ struct QuotaCardView: View {
                         CountdownChip(text: countdown,
                                       tint: Quota.countdownTint(usedPercent: usedPercent, ends: ends, kind: kind,
                                                                 now: clock))
+                    } else if let idleChip, !idleChip.isEmpty {
+                        // Show the rolling window badge (such as "5h window") when an unused bucket has no active reset time yet.
+                        CountdownChip(text: idleChip, tint: .normal)
                     }
                 }
                 .font(.system(size: 11))
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Self.spokenMeter(label: label, usedPercent: usedPercent, value: value,
-                                                 countdown: countdown, kind: kind, mode: gaugeMode))
+                                                 countdown: countdown, idleChip: idleChip, kind: kind, mode: gaugeMode))
         case .amount(let label, let value):
             HStack(spacing: 8) {
                 Text(label).lineLimit(1)
@@ -503,14 +507,20 @@ struct QuotaCardView: View {
     ///   - countdown: The row's countdown text, or `nil` when the row has no end.
     ///   - mode: Whether percentage wording reflects consumed (`.used`) or remaining (`.remaining`) share.
     static func spokenMeter(label: String, usedPercent: Double, value: String, countdown: String?,
-                            kind: MeterKind, mode: PopoverAppearance.GaugeMode = .used) -> String {
+                            idleChip: String? = nil, kind: MeterKind, mode: PopoverAppearance.GaugeMode = .used) -> String {
         let shownValue = mode.displayedMeterValue(value, usedPercent: usedPercent)
+        let idleSuffix: String
+        if countdown == nil, let idleChip, !idleChip.isEmpty {
+            idleSuffix = ", \(idleChip)"
+        } else {
+            idleSuffix = ""
+        }
         switch kind {
         case .credit:
             return "\(label), \(shownValue), \(mode.percentLabel(usedPercent: usedPercent))"
-                + (countdown.map { ", ends in \($0)" } ?? "")
+                + (countdown.map { ", ends in \($0)" } ?? idleSuffix)
         case .allowance:
-            return "\(label), \(shownValue)" + (countdown.map { ", resets in \($0)" } ?? "")
+            return "\(label), \(shownValue)" + (countdown.map { ", resets in \($0)" } ?? idleSuffix)
         }
     }
 

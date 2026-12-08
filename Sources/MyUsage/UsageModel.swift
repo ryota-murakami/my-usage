@@ -639,7 +639,7 @@ struct UsageReadDiagnostic {
         let timestamp = now()
         let rate = reading.refill.rate
         // A band CodeRabbit did not name leaves the refill panel out; only an empty week is "no activity" (#8).
-        let noActivity = reading.refill == .noActivity
+        let noActivity = reading.refill.isNoActivity
         let snapshot = SavedUsage(account: account, organization: organization,
                                   rate: rate, rateRetrieved: rate != nil || noActivity ? timestamp : nil,
                                   activity: reading.activity, activityRetrieved: timestamp,
@@ -650,7 +650,8 @@ struct UsageReadDiagnostic {
         hiddenForOtherAccount = false
         defaults.removeObject(forKey: Self.otherAccountKey)
         retryAfter = nil
-        canRecordVisibleRate = rate != nil
+        // Exclude quiet-week base-band estimates from visit-to-visit rate comparisons so deltas require observed events.
+        canRecordVisibleRate = rate != nil && !noActivity
         state = .ready
         // A renewal waits on while the reading comes from the sign-in it set out to replace.
         if !renewing || signedInUntil != renewingFrom { endWait() }
@@ -913,9 +914,9 @@ struct UsageReadDiagnostic {
         updateDelta()
     }
 
-    /// The comparison belongs to a reading verified in this run; a saved one shows none.
+    /// The comparison belongs to an observed reading verified in this run; saved or quiet-week readings show none.
     private func updateDelta() {
-        let live = state == .ready && verifiedThisRun
+        let live = state == .ready && verifiedThisRun && !noActivity
         previousRate = live && rate != nil && rate?.hourly != visitAnchor ? visitAnchor : nil
     }
 

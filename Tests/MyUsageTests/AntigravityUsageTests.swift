@@ -176,7 +176,14 @@ final class AntigravityUsageTests: XCTestCase {
         ])
         XCTAssertEqual(cards[2].lines, [
             .meter(label: "Weekly", usedPercent: 50, value: "50% left", ends: Date(timeIntervalSince1970: 1_796_811_003), kind: .allowance),
-            .meter(label: "5-hour", usedPercent: 0, value: "100% left", ends: nil, kind: .allowance)
+            .meter(label: "5-hour", usedPercent: 0, value: "100% left", ends: nil, kind: .allowance, idleChip: "5h window")
+        ])
+        let partialNoResetGroup = AntigravityUsage.Group(
+            id: "gemini", name: "Gemini Models",
+            buckets: [.init(metricID: "gemini-5h", window: .fiveHour, label: "5-hour", remaining: 0.4, resets: nil)]
+        )
+        XCTAssertEqual(AntigravityUsage.card(partialNoResetGroup, now: now).lines, [
+            .meter(label: "5-hour", usedPercent: 60, value: "40% left", ends: nil, kind: .allowance, idleChip: nil)
         ])
     }
 
@@ -393,10 +400,10 @@ final class AntigravityQuotaTests: XCTestCase {
         XCTAssertEqual(cli.calls, ["create", "markPending", "signIn", "usage", "accept"])
     }
 
-    // Value: protects=only manual .refresh invokes agy usage --json, while .scheduled and .popover return the saved
-    //   cards without running agy (matching OpenUsage and Google guidance); fails_when=background polling runs agy;
-    //   why_new=manual-refresh-only policy (#59); seam=FakeAntigravityCLI; no_claim=ProviderModel scheduling (tested separately)
-    func testOnlyManualRefreshRunsCLIWhileScheduledAndPopoverReturnSavedCardsWithoutRunningCLI() async {
+    // Value: protects=user-initiated .popover and .refresh invoke agy usage --json while unattended .scheduled timers/wakes
+    //   return the saved cards without running agy; fails_when=background polling runs agy or popover open stays stale;
+    //   why_new=Issue #69 Antigravity 5h reset countdown; seam=FakeAntigravityCLI; no_claim=ProviderModel 5m cooldown (tested separately)
+    func testPopoverAndManualRefreshRunCLIWhileScheduledReturnsSavedCardsWithoutRunningCLI() async {
         // Arrange
         let defaults = freshAntigravityDefaults()
         let cli = FakeAntigravityCLI()
@@ -406,18 +413,19 @@ final class AntigravityQuotaTests: XCTestCase {
 
         // Act
         let scheduled = await quota.refresh(.scheduled, now: now.addingTimeInterval(1_800))
+        let callsAfterScheduled = cli.calls.count
         let popover = await quota.refresh(.popover, now: now.addingTimeInterval(1_860))
-        let callsAfterAuto = cli.calls.count
         let manual = await quota.refresh(.refresh, now: now.addingTimeInterval(1_920))
 
         // Assert
-        XCTAssertEqual(callsAfterAuto, callsAfterConnect)
+        XCTAssertEqual(callsAfterScheduled, callsAfterConnect)
         XCTAssertEqual(scheduled.events, [])
-        XCTAssertEqual(popover.events, [])
         XCTAssertEqual(scheduled.snapshot.cards.first?.retrieved, now)
+        XCTAssertEqual(popover.events, [ProviderEvent(account: nil, code: .ready, detail: nil)])
+        XCTAssertEqual(popover.snapshot.cards.first?.retrieved, now.addingTimeInterval(1_860))
         XCTAssertEqual(manual.events, [ProviderEvent(account: nil, code: .ready, detail: nil)])
         XCTAssertEqual(manual.snapshot.cards.first?.retrieved, now.addingTimeInterval(1_920))
-        XCTAssertEqual(cli.calls.count, callsAfterConnect + 1)
+        XCTAssertEqual(cli.calls.count, callsAfterConnect + 2)
     }
 
     // Value: protects=re-sign-in persists the new profile and cards before attempting to remove the old profile, so a

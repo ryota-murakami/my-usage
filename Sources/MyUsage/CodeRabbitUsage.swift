@@ -22,8 +22,20 @@ enum CodeRabbitUsage {
     static let organizationHeader = "x-coderabbitai-organization"
     /// Length of the usage window the history query asks for, matching the official Personal Usage page.
     static let historyWindowDays = 7
+    /// Longer history window queried when the 7-day window has zero events/transitions so the user's `0-*` base band
+    /// can be read from recent history before falling back to ``defaultIdleBand``.
+    static let idleLookupWindowDays = 30
     /// Maximum number of events the history query asks for. See the type's documentation for why it is 500.
     static let historyLimit = 500
+
+    /// Base refill-rate band (`0-49` or `0+`) shown when the user has 0 PR reviews in the rolling 7-day window.
+    struct IdleBand: Equatable, Sendable {
+        let hourly: Double
+        let threshold: Int?
+    }
+
+    /// Standard CodeRabbit base band (`0-49`: `10 reviews/hour`, threshold `50`) used when 30-day history also holds no `0-*` record.
+    static let defaultIdleBand = IdleBand(hourly: 10, threshold: 50)
 
     // MARK: Results
 
@@ -60,12 +72,21 @@ enum CodeRabbitUsage {
         case bounded(hourly: Double, used: Int, threshold: Int, percent: Int, observed: Date, observedText: String)
         /// A band without an upper bound, such as `80+`: the card shows only the count, with no threshold or percentage.
         case openEnded(hourly: Double, used: Int, observed: Date, observedText: String)
-        /// The window holds neither an event nor a transition, and no day counts a decision: "No review activity in
-        /// the last 7 days".
-        case noActivity
+        /// The window holds neither an event nor a transition, and no day counts a decision: carries the resolved base
+        /// band (`0 out of threshold` at full hourly refill rate) alongside "No review activity in the last 7 days".
+        case quiet(IdleBand)
         /// The day totals count decisions, and neither an event nor a transition names the band. The card has no
         /// rate to show, and must not say there was no activity (#8).
         case bandUnknown
+
+        /// Convenience quiet-week refill using ``CodeRabbitUsage/defaultIdleBand`` (`10 reviews/hour`, threshold `50`).
+        static var noActivity: Refill { .quiet(CodeRabbitUsage.defaultIdleBand) }
+
+        /// True when this reading represents an empty 7-day activity window (``Refill/quiet(_:)``).
+        var isNoActivity: Bool {
+            if case .quiet = self { return true }
+            return false
+        }
     }
 
     /// A validated reading of `rateLimit.reviewCapacityUserHistory`: the refill card and the daily chart.
@@ -76,6 +97,12 @@ enum CodeRabbitUsage {
         let refill: Refill
         /// The daily chart. It always passes ``ActivityReading/isValid``.
         let activity: ActivityReading
+
+        /// Returns a copy with ``Refill/quiet(_:)`` updated to `band` when this reading had no 7-day activity.
+        func withIdleBand(_ band: IdleBand) -> UsageReading {
+            guard refill.isNoActivity else { return self }
+            return UsageReading(refill: .quiet(band), activity: activity)
+        }
     }
 
     /// The single failure every decoder throws when a response does not match what MyUsage expects.
@@ -128,10 +155,11 @@ enum CodeRabbitUsage {
     ///   - timeZoneID: The Mac's current IANA zone identifier. The server groups days in it and echoes it as `bucketTimeZone`.
     /// - Returns: A GET request with the history input and the organization header.
     static func historyRequest(cookie: String, userAgent: String, userName: String,
-                               organizationID: String, timeZoneID: String) -> URLRequest {
+                               organizationID: String, timeZoneID: String,
+                               windowDays: Int = historyWindowDays) -> URLRequest {
         let input: [String: Any] = [
             "username": userName,
-            "windowDays": historyWindowDays,
+            "windowDays": windowDays,
             "limit": historyLimit,
             "timeZone": timeZoneID,
             "deferFindings": true
@@ -291,6 +319,60 @@ enum CodeRabbitUsage {
             throw FormatError(rule: "band_label")
         }
         return UsageReading(refill: refill, activity: activity)
+    }
+
+    /// Extracts the newest `0-<hi>` or `0+` base refill band across all `events` and `transitions` of a 30-day
+    /// `rateLimit.reviewCapacityUserHistory` body.
+    ///
+    /// Inspects every array element rather than ``HistoryPayload``'s `FirstElement`/`LastElement` so a more recent
+    /// higher band (`50-79`) earlier in the 30-day window cannot hide the `0-49` base band.
+    ///
+    /// - Parameter data: Raw response body from `rateLimit.reviewCapacityUserHistory` (`windowDays: 30`).
+    /// - Returns: The discovered base band, or `nil` when the response carries no `0-*` / `0+` record.
+    static func idleBand(from data: Data) -> IdleBand? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = root["result"] as? [String: Any],
+              var payload = result["data"] as? [String: Any] else { return nil }
+        if let json = payload["json"] as? [String: Any], Set(payload.keys).isSubset(of: ["json", "meta"]) {
+            payload = json
+        }
+        var best: (band: IdleBand, at: Date?)?
+        func inspect(_ entries: Any?, timestampKey: String) {
+            guard let list = entries as? [[String: Any]] else { return }
+            for entry in list {
+                guard let label = entry["bucket_label"] as? String,
+                      let number = entry["reviews_per_hour"] as? NSNumber,
+                      CFGetTypeID(number) != CFBooleanGetTypeID() else { continue }
+                let hourly = number.doubleValue
+                guard hourly.isFinite, hourly >= 0 else { continue }
+                let band: IdleBand
+                if let match = label.wholeMatch(of: #/0-(\d+)/#) {
+                    guard let upper = Int(match.1), upper >= 0, upper < Int.max else { continue }
+                    band = IdleBand(hourly: hourly, threshold: upper + 1)
+                } else if label == "0+" {
+                    band = IdleBand(hourly: hourly, threshold: nil)
+                } else {
+                    continue
+                }
+                let date = (entry[timestampKey] as? String).flatMap { try? timestamp($0) }
+                // Prefer the record with the newest timestamp when both events and transitions contain a 0-* band.
+                if let current = best {
+                    if let date, let existingDate = current.at, date > existingDate {
+                        best = (band, date)
+                    } else if current.at == nil, date != nil {
+                        best = (band, date)
+                    }
+                } else {
+                    best = (band, date)
+                }
+            }
+        }
+        // `events` arrive newest-first; `transitions` arrive oldest-first, so reverse transitions before scanning.
+        inspect(payload["events"], timestampKey: "created_at")
+        if let transitions = payload["transitions"] as? [[String: Any]] {
+            inspect(Array(transitions.reversed()), timestampKey: "changed_at")
+        }
+        return best?.band
     }
 
     /// Returns the tRPC error code, such as `UNAUTHORIZED` or `BAD_REQUEST`, from an error response body.
@@ -460,7 +542,10 @@ extension CodeRabbitUsage.Refill {
         case .openEnded(let hourly, let used, _, let observedText):
             // No upper bound: the card shows the count alone.
             return RateReading(hourly: hourly, used: used, threshold: nil, percent: nil, observed: observedText)
-        case .noActivity, .bandUnknown:
+        case .quiet(let band):
+            return RateReading(hourly: band.hourly, used: 0, threshold: band.threshold,
+                               percent: band.threshold != nil ? 0 : nil, observed: nil)
+        case .bandUnknown:
             return nil
         }
     }

@@ -538,6 +538,98 @@ final class ChromeCookieReaderTests: XCTestCase {
         XCTAssertEqual(sessions, [SessionCredential(value: "fake-new-profile-session", expires: inThreeDays)])
     }
 
+    // MARK: Isolated Chrome sign-in directories (#69)
+
+    // Value: protects=IsolatedChromeSignIn creates 0700 UUID directories, detects broken SingletonLock symlinks via
+    //   lstat + PID liveness (never fileExists), prunes only unlocked stale folders, and ChromeSiteCookieStore
+    //   reads scoped isolated directories without leaking main Chrome cookies; fails_when=FileManager.fileExists misses
+    //   broken SingletonLock symlinks and deletes a live Chrome user-data-dir, or scoped reads pull from main Chrome;
+    //   why_new=isolated Claude Console multi-account sign-in (#69); seam=FakeChrome + temp folder; no_claim=live Chrome
+    func testIsolatedChromeSignInDetectsLiveSingletonLockPrunesStaleFoldersAndScopesCookieReads() async throws {
+        // Arrange 1: IsolatedChromeSignIn directory permissions, SingletonLock symlink PID check, and pruning.
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("MyUsageIsolatedTests-" + UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+
+        let liveDir = try IsolatedChromeSignIn.createDirectory(in: root)
+        let staleUnlockedDir = try IsolatedChromeSignIn.createDirectory(in: root)
+        let youngUnlockedDir = try IsolatedChromeSignIn.createDirectory(in: root)
+
+        let livePermissions = (try fm.attributesOfItem(atPath: liveDir.path)[.posixPermissions] as? NSNumber)?.intValue
+        // Chrome's SingletonLock is an intentionally broken symlink whose target ends in "-<pid>".
+        try fm.createSymbolicLink(
+            atPath: liveDir.appendingPathComponent("SingletonLock").path,
+            withDestinationPath: "fake-host-\(getpid())"
+        )
+        try fm.createSymbolicLink(
+            atPath: staleUnlockedDir.appendingPathComponent("SingletonLock").path,
+            withDestinationPath: "fake-host-999999"
+        )
+        let twoHoursAgo = now.addingTimeInterval(-7_200)
+        try fm.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: liveDir.path)
+        try fm.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: staleUnlockedDir.path)
+        try fm.setAttributes([.modificationDate: now], ofItemAtPath: youngUnlockedDir.path)
+
+        // Arrange 2: Scoped cookie reader reads ONLY the isolated directory while extraDataFolders discovers it too.
+        let mainChrome = try makeFakeChrome(password: password)
+        try mainChrome.setCookie(hostKey: ".platform.claude.com", name: "sessionKey", value: "fake-main-session",
+                                 expires: inThreeDays, encryptedWith: password)
+        let isolatedRoot = try makeFakeChrome(password: password)
+        try isolatedRoot.setCookie(hostKey: ".platform.claude.com", name: "sessionKey", value: "fake-isolated-session",
+                                   expires: inThreeDays, encryptedWith: password)
+        let isolatedDataDir = isolatedRoot.dataFolder
+        let keychain = mainChrome.keychain
+        let reader = ChromeCookieReader(
+            homes: [mainChrome.home],
+            temporaryDirectory: mainChrome.copies,
+            keychain: { keychain.answer(allowInteraction: $0) }
+        )
+        let store = ChromeSiteCookieStore(reader: reader)
+        let blockedHome = root.appendingPathComponent("blocked-home", isDirectory: true)
+        let blockedStore = ChromeSiteCookieStore(reader: ChromeCookieReader(
+            homes: [blockedHome],
+            temporaryDirectory: mainChrome.copies,
+            keychain: { keychain.answer(allowInteraction: $0) },
+            access: { .blocked }
+        ))
+
+        // Act
+        let liveLockedBefore = IsolatedChromeSignIn.isLocked(liveDir)
+        let deadLockedBefore = IsolatedChromeSignIn.isLocked(staleUnlockedDir)
+        IsolatedChromeSignIn.pruneStaleDirectories(in: root, maxAge: 3_600, now: now)
+        IsolatedChromeSignIn.removeDirectoryIfUnlocked(liveDir)
+        let remainingDirs = Set(IsolatedChromeSignIn.existingDirectories(in: root).map(\.lastPathComponent))
+
+        let scopedSessions = try await store.sessions(
+            in: isolatedDataDir, host: "platform.claude.com", required: "sessionKey",
+            only: ["sessionKey"], interactive: false, now: now
+        )
+        let unscopedSessions = try await store.sessions(
+            host: "platform.claude.com", required: "sessionKey",
+            only: ["sessionKey"], interactive: false, now: now
+        )
+        var blockedError: Error?
+        do {
+            _ = try await blockedStore.sessions(
+                host: "platform.claude.com", required: "sessionKey",
+                only: ["sessionKey"], interactive: false, now: now
+            )
+        } catch {
+            blockedError = error
+        }
+        let isolatedStamp = store.stamp(in: isolatedDataDir)
+
+        // Assert: unscoped reads ignore isolated sign-in directories (no resurrection, no masking of TCC blocks).
+        XCTAssertEqual(livePermissions, 0o700)
+        XCTAssertTrue(liveLockedBefore)
+        XCTAssertFalse(deadLockedBefore)
+        XCTAssertEqual(remainingDirs, [liveDir.lastPathComponent, youngUnlockedDir.lastPathComponent])
+        XCTAssertEqual(scopedSessions.flatMap(\.cookies).map(\.value), ["fake-isolated-session"])
+        XCTAssertEqual(unscopedSessions.flatMap(\.cookies).map(\.value), ["fake-main-session"])
+        XCTAssertEqual(blockedError as? ChromeStoreError, .dataBlocked)
+        XCTAssertNotNil(isolatedStamp)
+    }
+
     // MARK: Helpers
 
     /// The copies of a database the reader had made at the moments it was looked at.

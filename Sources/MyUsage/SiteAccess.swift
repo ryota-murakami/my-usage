@@ -1,3 +1,5 @@
+import AppKit
+import Darwin
 import Foundation
 import LocalAuthentication
 import Security
@@ -102,6 +104,140 @@ protocol SiteCookieStore: Sendable {
     /// owner to sign in, without the press the Safety rule requires for a cookie read. `nil` means Chrome has no
     /// cookie file to watch.
     func stamp() -> String?
+
+    /// Whether this store supports opening an isolated Chrome `--user-data-dir` window for multi-account sign-in.
+    var supportsIsolatedSignIn: Bool { get }
+
+    /// Reads sessions from one specific isolated Chrome `--user-data-dir` only.
+    func sessions(in directory: URL, host: String, required: String?, only: Set<String>?,
+                  interactive: Bool, now: Date) async throws -> [SiteCookieSession]
+
+    /// Cookie-file stamp for one specific isolated Chrome `--user-data-dir`, or `nil` before Chrome writes its cookie file.
+    func stamp(in directory: URL) -> String?
+}
+
+extension SiteCookieStore {
+    var supportsIsolatedSignIn: Bool { false }
+
+    func sessions(in directory: URL, host: String, required: String?, only: Set<String>?,
+                  interactive: Bool, now: Date) async throws -> [SiteCookieSession] {
+        []
+    }
+
+    func stamp(in directory: URL) -> String? { nil }
+}
+
+/// Manages ephemeral isolated Google Chrome `--user-data-dir` directories for multi-account Claude Console sign-in.
+///
+/// Signing out on `platform.claude.com` inside a shared Chrome profile revokes that `sessionKey` on Anthropic's server
+/// (`403 account_session_invalid`). Launching a separate Chrome instance with `--user-data-dir` lets the owner sign in
+/// to an additional account (with full Google OAuth, Apple Sign-In, and Passkey support) without touching or logging
+/// out any existing Chrome session, while encrypting cookies with the same macOS `Chrome Safe Storage` Keychain entry.
+enum IsolatedChromeSignIn {
+    /// Root folder under Application Support holding ephemeral `<UUID>` Chrome user-data directories.
+    static var defaultRoot: URL {
+        URL.applicationSupportDirectory
+            .appending(path: CodeRabbitSession.installedBundleIdentifier)
+            .appending(path: "ChromeSignIn")
+    }
+
+    /// Creates a fresh `0700` `<UUID>` directory inside `root` for one isolated sign-in window.
+    static func createDirectory(in root: URL = defaultRoot) throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        return directory
+    }
+
+    /// Returns existing isolated `<UUID>` directories under `root`, oldest first.
+    static func existingDirectories(in root: URL = defaultRoot) -> [URL] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return entries.filter { entry in
+            UUID(uuidString: entry.lastPathComponent) != nil
+                && (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        }.sorted { lhs, rhs in
+            let leftDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rightDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return leftDate < rightDate
+        }
+    }
+
+    /// Whether a live Chrome instance currently holds `SingletonLock` inside `directory`.
+    ///
+    /// On macOS, Chromium creates `SingletonLock` as a symlink whose target ends in `-<pid>` (which appears broken to
+    /// `fileExists(atPath:)`), so `attributesOfItem(atPath:)` (`lstat`) and `kill(pid, 0)` liveness are used.
+    static func isLocked(_ directory: URL) -> Bool {
+        let lockPath = directory.appendingPathComponent("SingletonLock").path
+        guard (try? FileManager.default.attributesOfItem(atPath: lockPath)) != nil else { return false }
+        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: lockPath),
+              let dash = target.lastIndex(of: "-"),
+              let pid = Int32(target[target.index(after: dash)...]),
+              pid > 0 else {
+            return true
+        }
+        return kill(pid, 0) == 0 || errno == EPERM
+    }
+
+    /// Deletes `directory` immediately if no live Chrome process holds `SingletonLock`.
+    static func removeDirectoryIfUnlocked(_ directory: URL) {
+        guard !isLocked(directory) else { return }
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    /// Deletes `directory` immediately if unlocked, or polls in the background until Chrome closes and releases it.
+    static func removeDirectoryWhenUnlocked(
+        _ directory: URL, pollInterval: Duration = .seconds(5), maxAttempts: Int = 720
+    ) {
+        removeDirectoryIfUnlocked(directory)
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        Task.detached(priority: .background) {
+            for _ in 0..<maxAttempts {
+                try? await Task.sleep(for: pollInterval)
+                guard !Task.isCancelled, FileManager.default.fileExists(atPath: directory.path) else { return }
+                removeDirectoryIfUnlocked(directory)
+                if !FileManager.default.fileExists(atPath: directory.path) { return }
+            }
+        }
+    }
+
+    /// Removes unlocked isolated sign-in directories older than `maxAge`, leaving active or newly created ones intact.
+    static func pruneStaleDirectories(
+        in root: URL = defaultRoot, keeping active: URL? = nil, maxAge: TimeInterval = 600, now: Date = Date()
+    ) {
+        let fm = FileManager.default
+        for directory in existingDirectories(in: root) {
+            if let active, directory.standardizedFileURL == active.standardizedFileURL { continue }
+            guard !isLocked(directory) else { continue }
+            let modified = (try? directory.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            guard now.timeIntervalSince(modified) >= maxAge else { continue }
+            try? fm.removeItem(at: directory)
+        }
+    }
+
+    /// Launches a separate Google Chrome instance pointed at `userDataDirectory` opening `url`.
+    static func open(_ url: URL, userDataDirectory: URL) async -> ChromeOpening {
+        guard let chrome = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") else {
+            return .notInstalled
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        configuration.activates = true
+        configuration.arguments = [
+            "--user-data-dir=\(userDataDirectory.path)",
+            "--no-first-run",
+            "--no-default-browser-check",
+            url.absoluteString
+        ]
+        return await withCheckedContinuation { continuation in
+            NSWorkspace.shared.openApplication(at: chrome, configuration: configuration) { _, error in
+                continuation.resume(returning: error == nil ? .opened : .failed)
+            }
+        }
+    }
 }
 
 /// Stands in for Chrome outside the installed bundle: it holds no sign-in and reads nothing.
@@ -118,8 +254,9 @@ struct EmptySiteCookieStore: SiteCookieStore {
 /// Safe Storage key is asked for, and the cleanup of copies an interrupted read left behind are the reader's. This
 /// type chooses, per profile, the cookies a request to the site would carry.
 struct ChromeSiteCookieStore: SiteCookieStore {
-    /// Reads Chrome's store. Tests pass one over a fake Chrome in a temporary folder and a fake Keychain.
+    /// Reads Chrome's main store. Isolated sign-in windows are read only through ``sessions(in:host:required:only:interactive:now:)``.
     var reader = ChromeCookieReader()
+    var supportsIsolatedSignIn = true
 
     func sessions(host: String, required: String?, only: Set<String>?,
                   interactive: Bool, now: Date) async throws -> [SiteCookieSession] {
@@ -130,7 +267,18 @@ struct ChromeSiteCookieStore: SiteCookieStore {
         }
     }
 
+    func sessions(in directory: URL, host: String, required: String?, only: Set<String>?,
+                  interactive: Bool, now: Date) async throws -> [SiteCookieSession] {
+        let isolatedReader = reader.scoped(to: [directory])
+        return try await ChromeCookieReader.offPool {
+            try Self.sessions(reading: isolatedReader, host: host, required: required, only: only,
+                              interactive: interactive, now: now)
+        }
+    }
+
     func stamp() -> String? { reader.stamp() }
+
+    func stamp(in directory: URL) -> String? { reader.scoped(to: [directory]).stamp() }
 
     /// The read itself, on the reader's queue.
     private static func sessions(reading reader: ChromeCookieReader, host: String, required: String?,

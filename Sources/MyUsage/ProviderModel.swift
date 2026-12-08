@@ -81,6 +81,9 @@ struct ProviderOutcome: Sendable {
     var events: [ProviderEvent] = []
     /// Set by a press only.
     var result: ConnectResult?
+    /// True when the press found no new account and repaired no broken account, so an isolated Chrome sign-in window
+    /// should open and watch for a new sign-in without logging out existing accounts.
+    var launchIsolatedSignIn = false
 }
 
 /// What a Remove or Disconnect came to: the state to show, and why the account stayed when it did.
@@ -117,6 +120,12 @@ protocol QuotaSource: Sendable {
     /// Keychain, so that ``ProviderModel`` may watch for the owner's sign-in after a press found none. `nil` means
     /// there is nothing to watch, so the model keeps the old "sign in, then press again" step.
     func signInStamp() async -> String?
+    /// Cookie-file stamp for one isolated Chrome `--user-data-dir`, or `nil` before Chrome writes a cookie file there.
+    func isolatedSignInStamp(in directory: URL) async -> String?
+
+    /// Imports sign-ins from one specific isolated Chrome `--user-data-dir` only.
+    func connectIsolated(in directory: URL, now: Date) async -> ProviderOutcome
+
     /// Whether the provider's Connect press uses an interactive browser + pasted-code CLI login (Antigravity) rather
     /// than reading Chrome's cookie store.
     nonisolated var supportsInteractiveCodeSignIn: Bool { get }
@@ -145,6 +154,12 @@ extension QuotaSource {
 
     /// A source that does not read Chrome has no stamp, so by default there is nothing to watch.
     func signInStamp() async -> String? { nil }
+
+    func isolatedSignInStamp(in directory: URL) async -> String? { nil }
+
+    func connectIsolated(in directory: URL, now: Date) async -> ProviderOutcome {
+        await connect(now: now)
+    }
 
     nonisolated var supportsInteractiveCodeSignIn: Bool { false }
 
@@ -198,16 +213,21 @@ struct ProviderText: Sendable {
     /// provider whose cards are not accounts, such as Antigravity's groups of models.
     var removesWholeProvider = false
     /// Whether launch, 30-minute timer, wake and popover-open trigger refreshes automatically. Antigravity sets this
-    /// to `false` to match OpenUsage and Google's manual-refresh guidance.
+    /// to `false` so unattended background timers and wakes never poll `agy`.
     var refreshesAutomatically = true
+    /// Optional cooldown (in seconds) allowing user-initiated popover opens (`willOpen()`) to refresh a provider
+    /// whose ``refreshesAutomatically`` is `false` (such as Antigravity's 5-minute popover cooldown).
+    var popoverRefreshInterval: TimeInterval? = nil
+    /// Whether the section's offered Sign In / Install link opens in the system default browser rather than requiring Google Chrome.
+    var usesDefaultBrowserForSignIn = false
     /// Progress line shown while a Connect press is running.
     var pressProgress = "Reading your sign-in from Chrome…"
 }
 
 /// The colour a further provider's section draws its gauges in: blue for the Claude Console, violet for Muse,
-/// green for Antigravity, and teal for Vercel.
+/// green for Antigravity, teal for Vercel, and orange for CodeRabbit CLI.
 enum ProviderAccent: Sendable {
-    case blue, violet, green, teal
+    case blue, violet, green, teal, orange
 }
 
 /// Limits every provider with several accounts keeps.
@@ -293,6 +313,9 @@ enum ProviderOffer: Equatable {
     private let source: QuotaSource
     private let now: () -> Date
     private let openInChrome: (URL) async -> ChromeOpening
+    private let prepareIsolatedDirectory: () throws -> URL
+    private let openIsolatedInChrome: (URL, URL) async -> ChromeOpening
+    private let cleanupIsolatedDirectory: (URL) -> Void
     private let openSettings: (URL) -> Bool
     private let openBrowserURL: (URL) -> Bool
     private let copyToPasteboard: (String) -> Void
@@ -305,6 +328,8 @@ enum ProviderOffer: Equatable {
 
     private var task: Task<Void, Never>?
     private var press: Task<Void, Never>?
+    private var pressGeneration = 0
+    private var activeWatchPress = false
     /// Active removal task so a subsequent connect or refresh waits for Disconnect to finish first.
     private var removal: Task<Void, Never>?
     private var removalGeneration = 0
@@ -313,6 +338,8 @@ enum ProviderOffer: Equatable {
     private var reopening = false
     /// The watch that waits for the owner's sign-in after a press found none; `nil` when none runs.
     private var signInWatch: Task<Void, Never>?
+    /// Isolated Chrome `--user-data-dir` currently watched by ``signInWatch``, cleaned up once unlocked.
+    private var activeIsolatedDirectory: URL?
     /// Continuation feeding the pasted OAuth code/URL to an active interactive CLI sign-in.
     private var interactiveCodeContinuation: AsyncStream<String>.Continuation?
     /// Counts interactive sign-ins so a cancelled login's late callbacks cannot overwrite a newer attempt.
@@ -333,6 +360,16 @@ enum ProviderOffer: Equatable {
     init(source: QuotaSource, text: ProviderText,
          now: @escaping () -> Date = Date.init,
          openInChrome: @escaping (URL) async -> ChromeOpening = UsageModel.openInChrome,
+         prepareIsolatedDirectory: @escaping () throws -> URL = {
+             IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 0)
+             return try IsolatedChromeSignIn.createDirectory()
+         },
+         openIsolatedInChrome: @escaping (URL, URL) async -> ChromeOpening = { url, dir in
+             await IsolatedChromeSignIn.open(url, userDataDirectory: dir)
+         },
+         cleanupIsolatedDirectory: @escaping (URL) -> Void = { dir in
+             IsolatedChromeSignIn.removeDirectoryWhenUnlocked(dir)
+         },
          openSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
          openBrowserURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
          copyToPasteboard: @escaping (String) -> Void = { text in
@@ -349,6 +386,9 @@ enum ProviderOffer: Equatable {
         self.text = text
         self.now = now
         self.openInChrome = openInChrome
+        self.prepareIsolatedDirectory = prepareIsolatedDirectory
+        self.openIsolatedInChrome = openIsolatedInChrome
+        self.cleanupIsolatedDirectory = cleanupIsolatedDirectory
         self.openSettings = openSettings
         self.openBrowserURL = openBrowserURL
         self.copyToPasteboard = copyToPasteboard
@@ -431,7 +471,7 @@ enum ProviderOffer: Equatable {
     ///
     /// - Returns: The press. Await it to observe when its result was applied.
     @discardableResult func connect() -> Task<Void, Never> {
-        if let press { return press }
+        if let press, !activeWatchPress || waitingForSignIn { return press }
         // A watch from a press that found no sign-in is already reading Chrome for this provider, so a re-press
         // joins it rather than starting a second read.
         if let signInWatch { return signInWatch }
@@ -664,16 +704,26 @@ enum ProviderOffer: Equatable {
     private func startPress(forWatch: Bool) -> Task<Void, Never> {
         let running = task
         let pendingRemoval = removal
+        let priorPress = press
+        pressGeneration += 1
+        let token = pressGeneration
+        activeWatchPress = forWatch
         // The click shows at once: a press that waits for a running read would otherwise look like no press.
         pressing = true
         busy = true
-        pressWaits = running != nil || pendingRemoval != nil
+        pressWaits = running != nil || pendingRemoval != nil || priorPress != nil
         let started = Task { [weak self, source] in
             await pendingRemoval?.value
             await running?.value
+            await priorPress?.value
             guard let self else { return }
-            defer { self.press = nil }
-            self.pressWaits = false
+            defer {
+                if self.pressGeneration == token {
+                    self.press = nil
+                    self.activeWatchPress = false
+                }
+            }
+            if self.pressGeneration == token { self.pressWaits = false }
             // The watch's baseline is taken before the read, so a sign-in Chrome saves while the read runs still
             // changes the token the watch compares against. The watch takes its own token before each of its reads.
             var baseline: String?
@@ -683,14 +733,23 @@ enum ProviderOffer: Equatable {
             self.show(outcome.snapshot)
             self.log(outcome.events, trigger: .signIn, since: begun)
             self.lastReadEnded = self.now()
-            self.pressing = false
-            self.busy = false
+            if self.pressGeneration == token {
+                self.pressing = false
+                self.busy = self.task != nil
+            }
             if forWatch {
                 // Cancel while the read ran: its accounts are shown above, and the wait stays ended.
                 guard self.waitingForSignIn else { return }
                 // Chrome's write was not the sign-in MyUsage waits for, so the watch keeps going.
                 if case .noSignIn = outcome.result { return }
                 self.finishWaiting(settling: outcome.result)
+                return
+            }
+            if outcome.launchIsolatedSignIn, let isolatedDir = try? self.prepareIsolatedDirectory() {
+                self.beginWaitingForIsolatedSignIn(in: isolatedDir)
+                self.reopening = true
+                self.onShowRequested?()
+                self.reopening = false
                 return
             }
             // A press that found no sign-in opens the page in Chrome and watches for the owner to sign in there, so
@@ -770,10 +829,105 @@ enum ProviderOffer: Equatable {
         offer = .signIn
     }
 
+    /// Launches an isolated Chrome `--user-data-dir` window and watches ONLY that directory's cookie database so the
+    /// owner can sign in to an additional account without logging out existing Chrome sessions.
+    private func beginWaitingForIsolatedSignIn(in directory: URL) {
+        waitingForSignIn = true
+        activeIsolatedDirectory = directory
+        notice = ""
+        offer = nil
+        signInWatch = Task { [weak self] in
+            await self?.watchIsolatedSignIn(in: directory)
+        }
+    }
+
+    private func watchIsolatedSignIn(in directory: URL) async {
+        defer {
+            if activeIsolatedDirectory == directory {
+                activeIsolatedDirectory = nil
+                cleanupIsolatedDirectory(directory)
+            }
+        }
+        let launchResult = await openIsolatedInChrome(text.signInURL, directory)
+        guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
+        switch launchResult {
+        case .opened:
+            break
+        case .notInstalled:
+            waitingForSignIn = false
+            signInWatch = nil
+            notice = "Google Chrome isn’t installed."
+            return
+        case .failed:
+            waitingForSignIn = false
+            signInWatch = nil
+            notice = "Couldn’t open Google Chrome."
+            return
+        }
+        var seen: String? = nil
+        let deadline = ContinuousClock.now + .seconds(signInWaitLimit)
+        while !Task.isCancelled, ContinuousClock.now < deadline {
+            try? await Task.sleep(nanoseconds: UInt64(signInPollInterval * 1_000_000_000))
+            guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
+            let current = await source.isolatedSignInStamp(in: directory)
+            guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
+            guard current != nil, current != seen else { continue }
+            seen = current
+            await startIsolatedWatchPress(in: directory).value
+            guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
+        }
+        if !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory { finishWaitingTimedOut() }
+    }
+
+    /// Performs one serialized cookie check inside `directory` for ``watchIsolatedSignIn(in:)``.
+    private func startIsolatedWatchPress(in directory: URL) -> Task<Void, Never> {
+        let running = task
+        let pendingRemoval = removal
+        let priorPress = press
+        pressGeneration += 1
+        let token = pressGeneration
+        activeWatchPress = true
+        pressing = true
+        busy = true
+        pressWaits = running != nil || pendingRemoval != nil || priorPress != nil
+        let started = Task { [weak self, source] in
+            await pendingRemoval?.value
+            await running?.value
+            await priorPress?.value
+            guard let self else { return }
+            defer {
+                if self.pressGeneration == token {
+                    self.press = nil
+                    self.activeWatchPress = false
+                }
+            }
+            if self.pressGeneration == token { self.pressWaits = false }
+            let begun = DispatchTime.now().uptimeNanoseconds
+            let outcome = await source.connectIsolated(in: directory, now: self.now())
+            self.show(outcome.snapshot)
+            if !outcome.events.isEmpty { self.log(outcome.events, trigger: .signIn, since: begun) }
+            self.lastReadEnded = self.now()
+            if self.pressGeneration == token {
+                self.pressing = false
+                self.busy = self.task != nil
+            }
+            guard self.waitingForSignIn else { return }
+            if case .noSignIn = outcome.result { return }
+            if outcome.launchIsolatedSignIn { return }
+            self.finishWaiting(settling: outcome.result)
+        }
+        press = started
+        return started
+    }
+
     /// Stops waiting for a sign-in and clears the waiting line. Called by the section's Cancel button.
     func cancelWaiting() {
         signInWatch?.cancel()
         signInWatch = nil
+        if let dir = activeIsolatedDirectory {
+            activeIsolatedDirectory = nil
+            cleanupIsolatedDirectory(dir)
+        }
         waitingForSignIn = false
         notice = ""
         offer = nil
@@ -798,9 +952,21 @@ enum ProviderOffer: Equatable {
         notice = ""
         // The offered step belongs to that sentence: alone it would be a button that nothing explains.
         offer = nil
-        guard text.refreshesAutomatically else { return }
-        if let lastReadEnded, now().timeIntervalSince(lastReadEnded) < Self.freshness { return }
-        read(.popover)
+        if text.refreshesAutomatically {
+            if let lastReadEnded, now().timeIntervalSince(lastReadEnded) < Self.freshness { return }
+            read(.popover)
+        } else if let interval = text.popoverRefreshInterval {
+            // Refresh immediately if any meter expired since the last read attempt; otherwise enforce `interval`
+            // so a failed offline refresh cannot re-run on every rapid reopen.
+            let expiredSinceLastRead = cards.contains { card in
+                card.lines.contains { line in
+                    guard case .meter(_, _, _, let ends, _, _) = line, let ends else { return false }
+                    return ends <= clock && (lastReadEnded.map { ends > $0 } ?? true)
+                }
+            }
+            if !expiredSinceLastRead, let lastReadEnded, now().timeIntervalSince(lastReadEnded) < interval { return }
+            read(.popover)
+        }
     }
 
     /// One catch-up read after the Mac wakes, when the last read is older than `interval`.
@@ -853,16 +1019,17 @@ enum ProviderOffer: Equatable {
         let runningPress = press
         if interactiveSignInActive { cancelInteractiveSignIn() }
         if tokenSignInActive { cancelTokenSignIn() }
-        // Cancel an in-flight manual CLI refresh too so its subprocess stops before the profile folder is removed.
+        // Cancel an in-flight CLI or whole-provider refresh so its subprocess stops before credentials are removed.
         let runningRefresh = task
-        if source.supportsInteractiveCodeSignIn { runningRefresh?.cancel() }
+        let cancelsRefresh = source.supportsInteractiveCodeSignIn || text.removesWholeProvider
+        if cancelsRefresh { runningRefresh?.cancel() }
         let priorRemoval = removal
         removalGeneration += 1
         let token = removalGeneration
         let started = Task { [weak self, source] in
             await priorRemoval?.value
             await runningPress?.value
-            if source.supportsInteractiveCodeSignIn { await runningRefresh?.value }
+            if cancelsRefresh { await runningRefresh?.value }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.remove(id)
             guard let self else { return }
@@ -887,7 +1054,7 @@ enum ProviderOffer: Equatable {
     /// Opens the provider's sign-in page (or CLI install guide for interactive CLI providers). Called by the section's
     /// offered Sign In / Install button.
     @discardableResult func signIn() -> Task<Void, Never> {
-        if source.supportsInteractiveCodeSignIn {
+        if source.supportsInteractiveCodeSignIn || text.usesDefaultBrowserForSignIn {
             if !openBrowserURL(text.signInURL) { notice = "Couldn’t open your browser." }
             return Task {}
         }
@@ -948,7 +1115,8 @@ enum ProviderOffer: Equatable {
             notice = ""
         case .problem(let problem):
             notice = Self.pressCaption(for: problem, provider: text.name, button: text.button)
-            if case .unavailable(let status) = problem, status == AntigravityUsage.cliMissing {
+            if case .unavailable(let status) = problem,
+               status == AntigravityUsage.cliMissing || status == CodeRabbitCLIUsage.cliMissing {
                 offer = .signIn
             }
         case .signInEnded:
@@ -981,6 +1149,10 @@ enum ProviderOffer: Equatable {
     ///   - button: The title of the provider's button.
     static func caption(for problem: QuotaProblem, provider: String, button: String) -> String {
         // Antigravity and Vercel have their own auth mechanisms, so Chrome wording would be wrong for them.
+        if provider == ClaudeConsole.text.name,
+           let sentence = ClaudeConsole.caption(for: problem, button: button, pressed: false) { return sentence }
+        if provider == CodeRabbitCLIUsage.text.name,
+           let sentence = CodeRabbitCLIUsage.caption(for: problem, button: button, pressed: false) { return sentence }
         if provider == AntigravityUsage.text.name,
            let sentence = AntigravityUsage.caption(for: problem, button: button, pressed: false) { return sentence }
         if provider == VercelUsage.text.name,
@@ -1014,6 +1186,10 @@ enum ProviderOffer: Equatable {
     ///   - provider: The provider's name, such as `Muse`.
     ///   - button: The title of the provider's button.
     static func pressCaption(for problem: QuotaProblem, provider: String, button: String) -> String {
+        if provider == ClaudeConsole.text.name,
+           let sentence = ClaudeConsole.caption(for: problem, button: button, pressed: true) { return sentence }
+        if provider == CodeRabbitCLIUsage.text.name,
+           let sentence = CodeRabbitCLIUsage.caption(for: problem, button: button, pressed: true) { return sentence }
         if provider == AntigravityUsage.text.name,
            let sentence = AntigravityUsage.caption(for: problem, button: button, pressed: true) { return sentence }
         if provider == VercelUsage.text.name,

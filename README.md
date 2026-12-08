@@ -3,6 +3,7 @@
 MyUsage is a personal Apple Silicon menu bar app. Click its icon in the menu bar, four small gauge tracks like the bars of the app icon unless you pick another in **Menu Bar Icon**, to see, in one popover:
 
 - **CodeRabbit**: the refill rate and the Daily activity chart of your own Personal Usage in the **laststance** organization.
+- **CodeRabbit CLI**: in an independent section of its own, your rolling hourly `coderabbit` CLI review allowances (`Included` per repository) and your billing-period CLI spend, review count and reset countdown, read through `coderabbit usage --agent`.
 - **Claude Console**: the API credit of your Console organizations, for every Anthropic account you add. Each grant shows what is left and the time until it ends, and the last row is the balance.
 - **Muse**: how much of your weekly allowance is used, and the time until it resets.
 - **Antigravity**: for **Gemini Models**, **Gemini 4 Argon** (when reported), and **Claude and GPT models**, the share left of the weekly limit and of the five-hour limit, and the time until each resets, read through Google's official `agy` CLI (`>= 1.5.22`) in the same way as [OpenUsage](https://github.com/robinebers/openusage).
@@ -38,18 +39,19 @@ open /Applications/MyUsage.app --args --show
 | Section | Its button | Sign in to this in Chrome first |
 |---|---|---|
 | CodeRabbit | **Use Chrome Sign-In** | `app.coderabbit.ai` |
-| Claude Console | **Add Account** | `platform.claude.com` |
+| CodeRabbit CLI | **Connect CodeRabbit CLI** | Nothing in Chrome: install the official `coderabbit` CLI and run `coderabbit auth login` in Terminal |
+| Claude Console | **Add Account** | `platform.claude.com` for the first account; pressing **Add Account** when an account is already stored opens an isolated Chrome window so existing accounts stay signed in |
 | Muse | **Connect Muse** | `muse.ai` |
 | Antigravity | **Connect Antigravity** | Nothing in Chrome: install Google's official `agy` CLI (`>= 1.5.22`), sign in with Google in your browser, and paste the code or callback link |
 | Vercel | **Connect Vercel** | Nothing in Chrome: paste a Vercel API token scoped to the **Laststance** team |
 
-At the first press of any of the first three:
+At the first press of **Use Chrome Sign-In** (CodeRabbit), **Add Account** (Claude Console), or **Connect Muse**:
 
 1. On macOS 27, macOS keeps other apps away from Chrome's data and does not ask, so the press ends with a "Data Access Blocked" notification, and the section says that macOS blocked MyUsage from Google Chrome's data. Press **Open System Settings** there. It opens **Privacy & Security → Files & Folders**. Turn on **Google Chrome** under MyUsage and let macOS reopen MyUsage. If you chose **Later** when macOS offered to reopen MyUsage, quit MyUsage and open it again. Then press the section's button again. Earlier versions of macOS skip this step.
 2. macOS asks for your Mac login password to let MyUsage use "Chrome Safe Storage". Choose **Always Allow**.
 3. The popover comes back with your numbers.
 
-The prompt appears because Chrome encrypts its cookies with a key that it keeps in your Keychain, and MyUsage needs that key to read a sign-in. With **Always Allow** it does not appear again, for any of the three buttons. **Allow** lets MyUsage in for one moment only, which is not enough: the section then says that permission is needed and that Allow let MyUsage in for one read only, and you press the button once more.
+The prompt appears because Chrome encrypts its cookies with a key that it keeps in your Keychain, and MyUsage needs that key to read a sign-in. With **Always Allow** it does not appear again, for any of those three Chrome-backed buttons. **Allow** lets MyUsage in for one moment only, which is not enough: the section then says that permission is needed and that Allow let MyUsage in for one read only, and you press the button once more.
 
 ### Signing
 
@@ -59,7 +61,7 @@ Without such an identity `codesign --sign -` signs ad hoc. Every ad hoc build is
 
 ## What MyUsage reads and sends
 
-For each of the first three services MyUsage does the same three things: it takes a sign-in from Chrome's cookie store, keeps it in its own Keychain item, and sends read-only questions to that service alone.
+For each of the three Chrome-backed services (CodeRabbit, the Claude Console, and Muse) MyUsage does the same three things: it takes a sign-in from Chrome's cookie store, keeps it in its own Keychain item, and sends read-only questions to that service alone.
 
 - To take a sign-in it copies Chrome's cookie database to a folder named `myusage-chrome-cookies-…` in your temporary directory that only your account can open, decrypts in memory the cookies Chrome holds for that one service, keeps the ones named below, drops the others at once and deletes the copy. The values in that copy stay encrypted. The key for them comes from Chrome's "Chrome Safe Storage" password, which MyUsage reads from your Keychain at each read and does not keep, so a reset of that password is picked up at the next read. A folder with that name, or one named `sweet-cookie-kit-chrome-cookies-…` as earlier versions of MyUsage and some other apps name it, that an interrupted read left behind is removed at the next launch or read, once it is a minute old.
 - Every Keychain item is a generic password in the login keychain with the service `io.laststance.MyUsage`. Refreshes use these copies, so Chrome can be closed. A new sign-in replaces the stored one in place, without a prompt, when MyUsage can already read the item; an item that a build with another signature wrote is deleted and added anew, as every save did before. The tests check this against a stand-in for the Keychain only, so the checks on a real Keychain in [#7](https://github.com/ryota-murakami/my-usage/issues/7) and [#14](https://github.com/ryota-murakami/my-usage/issues/14) still apply.
@@ -81,7 +83,8 @@ MyUsage shows CodeRabbit numbers only for the account it first saw, in the lasts
 - When you press **Add Account** it takes one cookie, `sessionKey` for `platform.claude.com`, from every Chrome profile. This press is the only moment MyUsage looks in Chrome for the Console.
 - Every organization with API access whose billing one of those sign-ins may read becomes an account, up to eight. Each account keeps its sign-in in an item with the account `claude-console:<organization id>`, labelled "MyUsage Claude Console session".
 - Preferences hold the list of accounts: the organization's id and name, the e-mail address of the sign-in, and the last numbers. They hold no cookie. Each account is read on its own: one that this version cannot read, such as one a later version wrote, is left out of the popover and kept as it is.
-- It sends read-only `GET` requests to `https://platform.claude.com/api/`: `organizations` (which organizations the sign-in can see), `organizations/<id>/prepaid/credits` (the balance and the grants), and `bootstrap` (the e-mail address for the card's title, asked until it is known). The `User-Agent` is `MyUsage/<version>`.
+- It sends read-only `GET` requests to `https://platform.claude.com/api/`: `organizations` (which organizations the sign-in can see), `organizations/<id>/prepaid/credits?include_past_credits=true` (the balance, active grants, and promotional subscription grants used up in the current cycle), and `bootstrap` (the e-mail address for the card's title, asked until it is known). The `User-Agent` is `MyUsage/<version>`.
+- For your first account, sign in at `platform.claude.com` in Chrome (or press **Add Account** and sign in when Chrome opens). Once at least one Console account is stored, pressing **Add Account** when Chrome holds no new or repairable Console session opens an isolated Google Chrome instance (`--user-data-dir` under `~/Library/Application Support/io.laststance.MyUsage/ChromeSignIn/<UUID>`) so you can sign in to another Anthropic account without logging out of existing accounts in Chrome.
 
 These are the requests the Console's own Billing page sends. Anthropic does not document them and can change them without notice. When that happens the card keeps its last reading and names the rule that broke: see [Rules and statuses of the Console and Muse](#rules-and-statuses-of-the-console-and-muse).
 
@@ -101,7 +104,7 @@ These are the requests the Console's own Billing page sends. Anthropic does not 
 - MyUsage looks for `agy` at `~/.local/bin/agy`, `/opt/homebrew/bin/agy`, and `/usr/local/bin/agy`, and checks `agy --version` before signing in.
 - Each sign-in gets its own `0700` isolated `HOME` folder under `~/Library/Application Support/io.laststance.MyUsage/Antigravity/<UUID>` and runs `agy` with `PATH=/usr/bin:/bin`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, and `AGY_CLI_DISABLE_AUTO_UPDATE=true`, keeping MyUsage's Antigravity credentials isolated from your terminal CLI and the shared Keychain.
 - Pressing **Connect Antigravity** runs `agy acp --login --disable-telemetry`, validates the Google OAuth link targeting `https://antigravity.google/oauth-callback`, and shows **Open Browser**, **Copy Link**, and a field to paste the resulting code or callback link. That panel stays open if the popover closes while you finish signing in in your browser.
-- Once signed in, MyUsage runs `agy usage --json` immediately, and afterwards runs it **only when you press Refresh** — never at launch, on the 30-minute timer, on wake, or on popover open, following Google's official CLI guidance (`google-antigravity/antigravity-cli#2053`) and matching OpenUsage.
+- Once signed in, MyUsage runs `agy usage --json` immediately, when you press **Refresh**, and when you open the popover after at least five minutes (or once a shown limit's reset time has passed) — never at launch, on the 30-minute timer, or on wake, keeping unattended background polling disabled per Google's official CLI guidance (`google-antigravity/antigravity-cli#2053`).
 - Preferences hold the profile UUID, optional account email reported by `agy`, and the last cards, and no OAuth token. Choosing **Disconnect Antigravity** stops any active `agy` subprocess and deletes the private profile folder before clearing preferences. If you downgrade to MyUsage 1.9.0, delete `~/Library/Application Support/io.laststance.MyUsage/Antigravity` and run `defaults delete io.laststance.MyUsage antigravity-profile-v1` as well.
 
 ### For Vercel
@@ -114,6 +117,13 @@ These are the requests the Console's own Billing page sends. Anthropic does not 
   - `https://api.vercel.com/v1/integrations/configurations?teamId=…&view=account` (best-effort list of installed Marketplace integrations such as Neon or Upstash so $0.00 vendors still appear).
   - `https://ai-gateway.vercel.sh/v1/credits?teamId=…` (AI Gateway free-tier / paid credit balance and total used).
 - The `User-Agent` is `MyUsage/<version>`. Choosing **Disconnect Vercel** deletes the Keychain item before clearing preferences; if macOS refuses deletion, the card stays and says so.
+
+### For CodeRabbit CLI
+
+- CodeRabbit CLI is read through the official `coderabbit` CLI (`coderabbit usage --agent`), in a section separate from GitHub PR CodeRabbit Personal Usage. MyUsage looks in no Chrome cookie store, no Keychain item, and never reads or modifies `~/.coderabbit/auth.json`.
+- MyUsage looks for `coderabbit` at `~/.local/bin/coderabbit`, `/opt/homebrew/bin/coderabbit`, and `/usr/local/bin/coderabbit`.
+- To show repository-scoped `includedReviews` rolling 1-hour allowances (for example, subscribed organization repositories vs personal OSS repositories), MyUsage runs `coderabbit usage --agent` in up to two recently active local git checkouts with distinct GitHub remote owners (falling back to the temporary directory when none exist).
+- Preferences (`coderabbit-cli-connected-v1` and `coderabbit-cli-reading-v1`) hold only whether the section is connected and the last rendered card. Choosing **Disconnect CodeRabbit CLI** clears both preferences.
 
 ## The CodeRabbit sign-in lasts 72 hours
 
@@ -129,11 +139,11 @@ While a sign-in has ended, the icon in the menu bar has a small dot in its top-r
 
 ## Read the popover
 
-MyUsage reads CodeRabbit, Claude Console, Muse, and Vercel when you open the popover and a reading is older than a minute, when you press **Refresh**, and in the background every 30 minutes while the Mac is awake. Antigravity reads only at sign-in and when you press **Refresh**, keeping its last saved reading in between. When the sections are taller than the screen they scroll, and the title and **Refresh** stay in place. Drag any section's grip handle vertically to reorder sections; your custom order is saved across launches and can be restored from **Reset Section Order** in the **…** menu.
+MyUsage reads CodeRabbit, CodeRabbit CLI, Claude Console, Muse, and Vercel when you open the popover and a reading is older than a minute, when you press **Refresh**, and in the background every 30 minutes while the Mac is awake. Antigravity never polls on background timers or wake; it reads at sign-in, when you press **Refresh**, and when you open the popover after five minutes (or after a shown reset time passes). When the sections are taller than the screen they scroll, and the title and **Refresh** stay in place. Drag any section's grip handle vertically to reorder sections; your custom order is saved across launches and can be restored from **Reset Section Order** in the **…** menu.
 
 ### The CodeRabbit section
 
-- **Refill rate** shows CodeRabbit's reported hourly rate. The bar shows progress through the current rate band, for example "45 out of 50 reviews used". In the highest band there is no threshold, so the card reads "84 reviews used in the past 7 days" and shows "Highest band · no threshold" in place of the bar. After a week without reviews it reads "No review activity in the last 7 days". When the chart counts reviews but CodeRabbit names no band, it reads "Refill rate unavailable" instead.
+- **Refill rate** shows CodeRabbit's reported hourly rate. The bar shows progress through the current rate band, for example "45 out of 50 reviews used". In the highest band there is no threshold, so the card reads "84 reviews used in the past 7 days" and shows "Highest band · no threshold" in place of the bar. After a week without reviews it looks back 30 days for your organization's `0-*` base band (defaulting to `10 reviews/hour`, `0 out of 50 reviews used`) and notes "No review activity in the last 7 days" beneath the bar. When the chart counts reviews but CodeRabbit names no band, it reads "Refill rate unavailable" instead.
 - **Daily activity** opens on the day with the most events across all three outcomes. The latest date wins a tie. Hover or click a bar, or focus the chart and use the arrow keys, to inspect another day. Open the date range to read its exact endpoints and time zone. Every calendar day across the declared window that CodeRabbit's history leaves out (including leading, interior, and trailing zero-review days) is drawn as a day with 0 reviews.
 - The title **Daily activity** folds the chart away, so that all three sections fit on a smaller screen, and unfolds it again. MyUsage remembers the choice.
 - A reading older than the last read is dimmed and labelled "Last saved reading", or "Last reading from this session" when it could not be saved. A reading restored at launch looks the same until the first read of the run verifies it. The chart's labels and its date range keep full strength.
@@ -157,8 +167,8 @@ MyUsage reads CodeRabbit, Claude Console, Muse, and Vercel when you open the pop
 ### The Antigravity section
 
 - There is one card per reported group of models: **Gemini Models** (Weekly and 5-hour), **Gemini 4 Argon** (Argon Weekly, when reported), and **Claude and GPT models** (Weekly and 5-hour). Unknown or disabled buckets from `agy usage --json` are skipped.
-- Each row shows the share used or left (following **Gauge** in the **…** menu) and the time until the limit resets, for example "41% left · 4d 5h" in **Remaining** mode or "59% used · 4d 5h" in **Used** mode. The bar turns orange from 70 % used (30 % left) and red from 90 % used (10 % left). Its gauges are green. Unused windows whose `reset_time` is absent or the Unix epoch (`1970-01-01T00:00:00Z`) show no countdown.
-- Antigravity never polls in the background. Press **Refresh** to run `agy usage --json` and update the cards. If `agy` is missing or older than `1.5.22`, the card keeps its last reading, dimmed, and asks to install Antigravity CLI `1.5.22` or later. If the CLI sign-in has ended, press **Connect Antigravity** to sign in again.
+- Each row shows the share used or left (following **Gauge** in the **…** menu) and the time until the limit resets, for example "41% left · 4d 5h" in **Remaining** mode or "59% used · 4d 5h" in **Used** mode. The bar turns orange from 70 % used (30 % left) and red from 90 % used (10 % left). Its gauges are green. Unused five-hour windows whose `reset_time` is absent or the Unix epoch (`1970-01-01T00:00:00Z`) show a `5h window` badge until the rolling timer starts.
+- Antigravity never polls on unattended background timers. Opening the popover refreshes it after five minutes (or once a shown reset time passes), and pressing **Refresh** runs `agy usage --json` immediately. If `agy` is missing or older than `1.5.22`, the card keeps its last reading, dimmed, and asks to install Antigravity CLI `1.5.22` or later. If the CLI sign-in has ended, press **Connect Antigravity** to sign in again.
 - **Disconnect Antigravity** in the **…** menu stops any running `agy` process, deletes the private profile folder, and forgets the saved numbers. It is one item, whatever the number of cards.
 
 ### The Vercel section
@@ -172,7 +182,7 @@ MyUsage reads CodeRabbit, Claude Console, Muse, and Vercel when you open the pop
 ### Cards that could not be refreshed, and the menu
 
 - A card that could not be refreshed stays, dimmed, with **Not refreshed** beside its title and, under the title, one sentence that says what to do and the date of its last reading, so that VoiceOver reads them before the amounts. One account's failure does not change another account's card.
-- The **…** menu sets the look first. **Theme** is **Liquid Glass** (each section on a translucent card, the default) or **Classic** (the flat look and background up to 1.4). **Appearance** is the same as macOS, Light or Dark. **Frosted Background** blurs what lies behind the popover, and **Background Opacity** sets how much of it shows, from 100 % to 40 %; both belong to Liquid Glass, which also keeps the Console's line on adding another account in the tooltip of **Add Account**. **Gauge** switches every quota bar and its percentage label across all sections between **Used** (fills up as quota is consumed, the default) and **Remaining** (drains down as quota is consumed), while keeping warning colours anchored to high usage. Each meter has a gauge as wide as its card, blue for the Console, violet for Muse, green for Antigravity and teal for Vercel. Allowance gauges turn orange from 70 % used (30 % left) and red from 90 % used (10 % left), and a credit's countdown turns orange in its last 72 hours.
+- The **…** menu sets the look first. **Theme** is **Liquid Glass** (each section on a translucent card, the default) or **Classic** (the flat look and background up to 1.4). **Appearance** is the same as macOS, Light or Dark. **Frosted Background** blurs what lies behind the popover, and **Background Opacity** sets how much of it shows, from 100 % to 40 %; both belong to Liquid Glass, which also keeps the Console's line on adding another account in the tooltip of **Add Account**. **Gauge** switches every quota bar and its percentage label across all sections between **Used** (fills up as quota is consumed, the default) and **Remaining** (drains down as quota is consumed), while keeping warning colours anchored to high usage. Each meter has a gauge as wide as its card, orange for CodeRabbit CLI, blue for the Console, violet for Muse, green for Antigravity and teal for Vercel. Allowance gauges turn orange from 70 % used (30 % left) and red from 90 % used (10 % left), and a credit's countdown turns orange in its last 72 hours.
 - CodeRabbit's items come first in the **…** menu: "CodeRabbit: signed in until …" with **Renew Sign-In…** under it while a sign-in is stored (see [The CodeRabbit sign-in lasts 72 hours](#the-coderabbit-sign-in-lasts-72-hours)), and **Disconnect CodeRabbit…** once MyUsage holds a sign-in (see [Another CodeRabbit account](#another-coderabbit-account)).
 - The **…** menu also has **Launch at Login**, **Menu Bar Icon**, **Badge Icon When a Sign-In Ends** (on at first), one **Remove …** item for each Console account, one **Disconnect Muse (…)** item for each Muse account and **Disconnect All Muse Accounts** while there are several, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. While a press of **Add Account** or **Connect Muse** runs, its section's items are off, because the press could store the account again. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
 - **Menu Bar Icon** picks the picture of the menu bar item, each shown beside its name: **Gauge Tracks** (four faint tracks with solid levels, the default), **Five Bars** (the app icon's five bars), **Three Bars** (three bold bars), **Pastel Color** (Five Bars in the app icon's blue, sage and apricot) or **Rabbit** (the `hare.fill` rabbit of earlier versions). The item changes at once and keeps the choice after a relaunch. Every picture carries the dot of an ended sign-in. Pastel Color is the only one macOS does not tint, so it keeps its colours on a light or dark menu bar and when pressed, and its dot follows the menu bar's look.
@@ -187,9 +197,9 @@ Every read writes one line per account to the unified log. Read the last ten min
 
 The full path matters in zsh, where `log` alone is a command of the shell itself.
 
-A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.11.0`.
+A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.12.0`.
 
-- `provider` is `coderabbit`, `claude_console`, `muse`, `antigravity` or `vercel`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
+- `provider` is `coderabbit`, `coderabbit_cli`, `claude_console`, `muse`, `antigravity` or `vercel`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
 - `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove`, `waiting` and `renew`. `sign_in` is a press of one of the three buttons. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`. `renew` is a look for the new sign-in of **Renew Sign-In…**; a look that finds no session in Chrome ending later than the stored one writes no line, and neither does one that cannot read Chrome, unless that needs your permission.
 - `outcome` is one of the log codes below. The Console and Muse write `ready`, `no_sign_in`, `sign_in_expired`, `permission_needed`, `chrome_data_blocked`, `format_changed`, `unavailable`, `offline` and `unexpected`.
 
@@ -234,6 +244,7 @@ With `format_changed` the card reads "… changed its data. MyUsage needs an upd
 | `vercel_team` | Vercel | A team record for `laststance` with a valid id and billing metadata from `GET /v2/teams`. |
 | `vercel_charges` | Vercel | Valid FOCUS v1.3 JSONL charge rows with finite costs and service names from `GET /v1/billing/charges`. |
 | `vercel_credits` | Vercel | Finite `balance` and `total_used` fields from `GET https://ai-gateway.vercel.sh/v1/credits`. |
+| `coderabbit_cli_response` | CodeRabbit CLI | A `status` (`phase: "usage"`) NDJSON payload from `coderabbit usage --agent` with valid counts. |
 
 With `unavailable` the log line adds `status=<HTTP status>`, or one of these names:
 
@@ -242,8 +253,8 @@ With `unavailable` the log line adds `status=<HTTP status>`, or one of these nam
 | `billing_denied` | Claude Console | The sign-in can see the organization and may not read its billing. The card reads "This sign-in cannot read billing." | Ask the organization's owner for billing access, or remove the account in the **…** menu. |
 | `no_api_organization` | Claude Console | **Add Account** found a sign-in and no organization with API access whose billing it may read. | Create an organization at `platform.claude.com`, or sign in to the account that has one. |
 | `account_limit` | Claude Console, Muse | Eight accounts are stored, so **Add Account** or **Connect Muse** added no more. | Remove an account, or disconnect a Muse account, in the **…** menu, then press the button again. |
-| `cli_missing` | Antigravity | MyUsage could not find `agy` at `~/.local/bin/agy`, `/opt/homebrew/bin/agy`, or `/usr/local/bin/agy`, or the installed version is older than `1.5.22`. | Install Antigravity CLI (`agy`) `1.5.22` or later, then press **Connect Antigravity** or **Refresh**. |
-| `cli_failed` | Antigravity | `agy` exited non-zero, produced an invalid OAuth link, overflowed the 4 MiB pipe cap, or profile setup failed. | Press **Connect Antigravity** or **Refresh** to try again. |
+| `cli_missing` | Antigravity, CodeRabbit CLI | MyUsage could not find `agy` (`>= 1.5.22`) or `coderabbit` at `~/.local/bin`, `/opt/homebrew/bin`, or `/usr/local/bin`. | Install the CLI (and run `coderabbit auth login` for CodeRabbit CLI), then press the section's button or **Refresh**. |
+| `cli_failed` | Antigravity, CodeRabbit CLI | The CLI exited non-zero, produced an invalid OAuth link, overflowed the pipe cap, or profile setup failed. | Press the section's button or **Refresh** to try again. |
 | `too_large` | Vercel | A FOCUS v1.3 billing charges reply exceeded the 64 MB buffer cap. | Press **Refresh** later, or inspect usage with `vercel usage --scope laststance`. |
 | `challenge` | Claude Console, Muse | The service's network answered with a check for robots, not with data. It says nothing about your sign-in. | Press **Refresh** later. Opening the site in Chrome changes nothing MyUsage sends, because a refresh uses the sign-in MyUsage stored. |
 | `429` | Claude Console, Muse | The service asked MyUsage to slow down. The reads you did not ask for wait as long as the service says, at most 60 minutes. For Muse a 429 on its page or on a script file counts too. A read that gets the numbers ends the wait. | Nothing, or press **Refresh** later. |
@@ -298,7 +309,7 @@ When you press **Add Account** or **Connect Muse** and Chrome holds no sign-in y
 
 The dependable way is one Chrome profile for each account. Sign in to `platform.claude.com` in each profile, then press **Add Account** once: it reads every profile and adds both.
 
-With one Chrome profile you can add the accounts one after the other: sign in to the first and press **Add Account**, then switch to the second in Chrome and press **Add Account** again. Whether the first account's card keeps working after that depends on the Console: if signing out in Chrome ends that session on Anthropic's side, the first card says "Sign-in ended" at its next refresh. That was not tested. Separate profiles do not have the question.
+Press **Add Account** to add another Anthropic account without logging out in your main Chrome profile: when Chrome holds no new or repairable Console session, MyUsage opens a separate isolated Chrome window (`--user-data-dir`) where you can sign in with Google, Apple, or email/Passkey while your existing accounts stay signed in. You can also keep one Chrome profile per account and press **Add Account** once to import all of them. Do not click Log out on `platform.claude.com` for an account you want MyUsage to keep refreshing: logging out revokes that `sessionKey` on Anthropic's server.
 
 A press never removes an account. To drop one, choose **Remove …** in the **…** menu. With eight accounts, a press gives a free place to a new account before it adds back one you removed since the last press. When a sign-in has ended, sign in to that account in Chrome and press **Add Account**: the press says that the sign-in was renewed.
 

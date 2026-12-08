@@ -112,8 +112,8 @@ struct SpendChart: Equatable, Codable, Sendable {
 
 /// One row of a provider card. ``ProviderSection`` draws it.
 enum QuotaLine: Equatable, Codable, Sendable {
-    /// label | bar (the used share) | value | countdown to `ends`.
-    case meter(label: String, usedPercent: Double, value: String, ends: Date?, kind: MeterKind)
+    /// label | bar (the used share) | value | countdown to `ends` (or `idleChip` when an unused rolling window has no active reset timestamp).
+    case meter(label: String, usedPercent: Double, value: String, ends: Date?, kind: MeterKind, idleChip: String? = nil)
     /// label | value.
     case amount(label: String, value: String)
     /// Auto-scaled daily spend bar-and-line chart (`SpendBarLineChartView`).
@@ -227,6 +227,8 @@ enum ProviderRule: String, CaseIterable {
     case vercelCharges = "vercel_charges"
     /// Vercel AI Gateway's credits reply did not contain valid numeric balance and total_used values.
     case vercelCredits = "vercel_credits"
+    /// CodeRabbit CLI's `usage --agent` output did not contain a valid `status`/`usage` JSON payload.
+    case codeRabbitCLIResponse = "coderabbit_cli_response"
 }
 
 /// Formats and colour rules shared by every provider card.
