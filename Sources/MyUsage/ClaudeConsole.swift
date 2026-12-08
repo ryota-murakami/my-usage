@@ -213,23 +213,36 @@ enum ClaudeConsole {
         if !grants.contains(where: \.promotional),
            let pastField = object["past_credits"] as? [String: Any],
            let list = pastField["credits"] as? [Any] {
+            let hasActivePurchasedCredit = grants.contains { !$0.promotional && $0.remaining > 0 }
             let recentCutoff = now.addingTimeInterval(-35 * 86_400)
             var pastGrants: [Grant] = []
             for entry in list {
                 guard let item = entry as? [String: Any] else { continue }
                 if (item["purchased"] as? Bool) == true { continue }
-                guard text(item["status"]) == "used_up" else { continue }
-                if let id = text(item["id"]), !seenIDs.insert(id).inserted { continue }
+                let status = text(item["status"])?.lowercased()
+                guard status != "expired" else { continue }
+                if let unused = integer(item["unused_amount_minor_units"]), unused > 0 { continue }
                 guard let granted = integer(item["granted_amount_minor_units"]), granted > 0 else { continue }
                 if let own = text(item["currency"]), own.uppercased() != currency { continue }
                 let ends = [item["shown_expires_at"], item["expires_at"]]
                     .compactMap { text($0) }.compactMap { Quota.timestamp($0) }.first
                 if let ends, ends <= now { continue }
-                guard let endedAt = text(item["ended_at"]).flatMap(Quota.timestamp),
-                      endedAt >= recentCutoff else { continue }
+                let rawEndedAt = text(item["ended_at"])
+                let rawUsedUpMonth = text(item["used_up_month"])
+                let effectiveEndedAt: Date
+                if rawEndedAt != nil || rawUsedUpMonth != nil {
+                    guard let parsed = pastCreditDate(endedAt: rawEndedAt, usedUpMonth: rawUsedUpMonth),
+                          parsed >= recentCutoff else { continue }
+                    effectiveEndedAt = parsed
+                } else if hasActivePurchasedCredit {
+                    effectiveEndedAt = recentCutoff
+                } else {
+                    continue
+                }
+                if let id = text(item["id"]), !seenIDs.insert(id).inserted { continue }
                 pastGrants.append(Grant(name: text(item["name"]) ?? "API credit",
                                         granted: granted, remaining: 0, ends: nil,
-                                        promotional: true, endedAt: endedAt))
+                                        promotional: true, endedAt: effectiveEndedAt))
             }
             pastGrants.sort { ($0.endedAt ?? .distantPast) > ($1.endedAt ?? .distantPast) }
             if let latestPromotionalGrant = pastGrants.first {
@@ -244,6 +257,35 @@ enum ClaudeConsole {
             guard left < amountBound else { throw FormatError(rule: .consoleGrantAmount) }
         }
         return Credits(amount: amount, currency: currency, exponent: exponent, grants: grants)
+    }
+
+    /// Parses the recency timestamp of a `past_credits.credits` row (`ended_at` or `used_up_month`).
+    ///
+    /// In Anthropic's `PastCreditsDialog`, `used_up` rows omit `ended_at` and carry `used_up_month` (such as
+    /// `"2026-12"` or `"2026-12-01"`), whose precision is a UTC calendar month; using the last second of that UTC
+    /// month keeps a grant exhausted late in month M visible throughout an active ~monthly cycle into month M+1.
+    private static func pastCreditDate(endedAt: String?, usedUpMonth: String?) -> Date? {
+        if let endedAt {
+            if let exact = Quota.timestamp(endedAt) { return exact }
+            if endedAt.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil,
+               let dayEnd = Quota.timestamp("\(endedAt)T23:59:59Z") {
+                return dayEnd
+            }
+        }
+        if let usedUpMonth {
+            if let match = usedUpMonth.firstMatch(of: #/^(\d{4})-(\d{2})(?:-\d{2}(?:T.*)?)?$/#),
+               let year = Int(match.1), let month = Int(match.2), (1...12).contains(month) {
+                var calendar = Calendar(identifier: .gregorian)
+                calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+                let nextYear = month == 12 ? year + 1 : year
+                let nextMonth = month == 12 ? 1 : month + 1
+                if let nextStart = calendar.date(from: DateComponents(year: nextYear, month: nextMonth, day: 1)) {
+                    return nextStart.addingTimeInterval(-1)
+                }
+            }
+            if let exact = Quota.timestamp(usedUpMonth) { return exact }
+        }
+        return nil
     }
 
     /// Reads the signed-in account's e-mail from the bootstrap response.
