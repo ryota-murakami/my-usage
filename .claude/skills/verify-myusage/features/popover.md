@@ -1,6 +1,6 @@
 # Open the popover
 
-The rabbit in the menu bar opens a popover titled MyUsage, with a … menu at the top right, three sections and **Refresh** at the bottom. On a new installation each section explains itself and offers one button, and nothing is read until the owner presses one. Pressing the rabbit again, or bringing another app forward, closes the popover.
+The gauge-track icon in the menu bar opens a popover titled MyUsage, with a … menu at the top right, three sections and **Refresh** at the bottom. On a new installation each section explains itself and offers one button, and nothing is read until the owner presses one. Pressing the icon again, or bringing another app forward, closes the popover.
 
 ## Sub-features
 
@@ -13,7 +13,7 @@ The rabbit in the menu bar opens a popover titled MyUsage, with a … menu at th
 
 ## How to get to it (user POV)
 
-- Click the rabbit in the menu bar.
+- Click the gauge-track icon in the menu bar.
 - Open the app with `--args --show`, as after an install.
 
 ## Driving it with myusage-verify
@@ -27,7 +27,7 @@ Preconditions:
 - **Open with the item.** Run `$V open`. It prints the popover's window id, a number.
 - **New installation.** Run `$V tree`. It shows `AXButton "Use Chrome Sign-In"`, `AXButton "Add Account" "MyUsage.claude_console"`, `AXButton "Connect Muse" "MyUsage.muse"`, `AXMenuButton "More"` and `AXLink "Refresh" (off)`.
 - **Proof.** Run `$V shot popover-new-installation`. The PNG shows the title, the three sections with one button each and a dimmed **Refresh**. The tree file holds the names above.
-- **Menu bar item.** Run `$V item-shot item`. The PNG shows the rabbit, highlighted while the popover is open.
+- **Menu bar item.** Run `$V item-shot item`. The PNG shows the four gauge tracks, highlighted while the popover is open.
 
 ## Gotchas
 

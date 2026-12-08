@@ -5,7 +5,7 @@ The **…** menu sets how the popover looks:
 - **Theme**: Liquid Glass, translucent cards over a frosted background, or Classic, the flat look.
 - **Appearance**: Same as macOS, Light or Dark.
 - **Frosted Background** and **Background Opacity**: they belong to Liquid Glass.
-- **Badge Icon When a Sign-In Ends**: puts a dot on the rabbit while a sign-in has ended.
+- **Badge Icon When a Sign-In Ends**: puts a dot on the menu bar icon while a sign-in has ended.
 
 MyUsage keeps each choice in its preferences and shows it at once.
 

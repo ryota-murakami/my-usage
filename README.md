@@ -1,6 +1,6 @@
 # MyUsage
 
-MyUsage is a personal Apple Silicon menu bar app. Click the rabbit in the menu bar to see, in one popover:
+MyUsage is a personal Apple Silicon menu bar app. Click its icon in the menu bar, four small gauge tracks like the bars of the app icon, to see, in one popover:
 
 - **CodeRabbit**: the refill rate and the Daily activity chart of your own Personal Usage in the **laststance** organization.
 - **Claude Console**: the API credit of your Console organizations, for every Anthropic account you add. Each grant shows what is left and the time until it ends, and the last row is the balance.
@@ -125,7 +125,7 @@ To restart the 72 hours at a moment that suits you, choose **Renew Sign-In…** 
 
 The Console and Muse work differently: when one of their sign-ins has ended, the card says so, and MyUsage waits for you. Sign in in Chrome, then press **Add Account** or **Connect Muse**. When that press finds no sign-in in Chrome, or one that has ended, the section offers **Sign In to Claude Console ↗** or **Sign In to Muse ↗**. The first opens the Console's Billing page and the second `muse.ai`, both in Google Chrome. Sign in there, then press **Add Account** or **Connect Muse** again.
 
-While a sign-in has ended, the rabbit in the menu bar has a small dot in its top-right corner, and its tooltip names which sign-in ended, for example "Sign-in ended: CodeRabbit and Muse". The rabbit itself is not dimmed, so it never looks disabled. This covers the CodeRabbit sign-in and every Console account or Muse whose card says "Sign-in ended"; with several Console accounts the tooltip names the account. MyUsage posts no notification. **Badge Icon When a Sign-In Ends** in the **…** menu turns the dot off.
+While a sign-in has ended, the icon in the menu bar has a small dot in its top-right corner, and its tooltip names which sign-in ended, for example "Sign-in ended: CodeRabbit and Muse". The icon itself is not dimmed, so it never looks disabled. Its four tracks are a fixed picture, not a live reading. This covers the CodeRabbit sign-in and every Console account or Muse whose card says "Sign-in ended"; with several Console accounts the tooltip names the account. MyUsage posts no notification. **Badge Icon When a Sign-In Ends** in the **…** menu turns the dot off.
 
 ## Read the popover
 

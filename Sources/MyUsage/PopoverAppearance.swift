@@ -170,7 +170,7 @@ import SwiftUI
     @Published var frosted: Bool { didSet { defaults?.set(frosted, forKey: Key.frosted) } }
     /// How strongly the Liquid Glass background's tint covers what lies behind it: 1 is solid, 0.4 lets most through.
     @Published var opacity: Double { didSet { defaults?.set(opacity, forKey: Key.opacity) } }
-    /// Whether the rabbit in the menu bar carries a dot while a sign-in has ended, the … menu's Badge Icon When a
+    /// Whether the icon in the menu bar carries a dot while a sign-in has ended, the … menu's Badge Icon When a
     /// Sign-In Ends (issue #3). On until the owner turns it off. ``MenuBarIcon`` reads it.
     @Published var badgesIcon: Bool { didSet { defaults?.set(badgesIcon, forKey: Key.badgesIcon) } }
     /// Whether each section shows its link to the service's own page, as CodeRabbit's Open Personal Usage.

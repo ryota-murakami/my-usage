@@ -5,7 +5,7 @@ description: "Prove a change to MyUsage, the macOS menu bar app in this reposito
 
 # Verify MyUsage
 
-MyUsage is a menu bar app: a rabbit in the menu bar opens a popover with three sections, CodeRabbit, Claude Console and Muse, each starting with one button, plus a **…** menu. This skill drives it the way the owner does and keeps the proof.
+MyUsage is a menu bar app: a gauge-track icon in the menu bar opens a popover with three sections, CodeRabbit, Claude Console and Muse, each starting with one button, plus a **…** menu. This skill drives it the way the owner does and keeps the proof.
 
 Every command is `.claude/skills/verify-myusage/scripts/myusage-verify <command>`, written `$V` below. Run it from any folder of the checkout. With no arguments it prints its usage.
 
