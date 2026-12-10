@@ -492,9 +492,11 @@ enum ClaudeConsole {
 
 /// Owns the Claude Console accounts: which there are, the sign-in of each, and their last cards.
 ///
-/// It exists so that every rule about these sign-ins sits behind ``QuotaSource``. A press of Add Account is
-/// the only moment it looks in Chrome; it then keeps one sign-in per organization in the Keychain and reads
-/// with those. One account's failure never changes another account's card.
+/// It exists so that every rule about these sign-ins sits behind ``QuotaSource``. A press of Add Account reads
+/// Chrome interactively to discover and add accounts; each organization keeps its sign-in in the Keychain and
+/// normal refreshes read with those alone. When an already-stored account's sign-in ends, a refresh silently
+/// (`interactive: false`) checks Chrome's cookie store to recover that account without prompting macOS or adding
+/// new accounts. One account's failure never changes another account's card.
 ///
 /// The list of accounts with their cards lives in preferences and holds nothing of a sign-in.
 actor ClaudeConsoleAccounts: QuotaSource {
@@ -528,11 +530,15 @@ actor ClaudeConsoleAccounts: QuotaSource {
     /// The accounts removed since the last press. That press adds them again only after every new organization it
     /// found, so that at the limit a removal makes room for a new account.
     private var removedSinceLastPress: Set<String> = []
+    /// Chrome cookie-file stamp and unrecovered expired account ids from the last clean silent recovery scan.
+    /// Non-manual refreshes skip Chrome while the stamp is unchanged and no new account has expired.
+    private var recoveryIdle: (stamp: String, accounts: Set<String>)?
 
     /// - Parameters:
     ///   - defaults: Preferences holding the account list.
     ///   - secrets: Where the sign-ins are kept.
-    ///   - cookies: Chrome's cookie store, read only inside a press.
+    ///   - cookies: Chrome's cookie store, read interactively on Add Account and silently during refresh only when an
+    ///     already-stored account's sign-in has ended.
     ///   - transport: The connection to the Console.
     ///   - userAgent: MyUsage's own `User-Agent`.
     ///   - clock: The current time, for the limit of a press and for waits; tests pin it.
@@ -560,6 +566,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
     func isolatedSignInStamp(in directory: URL) async -> String? { cookies.stamp(in: directory) }
 
     func connect(now: Date) async -> ProviderOutcome {
+        recoveryIdle = nil
         let sessions: [SiteCookieSession]
         do {
             sessions = try await cookies.sessions(host: ClaudeConsole.host, required: ClaudeConsole.sessionCookieName,
@@ -575,6 +582,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
     }
 
     func connectIsolated(in directory: URL, now: Date) async -> ProviderOutcome {
+        recoveryIdle = nil
         let sessions: [SiteCookieSession]
         do {
             sessions = try await cookies.sessions(in: directory, host: ClaudeConsole.host,
@@ -697,7 +705,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
             let organizations: [ClaudeConsole.Organization]
             switch await get({ ClaudeConsole.organizationsRequest(cookie: $0, userAgent: agent) }, with: &session,
                              limit: Self.pressRequestLimit) {
-            case .rejected, .forbidden:
+            case .rejected, .expiredLocally, .forbidden:
                 continue
             case .problem(let problem):
                 unchecked += 1
@@ -725,7 +733,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
                     // This sign-in may not read the organization's billing. It is not used, and an account
                     // whose own stored sign-in still works stays as it is.
                     continue
-                case .rejected:
+                case .rejected, .expiredLocally:
                     // The Console listed the organizations and then rejected the same sign-in: it has ended.
                     // That is not a sign-in that could not be checked, and not a network problem.
                     rejectedLate = true
@@ -837,10 +845,14 @@ actor ClaudeConsoleAccounts: QuotaSource {
     /// Accounts that keep one sign-in are the exception: they are read one after another, because a cookie the
     /// Console renews in a reply to one of them is written to all of them, and the next one has to send it. Each
     /// account's result is written as soon as its read ends and handed to `progress`, so one slow account does not
-    /// hold back the other cards. The cards keep the order of the stored list, and so do the events.
+    /// hold back the other cards. If any stored account's Keychain sign-in ended, a silent (`interactive: false`)
+    /// Chrome recovery pass runs after the Keychain reads finish so expired accounts recover automatically whenever
+    /// Chrome holds a valid session for them. The cards keep the order of the stored list, and so do the events.
     func refresh(_ trigger: ReadTrigger, now: Date,
                  progress: @escaping @MainActor @Sendable (ProviderSnapshot) -> Void) async -> ProviderOutcome {
         var events: [ProviderEvent] = []
+        var expiredAccounts: [StoredAccount] = []
+        var rejectedCookieValues: Set<String> = []
         await withTaskGroup(of: (StoredAccount, Reading?).self) { group in
             var due: [StoredAccount] = []
             for account in list() {
@@ -868,29 +880,246 @@ actor ClaudeConsoleAccounts: QuotaSource {
                 // The account may have been removed while a request was on its way; then the read stopped and its
                 // result is dropped.
                 guard let outcome, let position = list().firstIndex(where: { $0.id == account.id }) else { continue }
-                update { accounts in
-                    guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
-                    switch outcome {
-                    case .card(let card, let email):
+                switch outcome {
+                case .card(let card, let email):
+                    update { accounts in
+                        guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
                         accounts[index].card = card
                         accounts[index].email = email ?? accounts[index].email
                         accounts[index].problem = nil
-                    case .problem(let problem):
+                    }
+                    events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
+                    await progress(current())
+                case .signInEnded(let rejected):
+                    // Defer `.signInEnded` until silent Chrome recovery finishes after all Keychain reads settle.
+                    expiredAccounts.append(account)
+                    rejectedCookieValues.formUnion(rejected)
+                case .problem(let problem):
+                    update { accounts in
+                        guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
                         accounts[index].problem = problem
                     }
-                }
-                switch outcome {
-                case .card:
-                    events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
-                case .problem(let problem):
                     events.append(ProviderEvent(account: position + 1, code: problem.logCode, detail: problem.logDetail))
+                    await progress(current())
                 }
-                await progress(current())
             }
+        }
+        if !expiredAccounts.isEmpty {
+            events += await recoverExpiredAccounts(
+                expiredAccounts, trigger: trigger, rejectedValues: rejectedCookieValues, progress: progress
+            )
         }
         // The reads end in any order; the log names the accounts in the order of their cards.
         events.sort { ($0.account ?? 0) < ($1.account ?? 0) }
         return ProviderOutcome(snapshot: current(), events: events)
+    }
+
+    /// Silently checks Chrome's cookie store (`interactive: false`) for a valid `sessionKey` matching any stored
+    /// account whose Keychain sign-in ended during ``refresh(_:now:progress:)``.
+    ///
+    /// Runs only after all Keychain reads in the refresh finish, so recovery never races with an in-flight read
+    /// rotating a shared cookie. Never prompts macOS, never adds unknown organizations, and never revives accounts
+    /// removed while recovery is running.
+    private func recoverExpiredAccounts(
+        _ expired: [StoredAccount],
+        trigger: ReadTrigger,
+        rejectedValues: Set<String>,
+        progress: @escaping @MainActor @Sendable (ProviderSnapshot) -> Void
+    ) async -> [ProviderEvent] {
+        var remainingByID: [String: StoredAccount] = [:]
+        for account in expired where isStored(account.id) {
+            remainingByID[account.id] = account
+        }
+        guard !remainingByID.isEmpty else { return [] }
+
+        var events: [ProviderEvent] = []
+        let stampBeforeRead = cookies.stamp()
+        let remainingIDs = Set(remainingByID.keys)
+        // Skip copying Chrome's cookie database on scheduled/popover reads while Chrome has not written since the
+        // last clean scan covering every currently expired account; manual Refresh always checks Chrome.
+        let skipChrome = trigger != .refresh
+            && stampBeforeRead != nil
+            && recoveryIdle?.stamp == stampBeforeRead
+            && remainingIDs.isSubset(of: recoveryIdle?.accounts ?? [])
+
+        if !skipChrome {
+            var chromeReadSucceeded = false
+            var hadTransientFailure = false
+            var chromeSessions: [SiteCookieSession] = []
+            do {
+                chromeSessions = try await cookies.sessions(
+                    host: ClaudeConsole.host,
+                    required: ClaudeConsole.sessionCookieName,
+                    only: [ClaudeConsole.sessionCookieName],
+                    interactive: false,
+                    now: clock()
+                )
+                chromeReadSucceeded = true
+            } catch {
+                // Never prompt or overwrite `.signInEnded` when Chrome's store cannot be read silently.
+                recoveryIdle = nil
+            }
+            // Drop any account removed while awaiting Chrome's cookie store.
+            remainingByID = remainingByID.filter { isStored($0.key) }
+
+            if chromeReadSucceeded, !remainingByID.isEmpty {
+                let deadline = clock().addingTimeInterval(Self.pressLimit)
+                let agent = userAgent
+                var skippedValues = rejectedValues
+
+                for chromeSession in chromeSessions {
+                    guard !remainingByID.isEmpty else { break }
+                    let orgBudget = deadline.timeIntervalSince(clock())
+                    guard orgBudget > 0 else { hadTransientFailure = true; break }
+                    var session = chromeSession
+                    // Never resend a `sessionKey` value that the Console already rejected in this refresh.
+                    if let value = Self.sessionKeyValue(of: session), skippedValues.contains(value) { continue }
+                    guard session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) != nil else { continue }
+
+                    let organizations: [ClaudeConsole.Organization]
+                    switch await get({ ClaudeConsole.organizationsRequest(cookie: $0, userAgent: agent) },
+                                     with: &session, limit: min(Self.pressRequestLimit, orgBudget)) {
+                    case .rejected, .forbidden:
+                        if let value = Self.sessionKeyValue(of: chromeSession) { skippedValues.insert(value) }
+                        if let value = Self.sessionKeyValue(of: session) { skippedValues.insert(value) }
+                        continue
+                    case .expiredLocally:
+                        continue
+                    case .problem:
+                        hadTransientFailure = true
+                        continue
+                    case .body(let body):
+                        do { organizations = try ClaudeConsole.organizations(from: body) }
+                        catch {
+                            hadTransientFailure = true
+                            continue
+                        }
+                    }
+
+                    var sessionEmail: String?
+                    var askedForEmail = false
+                    organizationsLoop: for organization in organizations {
+                        guard let expiredAccount = remainingByID[organization.id] else { continue }
+                        guard isStored(organization.id) else {
+                            remainingByID.removeValue(forKey: organization.id)
+                            continue
+                        }
+                        let creditsBudget = deadline.timeIntervalSince(clock())
+                        guard creditsBudget > 0 else { hadTransientFailure = true; break organizationsLoop }
+
+                        let baseReading: ClaudeConsole.Credits
+                        switch await get({ ClaudeConsole.creditsRequest(organization: organization.id, cookie: $0, userAgent: agent) },
+                                         with: &session, limit: min(Self.pressRequestLimit, creditsBudget),
+                                         account: organization.id) {
+                        case .rejected:
+                            if let value = Self.sessionKeyValue(of: chromeSession) { skippedValues.insert(value) }
+                            if let value = Self.sessionKeyValue(of: session) { skippedValues.insert(value) }
+                            break organizationsLoop
+                        case .expiredLocally:
+                            break organizationsLoop
+                        case .forbidden:
+                            // This Chrome sign-in lacks billing access for this org; another profile might have it.
+                            continue
+                        case .problem:
+                            hadTransientFailure = true
+                            continue
+                        case .body(let body):
+                            do { baseReading = try ClaudeConsole.credits(from: body, now: clock()) }
+                            catch {
+                                hadTransientFailure = true
+                                continue
+                            }
+                        }
+
+                        guard isStored(organization.id) else {
+                            remainingByID.removeValue(forKey: organization.id)
+                            continue
+                        }
+                        retryAfter[organization.id] = nil
+
+                        let remainingBudget = deadline.timeIntervalSince(clock())
+                        let reading: ClaudeConsole.Credits
+                        if remainingBudget > 1 {
+                            reading = await supplementPromotionalGrant(
+                                baseReading, organization: organization.id, with: &session,
+                                limit: min(Self.pressRequestLimit, remainingBudget), account: organization.id
+                            )
+                        } else {
+                            reading = baseReading
+                        }
+                        guard isStored(organization.id) else {
+                            remainingByID.removeValue(forKey: organization.id)
+                            continue
+                        }
+
+                        let currentEmail = list().first(where: { $0.id == organization.id })?.email ?? expiredAccount.email
+                        if currentEmail == nil, !askedForEmail {
+                            let labelBudget = deadline.timeIntervalSince(clock())
+                            if labelBudget > 1 {
+                                askedForEmail = true
+                                sessionEmail = await label(with: &session, limit: min(Self.pressRequestLimit, labelBudget))
+                                guard isStored(organization.id) else {
+                                    remainingByID.removeValue(forKey: organization.id)
+                                    continue
+                                }
+                            }
+                        }
+
+                        // Persist to Keychain before updating preferences, with no `await` in between so a concurrent
+                        // removal can never leave an orphaned Keychain item behind.
+                        do {
+                            try secrets.save(try JSONEncoder().encode(session),
+                                             account: Self.secretName(organization.id),
+                                             label: "MyUsage Claude Console session")
+                        } catch {
+                            hadTransientFailure = true
+                            continue
+                        }
+
+                        let latestAccount = list().first(where: { $0.id == organization.id }) ?? expiredAccount
+                        let resolvedEmail = currentEmail ?? sessionEmail
+                        let title = resolvedEmail ?? organization.name ?? latestAccount.name ?? ClaudeConsole.text.name
+                        let card = ClaudeConsole.card(id: organization.id, title: title, credits: reading, now: clock())
+                        update { accounts in
+                            guard let index = accounts.firstIndex(where: { $0.id == organization.id }) else { return }
+                            accounts[index].name = organization.name ?? accounts[index].name
+                            accounts[index].email = resolvedEmail ?? accounts[index].email
+                            accounts[index].card = card
+                            accounts[index].problem = nil
+                        }
+                        remainingByID.removeValue(forKey: organization.id)
+                        if let position = list().firstIndex(where: { $0.id == organization.id }) {
+                            events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
+                        }
+                        await progress(current())
+                    }
+                }
+            }
+
+            // Re-filter in case an account was removed during a progress hop.
+            remainingByID = remainingByID.filter { isStored($0.key) }
+            if remainingByID.isEmpty {
+                recoveryIdle = nil
+            } else if chromeReadSucceeded, !hadTransientFailure, let stampBeforeRead {
+                recoveryIdle = (stamp: stampBeforeRead, accounts: Set(remainingByID.keys))
+            } else {
+                recoveryIdle = nil
+            }
+        }
+
+        // Any account still unrecovered stays marked `.signInEnded` and logs one `sign_in_expired` event.
+        var wroteProblem = false
+        for account in expired where remainingByID[account.id] != nil {
+            guard let position = list().firstIndex(where: { $0.id == account.id }) else { continue }
+            update { accounts in
+                guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+                accounts[index].problem = .signInEnded
+            }
+            events.append(ProviderEvent(account: position + 1, code: .signInExpired, detail: nil))
+            wroteProblem = true
+        }
+        if wroteProblem { await progress(current()) }
+        return events
     }
 
     func remove(_ id: String) async -> RemovalOutcome {
@@ -908,6 +1137,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
         update { $0.removeAll { $0.id == id } }
         retryAfter[id] = nil
         removedSinceLastPress.insert(id)
+        if var idle = recoveryIdle {
+            idle.accounts.remove(id)
+            recoveryIdle = idle.accounts.isEmpty ? nil : idle
+        }
         return RemovalOutcome(snapshot: current())
     }
 
@@ -936,6 +1169,9 @@ actor ClaudeConsoleAccounts: QuotaSource {
 
     private enum Reading {
         case card(QuotaCard, email: String?)
+        /// Stored sign-in is missing, expired locally, or rejected by the Console.
+        /// `rejectedCookieValues` holds only `sessionKey` values rejected by the server (never local-only expiry).
+        case signInEnded(rejectedCookieValues: Set<String>)
         case problem(QuotaProblem)
     }
 
@@ -952,13 +1188,16 @@ actor ClaudeConsoleAccounts: QuotaSource {
         // An item that is gone, cannot be understood or holds only expired cookies is a sign-in that ended.
         guard let stored, var session = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
               session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) != nil else {
-            return .problem(.signInEnded)
+            return .signInEnded(rejectedCookieValues: [])
         }
+        let initialValue = Self.sessionKeyValue(of: session)
         let agent = userAgent
         switch await get({ ClaudeConsole.creditsRequest(organization: account.id, cookie: $0, userAgent: agent) },
                          with: &session, limit: Self.requestLimit, account: account.id) {
+        case .expiredLocally:
+            return .signInEnded(rejectedCookieValues: [])
         case .rejected:
-            return .problem(.signInEnded)
+            return .signInEnded(rejectedCookieValues: Set([initialValue, Self.sessionKeyValue(of: session)].compactMap { $0 }))
         case .problem(let problem):
             return .problem(problem)
         case .forbidden:
@@ -968,7 +1207,9 @@ actor ClaudeConsoleAccounts: QuotaSource {
             switch await get({ ClaudeConsole.organizationsRequest(cookie: $0, userAgent: agent) }, with: &session,
                              limit: Self.requestLimit) {
             case .body: return .problem(.accessDenied)
-            case .rejected, .forbidden: return .problem(.signInEnded)
+            case .expiredLocally: return .signInEnded(rejectedCookieValues: [])
+            case .rejected, .forbidden:
+                return .signInEnded(rejectedCookieValues: Set([initialValue, Self.sessionKeyValue(of: session)].compactMap { $0 }))
             case .problem(let problem): return .problem(problem)
             }
         case .body(let body):
@@ -986,6 +1227,11 @@ actor ClaudeConsoleAccounts: QuotaSource {
             let title = email ?? account.email ?? account.name ?? ClaudeConsole.text.name
             return .card(ClaudeConsole.card(id: account.id, title: title, credits: reading, now: clock()), email: email)
         }
+    }
+
+    /// Returns the raw `sessionKey` cookie value stored in `session`, for in-memory deduplication only (never logged).
+    private static func sessionKeyValue(of session: SiteCookieSession) -> String? {
+        session.cookies.first(where: { $0.name == ClaudeConsole.sessionCookieName })?.value
     }
 
     /// Queries `invoices?limit=25&include_free_credits=true` on a best-effort basis when `prepaid/credits` reports no
@@ -1018,8 +1264,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
 
     private enum Fetch {
         case body(Data)
-        /// 401, or a 403 that names an ended session: the sign-in was rejected.
+        /// 401, or a 403 that names an ended session: the server rejected the sign-in.
         case rejected
+        /// The cookie expired before the request was sent.
+        case expiredLocally
         /// Any other 403 of the Console's own: rejected for the list, possibly "no billing access" for credits.
         case forbidden
         case problem(QuotaProblem)
@@ -1035,8 +1283,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
     ///   - account: The account a 429 wait belongs to, when the request reads a stored account.
     private func get(_ request: (String) -> URLRequest, with session: inout SiteCookieSession, limit: TimeInterval,
                      account: String? = nil) async -> Fetch {
-        // A sign-in whose cookie expired meanwhile is one the Console would reject.
-        guard let cookie = session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) else { return .rejected }
+        // A sign-in whose cookie expired meanwhile is not sent.
+        guard let cookie = session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) else {
+            return .expiredLocally
+        }
         let reply: HTTPReply
         do { reply = try await transport.send(request(cookie), timeout: limit) }
         catch { return .problem(.offline) }
