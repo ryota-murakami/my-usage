@@ -760,14 +760,15 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual([afterSchedule - before, afterRefresh - afterSchedule], [0, 1])
     }
 
-    // Value: protects=a Keychain item that is gone shows as an ended sign-in, and a Keychain that does not
-    //   release the item is named as the cause, so the card points at Add Account; fails_when=either hides the
-    //   card or crashes the read, or a locked item reads as an error that only Refresh is offered for;
-    //   why_new=found by the outside review; seam=none; no_claim=the real Keychain (scripted store)
+    // Value: protects=a Keychain item that is gone (with no replacement in Chrome) shows as an ended sign-in, and
+    //   a Keychain that does not release the item is named as the cause without touching Chrome, so the card points
+    //   at Add Account; fails_when=either hides the card or crashes the read, or a locked item reads as an error
+    //   that only Refresh is offered for; why_new=found by the outside review; seam=none; no_claim=the real Keychain (scripted store)
     func testAMissingKeychainItemIsAnEndedSignInAndALockedKeychainIsNamedAsTheCause() async {
         // Arrange
         let (missing, _) = await twoAccounts()
         missing.secrets.drop("claude-console:\(orgA)")
+        missing.cookies.hold([])
         let (locked, _) = await twoAccounts()
         locked.secrets.failLoads(with: .locked)
 
@@ -777,6 +778,7 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(problems, [.signInEnded, .keychainLocked])
+        XCTAssertEqual(locked.cookies.readCount, 1)
     }
 
     // Value: protects=a 403 that is not the Console's own JSON refusal is reported as the status it is and
@@ -1150,6 +1152,302 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(requestsAfterScheduledDuring429, requestsAfter429)
         XCTAssertEqual(budgetConnect.result, .added(count: 2, overLimit: 0, unchecked: 0))
         XCTAssertEqual(budgetConnect.snapshot.cards.map(\.id), [orgA, orgB])
+    }
+
+    // MARK: Automatic silent Chrome recovery for expired sign-ins
+
+    // Value: protects=an account whose stored Keychain session ended recovers automatically on a scheduled refresh
+    //   when Chrome holds a valid session for that organization, without prompting macOS or requiring Add Account;
+    //   fails_when=the account stays stuck on sign_in_expired with stale numbers until the owner presses Add Account;
+    //   why_new=expired Console account stuck despite live Chrome login; seam=ScriptedSiteCookieStore; no_claim=real Chrome
+    func testAnExpiredStoredSignInRecoversAutomaticallyFromChromeOnScheduledRefreshWithoutPrompting() async throws {
+        // Arrange: three connected accounts; account 3's stored session ends while Chrome holds a newer session c2.
+        let orgC = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        let cookieC = "sessionKey=fake-session-c"
+        let cookieC2 = "sessionKey=fake-session-c2"
+        var all = routes(cookieA, orgA, email: "fake-a@example.invalid")
+            .merging(routes(cookieB, orgB, email: "fake-b@example.invalid")) { $1 }
+            .merging(routes(cookieC, orgC, email: "fake-c@example.invalid", left: 20_000)) { $1 }
+            .merging(routes(cookieC2, orgC, email: "fake-c@example.invalid", left: 17_500)) { $1 }
+        let scripted = transport(all)
+        let fakes = make(sessions: [session("a"), session("b"), session("c")], transport: scripted)
+        _ = await fakes.accounts.connect(now: fakes.clock.now)
+
+        all["\(cookieC) /api/organizations/\(orgC)/prepaid/credits"] = endedSession()
+        all["\(cookieC) /api/organizations"] = endedSession()
+        scripted.answer(routeHandler(all))
+        fakes.cookies.hold([session("c2")])
+        fakes.cookies.setStamp("stamp-fresh")
+
+        // Act
+        let recovered = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
+        let followUp = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(recovered.snapshot.problems, [:])
+        XCTAssertEqual(recovered.snapshot.cards.map(\.title),
+                       ["fake-a@example.invalid", "fake-b@example.invalid", "fake-c@example.invalid"])
+        XCTAssertEqual(leftOnEachCard(recovered.snapshot.cards), ["$200.00 left", "$200.00 left", "$175.00 left"])
+        XCTAssertEqual(recovered.events, [
+            ProviderEvent(account: 1, code: .ready, detail: nil),
+            ProviderEvent(account: 2, code: .ready, detail: nil),
+            ProviderEvent(account: 3, code: .ready, detail: nil)
+        ])
+        XCTAssertEqual(fakes.cookies.interactiveFlags, [true, false])
+        XCTAssertEqual(followUp.snapshot.problems, [:])
+        // Follow-up refresh uses the newly saved Keychain session without reading Chrome again.
+        XCTAssertEqual(fakes.cookies.readCount, 2)
+        let savedData = try XCTUnwrap(fakes.secrets.load(ClaudeConsoleAccounts.secretName(orgC)))
+        let savedSession = try JSONDecoder().decode(SiteCookieSession.self, from: savedData)
+        XCTAssertEqual(savedSession.header(now: fakes.clock.now), cookieC2)
+    }
+
+    // Value: protects=a locally expired Keychain cookie recovers when Chrome holds the same cookie value with an
+    //   extended expiry; fails_when=local expiry puts the value into rejectedValues and skips Chrome's renewed copy;
+    //   why_new=same sessionKey value can receive an extended expiry in Chrome while MyUsage is offline; seam=none; no_claim=real Chrome
+    func testALocallyExpiredKeychainCookieRecoversWhenChromeHoldsTheSameValueWithALaterExpiry() async throws {
+        // Arrange: account a is stored with an expiry 1 hour ahead; clock advances 2 hours while Chrome extends expiry.
+        let clock = ManualClock()
+        let initialSession = SiteCookieSession(cookies: [
+            SiteCookie(name: "sessionKey", value: "fake-session-a", expires: clock.now.addingTimeInterval(3_600))
+        ])
+        let extendedExpiry = clock.now.addingTimeInterval(7 * 86_400)
+        let extendedSession = SiteCookieSession(cookies: [
+            SiteCookie(name: "sessionKey", value: "fake-session-a", expires: extendedExpiry)
+        ])
+        let cookies = ScriptedSiteCookieStore([initialSession])
+        let secrets = CountingSecretStore()
+        let accounts = ClaudeConsoleAccounts(
+            defaults: isolatedDefaults(), secrets: secrets, cookies: cookies,
+            transport: transport(routes(cookieA, orgA, email: "fake-a@example.invalid", left: 12_300)),
+            userAgent: "MyUsage/9.9.9", clock: { clock.now }
+        )
+        _ = await accounts.connect(now: clock.now)
+        clock.advance(7_200)
+        cookies.hold([extendedSession])
+
+        // Act
+        let outcome = await accounts.refresh(.scheduled, now: clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot.problems, [:])
+        XCTAssertEqual(leftOnEachCard(outcome.snapshot.cards), ["$123.00 left"])
+        XCTAssertEqual(cookies.interactiveFlags, [true, false])
+        let savedData = try XCTUnwrap(secrets.load(ClaudeConsoleAccounts.secretName(orgA)))
+        let savedSession = try JSONDecoder().decode(SiteCookieSession.self, from: savedData)
+        XCTAssertEqual(savedSession.cookies.first?.expires, extendedExpiry)
+    }
+
+    // Value: protects=silent recovery skips Chrome on scheduled/popover refreshes while Chrome's cookie-file stamp
+    //   has not changed, still checks Chrome on manual Refresh, and recovers automatically once the stamp changes;
+    //   fails_when=background reads repeatedly copy Chrome's cookie DB or fail to recover after a fresh Chrome login;
+    //   why_new=stamp-gated silent Chrome recovery; seam=ScriptedSiteCookieStore; no_claim=real Chrome file mtimes
+    func testSilentRecoverySkipsChromeWhileItsCookieFileStampIsUnchangedAndRecoversOnceChromeChanges() async {
+        // Arrange: orgB expires while Chrome holds only dead session b under stamp-1.
+        let cookieB2 = "sessionKey=fake-session-b2"
+        let all = routes(cookieA, orgA, email: "fake-a@example.invalid")
+            .merging(routes(cookieB, orgB, email: "fake-b@example.invalid")) { $1 }
+            .merging(routes(cookieB2, orgB, email: "fake-b@example.invalid", left: 8_500)) { $1 }
+        let scripted = transport(all)
+        let fakes = make(sessions: [session("a"), session("b")], transport: scripted)
+        _ = await fakes.accounts.connect(now: fakes.clock.now)
+        var broken = all
+        broken["\(cookieB) /api/organizations/\(orgB)/prepaid/credits"] = json("{}", status: 401)
+        broken["\(cookieB) /api/organizations"] = json("{}", status: 401)
+        scripted.answer(routeHandler(broken))
+        fakes.cookies.setStamp("stamp-1")
+
+        // Act
+        let firstScheduled = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
+        let readsAfterFirst = fakes.cookies.readCount
+        _ = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
+        _ = await fakes.accounts.refresh(.popover, now: fakes.clock.now)
+        let readsWhileStampUnchanged = fakes.cookies.readCount
+        _ = await fakes.accounts.refresh(.refresh, now: fakes.clock.now)
+        let readsAfterManualRefresh = fakes.cookies.readCount
+
+        // Owner signs in to orgB in Chrome: stamp advances and Chrome now holds b2.
+        fakes.cookies.hold([session("a"), session("b2")])
+        fakes.cookies.setStamp("stamp-2")
+        let recovered = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(firstScheduled.snapshot.problems, [orgB: .signInEnded])
+        XCTAssertEqual(readsAfterFirst, 2)
+        XCTAssertEqual(readsWhileStampUnchanged, 2)
+        XCTAssertEqual(readsAfterManualRefresh, 3)
+        XCTAssertEqual(recovered.snapshot.problems, [:])
+        XCTAssertEqual(leftOnEachCard(recovered.snapshot.cards), ["$200.00 left", "$85.00 left"])
+        XCTAssertEqual(fakes.cookies.interactiveFlags, [true, false, false, false])
+    }
+
+    // Value: protects=a cached idle stamp for one expired account does not prevent checking Chrome when a different
+    //   account expires while Chrome's cookie file is unchanged; fails_when=orgA stays expired even though Chrome
+    //   already holds a valid session for orgA; why_new=per-account idle stamp coverage; seam=ScriptedSiteCookieStore;
+    //   no_claim=real Chrome
+    func testSilentRecoveryChecksChromeWhenADifferentAccountExpiresWithoutAChromeStampChange() async {
+        // Arrange: Chrome already holds fresh a2 under stamp-1, while orgB fails first.
+        let cookieA2 = "sessionKey=fake-session-a2"
+        let all = routes(cookieA, orgA, email: "fake-a@example.invalid")
+            .merging(routes(cookieA2, orgA, email: "fake-a@example.invalid", left: 15_000)) { $1 }
+            .merging(routes(cookieB, orgB, email: "fake-b@example.invalid")) { $1 }
+        let scripted = transport(all)
+        let fakes = make(sessions: [session("a"), session("b")], transport: scripted)
+        _ = await fakes.accounts.connect(now: fakes.clock.now)
+
+        var bExpired = all
+        bExpired["\(cookieB) /api/organizations/\(orgB)/prepaid/credits"] = endedSession()
+        bExpired["\(cookieB) /api/organizations"] = endedSession()
+        scripted.answer(routeHandler(bExpired))
+        fakes.cookies.hold([session("a2")])
+        fakes.cookies.setStamp("stamp-1")
+        _ = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
+        let readsAfterBExpired = fakes.cookies.readCount
+
+        // Act: orgA also expires without Chrome's stamp changing.
+        bExpired["\(cookieA) /api/organizations/\(orgA)/prepaid/credits"] = endedSession()
+        bExpired["\(cookieA) /api/organizations"] = endedSession()
+        scripted.answer(routeHandler(bExpired))
+        let afterAExpired = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert: Chrome is scanned again for orgA, recovering orgA while orgB remains ended.
+        XCTAssertEqual(readsAfterBExpired, 2)
+        XCTAssertEqual(fakes.cookies.readCount, 3)
+        XCTAssertEqual(afterAExpired.snapshot.problems, [orgB: .signInEnded])
+        XCTAssertEqual(leftOnEachCard(afterAExpired.snapshot.cards), ["$150.00 left", "$200.00 left"])
+    }
+
+    // Value: protects=silent recovery only updates already-stored expired accounts: it never adds unconnected
+    //   organizations found in Chrome and never writes back or continues reading an account removed mid-recovery;
+    //   fails_when=an unconnected account appears by itself or a removed account's Keychain item is restored;
+    //   why_new=RemovedNotSent/RemovedNotRestored and no-auto-add safety guarantees; seam=HookedSiteTransport;
+    //   no_claim=real timing
+    func testSilentRecoveryNeverAddsUnconnectedAccountsAndNeverRevivesAnAccountRemovedMidRecovery() async {
+        // Arrange: orgA and orgB are stored; orgB expires; Chrome holds b2 which can read both orgB and an
+        // unconnected orgC. orgB is removed while recovery's credits request for orgB is in flight.
+        let orgC = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        let cookieB2 = "sessionKey=fake-session-b2"
+        let listBC = json(#"[{"uuid": "\#(orgB)", "name": "Org B", "capabilities": ["api"]}, {"uuid": "\#(orgC)", "name": "Org C", "capabilities": ["api"]}]"#)
+        var all = routes(cookieA, orgA, email: "fake-a@example.invalid")
+            .merging(routes(cookieB, orgB)) { $1 }
+        all["\(cookieB2) /api/organizations"] = listBC
+        all["\(cookieB2) /api/organizations/\(orgB)/prepaid/credits"] = credits(left: 9_000)
+        all["\(cookieB2) /api/organizations/\(orgC)/prepaid/credits"] = credits(left: 19_000)
+        all["\(cookieB2) /api/bootstrap"] = bootstrap("fake-b@example.invalid")
+        let scripted = transport(all)
+        let hooked = HookedSiteTransport(scripted)
+        let cookies = ScriptedSiteCookieStore([session("a"), session("b")])
+        let secrets = CountingSecretStore()
+        let clock = ManualClock()
+        let accounts = ClaudeConsoleAccounts(
+            defaults: isolatedDefaults(), secrets: secrets, cookies: cookies,
+            transport: hooked, userAgent: "MyUsage/9.9.9", clock: { clock.now }
+        )
+        _ = await accounts.connect(now: clock.now)
+
+        var expiredB = all
+        expiredB["\(cookieB) /api/organizations/\(orgB)/prepaid/credits"] = endedSession()
+        expiredB["\(cookieB) /api/organizations"] = endedSession()
+        scripted.answer(routeHandler(expiredB))
+        cookies.hold([session("b2")])
+        let removedID = orgB
+        hooked.beforeAnswering { [accounts] request in
+            if request.value(forHTTPHeaderField: "Cookie") == cookieB2,
+               request.url?.path == "/api/organizations/\(removedID)/prepaid/credits" {
+                _ = await accounts.remove(removedID)
+            }
+        }
+        let requestsBeforeRefresh = scripted.requests.count
+
+        // Act
+        let outcome = await accounts.refresh(.scheduled, now: clock.now)
+
+        // Assert
+        let sentDuringRefresh = scripted.requests.dropFirst(requestsBeforeRefresh)
+            .filter { $0.value(forHTTPHeaderField: "Cookie") == cookieB2 }
+            .map { $0.url?.path ?? "" }
+        XCTAssertEqual(outcome.snapshot.cards.map(\.id), [orgA])
+        XCTAssertEqual(outcome.snapshot.problems, [:])
+        XCTAssertEqual(secrets.accounts, ["claude-console:\(orgA)"])
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .ready, detail: nil)])
+        // Never queried unconnected orgC's credits, and stopped before bootstrap once orgB was removed.
+        XCTAssertEqual(sentDuringRefresh, ["/api/organizations", "/api/organizations/\(orgB)/prepaid/credits"])
+    }
+
+    // Value: protects=when silent Chrome reading fails with permissionNeeded or dataBlocked, refresh never prompts,
+    //   keeps healthy accounts working, and leaves the expired account marked signInEnded;
+    //   fails_when=a background refresh triggers an interactive read or replaces signInEnded with an unexpected error;
+    //   why_new=silent recovery error containment; seam=ScriptedSiteCookieStore; no_claim=real macOS TCC/Keychain
+    func testSilentRecoveryLeavesSignInEndedWhenChromePermissionIsNeededOrDataIsBlocked() async {
+        // Arrange
+        let (denied, _) = await twoAccounts(["\(cookieB) /api/organizations/\(orgB)/prepaid/credits": endedSession()])
+        denied.cookies.fail(.permissionNeeded)
+        let (blocked, _) = await twoAccounts(["\(cookieB) /api/organizations/\(orgB)/prepaid/credits": endedSession()])
+        blocked.cookies.fail(.dataBlocked)
+
+        // Act
+        let deniedOutcome = await denied.accounts.refresh(.scheduled, now: denied.clock.now)
+        let blockedOutcome = await blocked.accounts.refresh(.scheduled, now: blocked.clock.now)
+
+        // Assert
+        XCTAssertEqual(deniedOutcome.snapshot.problems, [orgB: .signInEnded])
+        XCTAssertEqual(blockedOutcome.snapshot.problems, [orgB: .signInEnded])
+        XCTAssertEqual(denied.cookies.interactiveFlags, [true, false])
+        XCTAssertEqual(blocked.cookies.interactiveFlags, [true, false])
+    }
+
+    // Value: protects=when silent recovery restores two expired organizations sharing one Chrome sign-in and the
+    //   Console rotates the session cookie on each reply, every organization sends and stores the newest cookie;
+    //   fails_when=the second organization sends a rotated cookie or the first keeps the older value in Keychain;
+    //   why_new=FreshCookie/KeptCookieIsCurrent during multi-org silent recovery; seam=none; no_claim=real Console
+    func testSilentRecoveryKeepsRenewedSetCookieAcrossTwoExpiredAccountsSharingOneSignIn() async throws {
+        // Arrange: orgA and orgB share one login; old cookie expires; Chrome has shared-1 which rotates to shared-2
+        // on orgA and shared-3 on orgB while strictly refusing prior values.
+        let listAB = json(#"[{"uuid": "\#(orgA)", "name": "Org A", "capabilities": ["api"]}, {"uuid": "\#(orgB)", "name": "Org B", "capabilities": ["api"]}]"#)
+        let initialRoutes: [String: HTTPReply] = [
+            "\(cookieA) /api/organizations": listAB,
+            "\(cookieA) /api/organizations/\(orgA)/prepaid/credits": credits(),
+            "\(cookieA) /api/organizations/\(orgB)/prepaid/credits": credits(),
+            "\(cookieA) /api/bootstrap": bootstrap("fake-shared@example.invalid")
+        ]
+        let scripted = transport(initialRoutes)
+        let fakes = make(sessions: [session("a")], transport: scripted)
+        _ = await fakes.accounts.connect(now: fakes.clock.now)
+
+        let renewedUntil = fakes.clock.now.addingTimeInterval(30 * 86_400)
+        let creditsBody = Data(#"{"amount": 0, "promo_tranches": [{"name": "API credit (Fake)", "granted_amount_minor_units": 20000, "remaining_amount_minor_units": 18000, "expires_at": "2099-01-01T00:00:00Z"}]}"#.utf8)
+        let listBody = Data(#"[{"uuid": "\#(orgA)", "name": "Org A", "capabilities": ["api"]}, {"uuid": "\#(orgB)", "name": "Org B", "capabilities": ["api"]}]"#.utf8)
+        scripted.answer { request in
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+            let path = request.url?.path ?? ""
+            switch (cookie, path) {
+            case ("sessionKey=fake-session-shared-1", "/api/organizations"):
+                return HTTPReply(status: 200, body: listBody)
+            case ("sessionKey=fake-session-shared-1", "/api/organizations/\(self.orgA)/prepaid/credits"):
+                return HTTPReply(status: 200,
+                                 cookies: [ReplyCookie(name: "sessionKey", value: "fake-session-shared-2", expires: renewedUntil)],
+                                 body: creditsBody)
+            case ("sessionKey=fake-session-shared-2", "/api/organizations/\(self.orgB)/prepaid/credits"):
+                return HTTPReply(status: 200,
+                                 cookies: [ReplyCookie(name: "sessionKey", value: "fake-session-shared-3", expires: renewedUntil)],
+                                 body: creditsBody)
+            default:
+                return HTTPReply(status: 401)
+            }
+        }
+        fakes.cookies.hold([session("shared-1")])
+
+        // Act
+        let outcome = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot.problems, [:])
+        XCTAssertEqual(leftOnEachCard(outcome.snapshot.cards), ["$180.00 left", "$180.00 left"])
+        let storedHeaders = try [orgA, orgB].map { id -> String? in
+            let data = try XCTUnwrap(fakes.secrets.load(ClaudeConsoleAccounts.secretName(id)))
+            return try JSONDecoder().decode(SiteCookieSession.self, from: data).header(now: fakes.clock.now)
+        }
+        XCTAssertEqual(storedHeaders, ["sessionKey=fake-session-shared-3", "sessionKey=fake-session-shared-3"])
     }
 }
 
