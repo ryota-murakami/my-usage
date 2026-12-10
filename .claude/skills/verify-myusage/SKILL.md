@@ -22,7 +22,7 @@ There are three targets. Choose by what the change touches:
 Read this before any command. It restates CLAUDE.md's Safety rules for this harness.
 
 - The development run is the only instance you start or stop. It has no bundle, so it prints `DEV_STORES`, never reads Chrome's cookie store or the Keychain, keeps sign-ins in memory and uses the preferences `io.laststance.MyUsage.dev`.
-- Never replace, quit or relaunch `/Applications/MyUsage.app` except in step 3 of a release. `installed` commands never launch, kill or replace it. The script refuses its **…** menu items that remove, disconnect, paste, renew or quit.
+- Never replace, quit or relaunch `/Applications/MyUsage.app` except in step 3 of a release, where `panda upgrade myusage --force` does all three. `installed` commands never launch, kill or replace it. The script refuses its **…** menu items that remove, disconnect, paste, renew or quit.
 - In the installed app, opening the popover and **Refresh** make the app read with the sign-ins stored in the Keychain, as when the owner opens it. That is allowed. **Use Chrome Sign-In**, **Add Account** and **Connect Muse** read Chrome's cookie store and can raise a Keychain prompt: press them only when the task is about them.
 - Leave the installed app's look as the owner set it (Background Opacity 85 %). Change a setting back in the same run if a check needs another one.
 - Never press a button whose name starts with **Sign In to** or **Open**: it opens a page in the owner's Chrome. The script refuses them.
@@ -101,9 +101,9 @@ Proof standards:
 
 ## Installed app
 
-This is step 3 of a release in CLAUDE.md, after the new build is in `/Applications` and open.
+This is step 3 of a release in CLAUDE.md, after `panda upgrade myusage --force` has put the new build in `/Applications` and opened it again.
 
-- `$V installed doctor` shows whether the app runs, its version and build from `Info.plist`, and its Developer ID signature.
+- `$V installed doctor` shows whether the app runs, its version and build from `Info.plist`, its Developer ID signature, and the build Pandabrew installed. A ✘ on that last line means that something other than `panda` put the app in `/Applications`.
 - `$V installed shot release` captures the popover with the owner's numbers.
 - `$V installed log 15m` must show lines that end in `version=<the new version>`. Opening the popover writes `trigger=popover` lines when a reading was older than a minute.
 - `$V installed press Refresh --shot after-refresh` writes a `trigger=refresh` line per account. A read that the opening had already started writes `trigger=popover` instead, because **Refresh** joins it.

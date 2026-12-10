@@ -13,26 +13,16 @@ Drag any section's grip handle up or down to reorder sections in the popover, li
 
 ## Install and open
 
-You need an Apple Silicon Mac on macOS 14 or later, the Xcode command-line tools with Swift 6.2 or later, a "Developer ID Application" identity in your Keychain, and Google Chrome signed in to the services you want to see.
+[Pandabrew](https://pandabrew.laststance.io) installs MyUsage from your Registry, the private GitHub repository that holds your builds. You need an Apple Silicon Mac on macOS 14 or later, `panda` with that Registry registered, and Google Chrome signed in to the services you want to see.
 
-Build MyUsage in this repository:
-
-```sh
-swift build -c release --arch arm64 --product MyUsage
-rm -rf .build/MyUsage.app && mkdir -p .build/MyUsage.app/Contents/MacOS .build/MyUsage.app/Contents/Resources
-cp "$(swift build -c release --arch arm64 --show-bin-path)/MyUsage" .build/MyUsage.app/Contents/MacOS/
-cp Packaging/Info.plist .build/MyUsage.app/Contents/
-cp Packaging/AppIcon.icns .build/MyUsage.app/Contents/Resources/
-codesign --force --sign "Developer ID Application" --options runtime --timestamp=none .build/MyUsage.app
-```
-
-Quit MyUsage if it is open, put `.build/MyUsage.app` in your Applications folder in place of the earlier one, and open it:
+Install MyUsage and open it:
 
 ```sh
-pkill -x MyUsage
-rm -rf /Applications/MyUsage.app && cp -R .build/MyUsage.app /Applications/
+panda install myusage
 open /Applications/MyUsage.app --args --show
 ```
+
+`panda install` downloads the build published last, checks it against its checksum and puts `MyUsage.app` in your Applications folder. A MyUsage that is already there and that Pandabrew did not install is replaced only when you agree, and goes to the Trash. Later, `panda upgrade myusage` moves this Mac to a newer build: it quits MyUsage when you agree and opens it again.
 
 `--show` opens the popover at once. Each section starts with one button, and nothing of a service is read before you press its button:
 
@@ -53,9 +43,31 @@ At the first press of **Use Chrome Sign-In** (CodeRabbit), **Add Account** (Clau
 
 The prompt appears because Chrome encrypts its cookies with a key that it keeps in your Keychain, and MyUsage needs that key to read a sign-in. With **Always Allow** it does not appear again, for any of those three Chrome-backed buttons. **Allow** lets MyUsage in for one moment only, which is not enough: the section then says that permission is needed and that Allow let MyUsage in for one read only, and you press the button once more.
 
+### Build and publish
+
+A build needs the Xcode command-line tools with Swift 6.2 or later and a "Developer ID Application" identity in your Keychain. Build MyUsage in this repository:
+
+```sh
+swift build -c release --arch arm64 --product MyUsage
+rm -rf .build/MyUsage.app && mkdir -p .build/MyUsage.app/Contents/MacOS .build/MyUsage.app/Contents/Resources
+cp "$(swift build -c release --arch arm64 --show-bin-path)/MyUsage" .build/MyUsage.app/Contents/MacOS/
+cp Packaging/Info.plist .build/MyUsage.app/Contents/
+cp Packaging/AppIcon.icns .build/MyUsage.app/Contents/Resources/
+codesign --force --sign "Developer ID Application" --options runtime --timestamp=none .build/MyUsage.app
+```
+
+Publish the build to your Registry, then move this Mac to it:
+
+```sh
+panda publish .build/MyUsage.app
+panda upgrade myusage --force
+```
+
+`panda publish` names the Package `myusage` after the app and takes the Version from `Packaging/Info.plist`. With `--force`, `panda upgrade` quits the running MyUsage without asking. It puts the new build in your Applications folder, moves the earlier one to the Trash and opens MyUsage again. Your other Macs get the build with `panda upgrade myusage`.
+
 ### Signing
 
-Sign every build with the same identity: macOS ties both Keychain permissions to the app's signature, so the next build asks for nothing.
+Sign every build with the same identity: macOS ties both Keychain permissions to the app's signature, so the next build asks for nothing. Pandabrew installs a build with the signature it was published with.
 
 Without such an identity `codesign --sign -` signs ad hoc. Every ad hoc build is a different app to macOS, so after each one MyUsage shows "permission needed" and you press **Use Chrome Sign-In** again. The cards of the Claude Console and of Muse then read "The Keychain didn't release this sign-in.": press **Add Account** and **Connect Muse** again as well.
 
@@ -358,7 +370,7 @@ CI also fails when the app's first name comes back, in a tracked file or in a pa
 
 1. Raise the version and the build number in `Packaging/Info.plist` and merge that to `main`.
 2. Create the release `v<version>` on GitHub. Nothing is built there: CI runs the tests and the checks above.
-3. Build on your Mac and put the app in your Applications folder, as in [Install and open](#install-and-open).
+3. Build on your Mac, publish the build to your Registry and install it with Pandabrew, as in [Build and publish](#build-and-publish).
 
 ## Credits
 
