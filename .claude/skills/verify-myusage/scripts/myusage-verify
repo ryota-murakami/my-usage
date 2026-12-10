@@ -55,6 +55,14 @@ installed_pid() {
   ps -axo pid=,comm= | awk -v bin="$INSTALLED_BIN" '$2 == bin {print $1; exit}'
 }
 
+# The build Pandabrew installed as the Package myusage, such as 1.12.3 or 1.12.3_1 for a second build of a version.
+# Empty when Pandabrew has no Receipt for it: a release installs with `panda upgrade myusage --force`.
+installed_artifact() {
+  command -v panda >/dev/null 2>&1 || return 0
+  panda list --json 2>/dev/null |
+    awk -F'"' '$2 == "name" { mine = ($4 == "myusage") } mine && $2 == "artifact" { print $4; exit }'
+}
+
 run_dir() {
   [[ -L "$CURRENT" ]] || die "no live run: run launch first"
   (cd "$CURRENT" && pwd -P)
@@ -318,6 +326,16 @@ installed() {
       if [[ -n "$pid" ]]; then say "✔ the installed app runs, pid $pid"; else say "✘ the installed app is not running"; fi
       say "  version $(defaults read "$INSTALLED_APP/Contents/Info.plist" CFBundleShortVersionString) ($(defaults read "$INSTALLED_APP/Contents/Info.plist" CFBundleVersion))"
       say "  signature: $(codesign -dvv "$INSTALLED_APP" 2>&1 | sed -n 's/^Authority=\(Developer ID Application.*\)/\1/p' | head -1)"
+      local artifact
+      artifact="$(installed_artifact)"
+      # The Receipt names the build panda put there; another version in the bundle means something else replaced it.
+      if [[ -z "$artifact" ]]; then
+        say "✘ Pandabrew has no Receipt for it: install it with panda install myusage --force"
+      elif [[ "${artifact%%_*}" != "$(defaults read "$INSTALLED_APP/Contents/Info.plist" CFBundleShortVersionString)" ]]; then
+        say "✘ Pandabrew installed myusage $artifact, but the app in /Applications is another version"
+      else
+        say "✔ Pandabrew installed it: myusage $artifact"
+      fi
       [[ -n "$pid" ]] && say "  popover window: $("$AX" "$pid" window)"
       ;;
     open|tree|texts|menu-list)
