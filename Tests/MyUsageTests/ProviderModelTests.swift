@@ -1611,6 +1611,166 @@ private final class DiagnosticSink {
         XCTAssertEqual(watchModel.notice, "Added 1 account.")
     }
 
+    // Value: protects=Antigravity refreshes on first --show visit even when popover opens before async restore finishes;
+    //   fails_when=willOpen drops refresh while connected==false and restore never triggers the pending visit;
+    //   why_new=tracks popoverOpen across restore; seam=ControlledSource; no_claim=live agy binary
+    func testAntigravityRefreshesWhenPopoverOpensBeforeRestoreFinishes() async {
+        // Arrange: restore() is paused before completing, and willOpen() arrives while the popover opens via --show.
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_796_010_000))
+        let staleCard = QuotaCard(
+            id: "antigravity:gemini", title: "Gemini Models", badge: nil, lines: [],
+            retrieved: clock.now.addingTimeInterval(-600)
+        )
+        let source = ControlledSource(ProviderSnapshot(cards: [staleCard], problems: [:], connected: true))
+        source.pauseNextSnapshot()
+        let model = ProviderModel(
+            source: source, text: AntigravityUsage.text, now: { clock.now },
+            openInChrome: { _ in .opened }, openSettings: { _ in true },
+            version: "1.12.4", recordDiagnostic: { _ in }
+        )
+
+        // Act: start restore, open popover BEFORE restore completes, then release restore.
+        let restored = model.restore()
+        await settle { source.pendingSnapshots == 1 }
+        model.willOpen()
+        source.finishSnapshot()
+        await restored.value
+        await settle { source.pendingRefreshes == 1 }
+        source.finishRefresh(ProviderOutcome(snapshot: ProviderSnapshot(cards: [staleCard], problems: [:], connected: true)))
+        await settle { !model.busy }
+
+        // Assert
+        XCTAssertEqual(source.calls, ["snapshot", "refresh:popover"])
+    }
+
+    // Value: protects=removing a Console or Muse account during an in-flight refresh keeps the removed card gone while
+    //   still reconciling fresh updates for remaining accounts; fails_when=stale snapshot resurrects the removed card
+    //   or remaining accounts stay stuck on pre-refresh stale cards; why_new=remove-during-refresh race fix;
+    //   seam=ControlledSource; no_claim=real Keychain
+    func testRemovingAccountDuringInFlightRefreshDoesNotResurrectRemovedCard() async throws {
+        // Arrange: "a" starts with a stale problem while "b" is healthy; refresh runs while user removes "b".
+        let staleA = ProviderSnapshot(cards: [card("a"), card("b")], problems: ["a": .offline], connected: true)
+        let source = ControlledSource(staleA)
+        let model = makeModel(source)
+        await model.restore().value
+        let read = try XCTUnwrap(model.refresh())
+        await settle { source.pendingRefreshes == 1 }
+
+        // Act: remove "b" while refresh is in flight; real disk snapshot now has fresh "a" only, while the in-flight
+        // outcome carries a pre-removal snapshot still naming "b".
+        await model.remove("b").value
+        XCTAssertEqual(model.cards.map(\.id), ["a"])
+        XCTAssertEqual(model.problems["a"], .offline)
+        source.setStored(ProviderSnapshot(cards: [card("a")], problems: [:], connected: true))
+        source.finishRefresh(ProviderOutcome(snapshot: connected(["a", "b"])), updateStored: false)
+        await read.value
+
+        // Assert: removed account "b" stays gone AND remaining account "a" clears its stale problem from snapshot().
+        XCTAssertEqual(model.cards.map(\.id), ["a"])
+        XCTAssertEqual(model.problems, [:])
+    }
+
+    // Value: protects=cancelling Vercel token sign-in or Antigravity interactive sign-in serializes with a subsequent
+    //   Disconnect or Refresh so cancelled work cannot resurrect cards or overwrite state; fails_when=cancel drops
+    //   press=nil without tracking cancellingPress; why_new=cancellingPress serialization; seam=ControlledSource;
+    //   no_claim=live network or agy binary
+    func testCancellingTokenSignInSerializesWithSubsequentDisconnectAndRefresh() async {
+        // Arrange
+        let source = ControlledSource(connected(["vercel"]), supportsTokenSignIn: true)
+        let model = ProviderModel(
+            source: source, text: VercelUsage.text,
+            openInChrome: { _ in .opened }, openSettings: { _ in true },
+            version: "1.12.4", recordDiagnostic: { _ in }
+        )
+        await model.restore().value
+        await model.connect().value
+        model.tokenInput = "fake-token"
+        _ = model.submitToken()
+        await settle { source.pendingConnects == 1 }
+
+        // Act: cancel sign-in while submitToken is in flight, then immediately trigger Disconnect before connect finishes.
+        model.cancelTokenSignIn()
+        let removal = model.remove("vercel")
+        source.finishConnect(ProviderOutcome(snapshot: connected(["vercel"]), result: .connected))
+        await removal.value
+
+        // Assert: Disconnect ran after the cancelled press and stayed disconnected.
+        XCTAssertFalse(model.connected)
+        XCTAssertEqual(model.cards, [])
+        XCTAssertEqual(source.calls, ["snapshot", "connectToken", "remove:vercel"])
+    }
+
+    // Value: protects=Cancel stops a queued watchForSignIn check before touching Chrome's cookie store, and
+    //   openDashboard uses the system default browser for Vercel/CodeRabbit CLI instead of requiring Chrome;
+    //   fails_when=watch press runs after Cancel or openDashboard errors when Chrome is absent;
+    //   why_new=pre-connect watch cancel guard and default-browser dashboard fix; seam=ControlledSource; no_claim=NSWorkspace
+    func testWatchCancelSkipsQueuedChromeReadAndNonChromeDashboardUsesDefaultBrowser() async {
+        // Arrange 1: non-Chrome provider (Vercel) with Chrome not installed.
+        let vercelSource = ControlledSource(connected(["vercel:pro"]), supportsTokenSignIn: true)
+        var browserOpened: [URL] = []
+        let vercelModel = ProviderModel(
+            source: vercelSource, text: VercelUsage.text,
+            openInChrome: { _ in .notInstalled },
+            openSettings: { _ in true },
+            openBrowserURL: { browserOpened.append($0); return true },
+            version: "1.12.4", recordDiagnostic: { _ in }
+        )
+        await vercelModel.restore().value
+
+        // Act 1: Open Vercel dashboard without Chrome.
+        await vercelModel.openDashboard()?.value
+
+        // Arrange 2: watch model where stamp changes and Cancel is called immediately while a refresh is in flight.
+        let watchSource = ControlledSource(connected(["a"]))
+        watchSource.setStamp("s1")
+        let opened = OpenedURLs()
+        let watchModel = makeWaitingModel(watchSource, opened: opened)
+        await watchModel.restore().value
+        watchModel.connect()
+        await settle { watchSource.pendingConnects == 1 }
+        watchSource.finishConnect(ProviderOutcome(snapshot: connected(["a"]), result: .noSignIn))
+        await settle { watchModel.waitingForSignIn }
+        _ = watchModel.refresh()
+        await settle { watchSource.pendingRefreshes == 1 }
+        watchSource.setStamp("s2")
+        try? await Task.sleep(for: .milliseconds(30))
+        // Cancel before the in-flight refresh releases the queued watch connect.
+        watchModel.cancelWaiting()
+        watchSource.finishRefresh(ProviderOutcome(snapshot: connected(["a"])))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        // Assert
+        XCTAssertEqual(browserOpened, [VercelUsage.text.dashboardURL])
+        XCTAssertEqual(vercelModel.notice, "")
+        XCTAssertEqual(connectReads(watchSource), 1)
+    }
+
+    // Value: protects=a backward system clock step invalidates ProviderModel's freshness check so willOpen refreshes
+    //   instead of treating future-dated cards as fresh for hours; fails_when=elapsed < 0 counts as fresh;
+    //   why_new=backward clock guard; seam=ManualClock; no_claim=macOS NTP clock
+    func testBackwardClockStepTriggersRefreshOnPopoverOpen() async {
+        // Arrange
+        let clock = ManualClock(Date(timeIntervalSince1970: 1_796_010_000))
+        let cardNow = QuotaCard(id: "a", title: "Account A", badge: nil, lines: [], retrieved: clock.now)
+        let source = ControlledSource(ProviderSnapshot(cards: [cardNow], problems: [:], connected: true))
+        let model = ProviderModel(
+            source: source, text: text, now: { clock.now },
+            openInChrome: { _ in .opened }, openSettings: { _ in true },
+            version: "1.12.4", recordDiagnostic: { _ in }
+        )
+        await model.restore().value
+
+        // Act: move clock backwards by 10 minutes and open the popover.
+        clock.advance(-600)
+        model.willOpen()
+        await settle { source.pendingRefreshes == 1 }
+        source.finishRefresh(ProviderOutcome(snapshot: ProviderSnapshot(cards: [cardNow], problems: [:], connected: true)))
+        await settle { !model.busy }
+
+        // Assert
+        XCTAssertEqual(source.calls, ["snapshot", "refresh:popover"])
+    }
+
     /// Lays the popover out off screen and returns the height it settles at.
     ///
     /// It is not `async`: SwiftUI measures the sections over a few turns of the run loop, and the run loop can

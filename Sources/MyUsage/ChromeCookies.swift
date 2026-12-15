@@ -193,27 +193,38 @@ struct ChromeCookieReader: Sendable {
     /// `Network/Cookies` before its `Cookies`. A database file that is not there is left out. A data folder that
     /// cannot be listed gives no profile: ``profilesOrAccessFailure()`` tells that apart from a Chrome without
     /// profiles. The adapters call this before the prompt and again after it; ``ChromeCookieStore/stamp()`` too.
-    func profiles() -> [ChromeProfile] {
+    /// Discovers Chrome profiles while recording whether any existing root folder failed to enumerate.
+    private func discoverProfiles() -> (profiles: [ChromeProfile], hadUnreadableFolder: Bool) {
         var found: [ChromeProfile] = []
+        var hadUnreadableFolder = false
         for folder in resolveFolders() {
-            guard let entries = try? FileManager.default.contentsOfDirectory(
-                at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
-                continue
-            }
-            let profileFolders = entries.filter { entry in
-                guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return false }
-                let name = entry.lastPathComponent
-                return name == "Default" || name.hasPrefix("Profile ") || name.hasPrefix("user-")
-            }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-            for profile in profileFolders {
-                let databases = [profile.appendingPathComponent("Network").appendingPathComponent("Cookies"),
-                                 profile.appendingPathComponent("Cookies")]
-                for database in databases where FileManager.default.fileExists(atPath: database.path) {
-                    found.append(ChromeProfile(folder: profile, database: database))
+            do {
+                let entries = try FileManager.default.contentsOfDirectory(
+                    at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+                let profileFolders = entries.filter { entry in
+                    guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return false }
+                    let name = entry.lastPathComponent
+                    return name == "Default" || name.hasPrefix("Profile ") || name.hasPrefix("user-")
+                }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                for profile in profileFolders {
+                    let databases = [profile.appendingPathComponent("Network").appendingPathComponent("Cookies"),
+                                     profile.appendingPathComponent("Cookies")]
+                    for database in databases where FileManager.default.fileExists(atPath: database.path) {
+                        found.append(ChromeProfile(folder: profile, database: database))
+                    }
                 }
+            } catch {
+                let ns = error as NSError
+                let missing = ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoSuchFileError
+                    || ns.domain == NSPOSIXErrorDomain && ns.code == ENOENT
+                if !missing { hadUnreadableFolder = true }
             }
         }
-        return found
+        return (found, hadUnreadableFolder)
+    }
+
+    func profiles() -> [ChromeProfile] {
+        discoverProfiles().profiles
     }
 
     /// A token that changes whenever Chrome writes to any profile's cookie database or one of its journals, built
@@ -246,10 +257,15 @@ struct ChromeCookieReader: Sendable {
     /// - Throws: ``ChromeStoreError/dataBlocked`` when macOS refused a listing, and
     ///   ``ChromeStoreError/unreadable(code:)`` with ``folderUnreadableCode`` when a listing failed otherwise.
     func profilesOrAccessFailure() throws -> [ChromeProfile] {
-        let found = profiles()
-        guard found.isEmpty else { return found }
+        try profilesWithAccessStatus().profiles
+    }
+
+    /// Chrome's profiles plus whether another existing root failed to list alongside readable profiles.
+    func profilesWithAccessStatus() throws -> (profiles: [ChromeProfile], hadUnreadableFolder: Bool) {
+        let discovered = discoverProfiles()
+        guard discovered.profiles.isEmpty else { return discovered }
         switch access() {
-        case .open: return []
+        case .open: return ([], discovered.hadUnreadableFolder)
         case .blocked: throw ChromeStoreError.dataBlocked
         case .failed: throw ChromeStoreError.unreadable(code: Self.folderUnreadableCode)
         }

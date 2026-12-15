@@ -30,13 +30,6 @@ private let fakeCLIUsage = Data("""
 }
 """.utf8)
 
-private func freshAntigravityDefaults() -> UserDefaults {
-    let name = "io.laststance.MyUsage.tests.antigravity.\(UUID().uuidString)"
-    let defaults = UserDefaults(suiteName: name)!
-    defaults.removePersistentDomain(forName: name)
-    return defaults
-}
-
 /// Scripted CLI seam for fast, deterministic ``AntigravityQuota`` unit tests.
 private final class FakeAntigravityCLI: AntigravityCLIRunner, @unchecked Sendable {
     private let lock = NSLock()
@@ -376,7 +369,7 @@ final class AntigravityQuotaTests: XCTestCase {
     //   why_new=new CLI sign-in flow (#59); seam=FakeAntigravityCLI; no_claim=real agy binary (tested in AntigravityCLITests)
     func testInteractiveConnectSignsInFetchesUsageAndPersistsProfile() async {
         // Arrange
-        let defaults = freshAntigravityDefaults()
+        let defaults = isolatedDefaults()
         defaults.set(true, forKey: AntigravityQuota.legacyConnectedKey)
         let cli = FakeAntigravityCLI()
         let quota = AntigravityQuota(defaults: defaults, cli: cli, clock: { self.now })
@@ -405,7 +398,7 @@ final class AntigravityQuotaTests: XCTestCase {
     //   why_new=Issue #69 Antigravity 5h reset countdown; seam=FakeAntigravityCLI; no_claim=ProviderModel 5m cooldown (tested separately)
     func testPopoverAndManualRefreshRunCLIWhileScheduledReturnsSavedCardsWithoutRunningCLI() async {
         // Arrange
-        let defaults = freshAntigravityDefaults()
+        let defaults = isolatedDefaults()
         let cli = FakeAntigravityCLI()
         let quota = AntigravityQuota(defaults: defaults, cli: cli, clock: { self.now })
         _ = await quota.connectInteractive(now: now, prompt: { _ in }, pastedCode: stream(emitting: "code-1"))
@@ -434,7 +427,7 @@ final class AntigravityQuotaTests: XCTestCase {
     //   re-sign-in (#59); seam=FakeAntigravityCLI; no_claim=real filesystem recovery (tested in AntigravityCLITests)
     func testReSignInPersistsNewProfileBeforeRemovingOldProfileEvenIfOldRemovalFails() async throws {
         // Arrange
-        let defaults = freshAntigravityDefaults()
+        let defaults = isolatedDefaults()
         let cli = FakeAntigravityCLI()
         let quota = AntigravityQuota(defaults: defaults, cli: cli, clock: { self.now })
         _ = await quota.connectInteractive(now: now, prompt: { _ in }, pastedCode: stream(emitting: "code-1"))
@@ -469,7 +462,7 @@ final class AntigravityQuotaTests: XCTestCase {
         ]
 
         for (error, expectedProblem, expectedEvent) in cases {
-            let defaults = freshAntigravityDefaults()
+            let defaults = isolatedDefaults()
             let cli = FakeAntigravityCLI()
             let quota = AntigravityQuota(defaults: defaults, cli: cli)
             _ = await quota.connectInteractive(now: now, prompt: { _ in }, pastedCode: stream(emitting: "code-1"))
@@ -491,7 +484,7 @@ final class AntigravityQuotaTests: XCTestCase {
     //   why_new=CLI profile disconnect contract (#59); seam=FakeAntigravityCLI; no_claim=real filesystem deletion
     func testDisconnectRemovesProfileBeforePreferencesAndDropsRacingRefresh() async throws {
         // Arrange: failed folder removal keeps the connection so the user can retry.
-        let defaults = freshAntigravityDefaults()
+        let defaults = isolatedDefaults()
         let cli = FakeAntigravityCLI()
         let quota = AntigravityQuota(defaults: defaults, cli: cli)
         _ = await quota.connectInteractive(now: now, prompt: { _ in }, pastedCode: stream(emitting: "code-1"))
@@ -520,7 +513,7 @@ final class AntigravityQuotaTests: XCTestCase {
     //   why_new=v1.9.0 -> v1.10.0 migration (#59); seam=none; no_claim=none
     func testLegacyConnectedPreferenceWithoutCLIProfileStartsDisconnected() async {
         // Arrange
-        let defaults = freshAntigravityDefaults()
+        let defaults = isolatedDefaults()
         defaults.set(true, forKey: AntigravityQuota.legacyConnectedKey)
         let quota = AntigravityQuota(defaults: defaults, cli: FakeAntigravityCLI())
 
@@ -537,7 +530,7 @@ final class AntigravityQuotaTests: XCTestCase {
     //   seam=FakeAntigravityCLI; no_claim=real disk errors
     func testFailedRetirementIsRetriedOnDisconnectAndCardsStampPostFetchTime() async throws {
         // Arrange
-        let defaults = freshAntigravityDefaults()
+        let defaults = isolatedDefaults()
         let cli = FakeAntigravityCLI()
         let clock = ManualClock(now)
         let quota = AntigravityQuota(defaults: defaults, cli: cli, clock: { clock.now })
@@ -566,7 +559,7 @@ final class AntigravityQuotaTests: XCTestCase {
     //   why_new=pre-landing review; seam=FakeAntigravityCLI; no_claim=none
     func testNonInteractiveConnectIsNoOpAndMismatchedReadingIsIgnored() async throws {
         // Arrange
-        let defaults = freshAntigravityDefaults()
+        let defaults = isolatedDefaults()
         let cli = FakeAntigravityCLI()
         let quota = AntigravityQuota(defaults: defaults, cli: cli)
         let profile = AntigravityProfile(id: UUID(), email: "a@example.invalid")

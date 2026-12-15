@@ -148,6 +148,37 @@ import XCTest
         XCTAssertEqual(look, MenuBarIcon.Look(badged: true, toolTip: "MyUsage\nSign-in ended: Antigravity"))
     }
 
+    // Value: protects=multi-account tooltip handles blank card titles without "Muse ()" and disambiguates duplicate
+    //   titles using card subtitles (such as two Console orgs under one email); fails_when=empty title renders "()"
+    //   or duplicate titles drop their org subtitle; why_new=tooltip polish; seam=MenuBarIcon.look; no_claim=AppKit
+    func testTooltipOmitsEmptyParenthesesAndIncludesSubtitleForMultiAccountCards() {
+        // Arrange
+        let muse = ProviderSnapshot(
+            cards: [card("m1", title: "   "), card("m2", title: "Pro plan")],
+            problems: ["m1": .signInEnded],
+            connected: true
+        )
+        let console = ProviderSnapshot(
+            cards: [
+                QuotaCard(id: "c1", title: "owner@example.invalid", subtitle: "Org Alpha", badge: nil, lines: [],
+                          retrieved: Date(timeIntervalSince1970: 1_796_000_000)),
+                QuotaCard(id: "c2", title: "owner@example.invalid", subtitle: "Org Beta", badge: nil, lines: [],
+                          retrieved: Date(timeIntervalSince1970: 1_796_000_000))
+            ],
+            problems: ["c2": .signInEnded],
+            connected: true
+        )
+
+        // Act
+        let museLook = MenuBarIcon.look(codeRabbit: .ready, providers: [("Muse", muse)], badgesWhenASignInEnds: true)
+        let consoleLook = MenuBarIcon.look(codeRabbit: .ready, providers: [("Claude Console", console)],
+                                           badgesWhenASignInEnds: true)
+
+        // Assert
+        XCTAssertEqual(museLook.toolTip, "MyUsage\nSign-in ended: Muse")
+        XCTAssertEqual(consoleLook.toolTip, "MyUsage\nSign-in ended: Claude Console (owner@example.invalid · Org Beta)")
+    }
+
     // Value: protects=every ended sign-in is named, in the order of the popover's sections; fails_when=one is left
     //   out or the list reads wrongly; why_new=the tooltip is new (#3); seam=MenuBarIcon.look; no_claim=other
     //   languages (the app is in English)

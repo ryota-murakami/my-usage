@@ -327,9 +327,15 @@ enum ProviderOffer: Equatable {
     private let signInWaitLimit: TimeInterval
 
     private var task: Task<Void, Never>?
+    private var refreshGeneration = 0
     private var press: Task<Void, Never>?
+    /// A cancelled token or interactive sign-in task still draining; awaited by subsequent connect/refresh/remove calls.
+    private var cancellingPress: Task<Void, Never>?
+    private var cancellingPressGeneration = 0
     private var pressGeneration = 0
     private var activeWatchPress = false
+    /// Whether the popover is currently open so a slow startup `restore()` can still run `willOpen()`'s refresh check.
+    private var popoverOpen = false
     /// Active removal task so a subsequent connect or refresh waits for Disconnect to finish first.
     private var removal: Task<Void, Never>?
     private var removalGeneration = 0
@@ -361,7 +367,8 @@ enum ProviderOffer: Equatable {
          now: @escaping () -> Date = Date.init,
          openInChrome: @escaping (URL) async -> ChromeOpening = UsageModel.openInChrome,
          prepareIsolatedDirectory: @escaping () throws -> URL = {
-             IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 0)
+             // Grace period prevents pruning another launching Chrome window before SingletonLock exists.
+             IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 60)
              return try IsolatedChromeSignIn.createDirectory()
          },
          openIsolatedInChrome: @escaping (URL, URL) async -> ChromeOpening = { url, dir in
@@ -459,7 +466,13 @@ enum ProviderOffer: Equatable {
     @discardableResult func restore() -> Task<Void, Never> {
         Task { [weak self, source] in
             let snapshot = await source.snapshot()
-            self?.show(snapshot)
+            guard let self else { return }
+            self.show(snapshot)
+            // If `--show` or an early menu-bar click opened the popover before restore finished, run the visit
+            // refresh check now so providers with `refreshesAutomatically == false` (such as Antigravity) still read.
+            if self.popoverOpen, self.connected, !self.text.refreshesAutomatically {
+                self.maybeRefreshOnPopoverOpen()
+            }
         }
     }
 
@@ -506,12 +519,15 @@ enum ProviderOffer: Equatable {
         busy = true
         let running = task
         let pendingRemoval = removal
-        pressWaits = running != nil || pendingRemoval != nil
+        let drainingPress = cancellingPress
+        pressWaits = running != nil || pendingRemoval != nil || drainingPress != nil
         tokenGeneration += 1
         let attempt = tokenGeneration
+        let startedRemoval = removalGeneration
 
         let started = Task { [weak self, source] in
             await pendingRemoval?.value
+            await drainingPress?.value
             await running?.value
             guard let self, self.tokenGeneration == attempt else { return }
             defer {
@@ -527,7 +543,8 @@ enum ProviderOffer: Equatable {
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.connect(token: validated, now: self.now())
             guard self.tokenGeneration == attempt else {
-                if !self.tokenSignInActive { self.show(outcome.snapshot) }
+                // Reconcile disk state only if no Disconnect/Remove ran after this attempt began.
+                if !self.tokenSignInActive, self.removalGeneration == startedRemoval { self.show(outcome.snapshot) }
                 return
             }
             self.show(outcome.snapshot)
@@ -555,7 +572,10 @@ enum ProviderOffer: Equatable {
     func cancelTokenSignIn() {
         guard tokenSignInActive || press != nil else { return }
         tokenGeneration += 1
-        press?.cancel()
+        if let active = press {
+            active.cancel()
+            trackCancellingPress(active)
+        }
         press = nil
         tokenSignInActive = false
         submittingToken = false
@@ -578,11 +598,13 @@ enum ProviderOffer: Equatable {
     private func startInteractiveSignIn() -> Task<Void, Never> {
         let running = task
         let pendingRemoval = removal
+        let drainingPress = cancellingPress
         interactiveGeneration += 1
         let attempt = interactiveGeneration
+        let startedRemoval = removalGeneration
         pressing = true
         busy = true
-        pressWaits = running != nil || pendingRemoval != nil
+        pressWaits = running != nil || pendingRemoval != nil || drainingPress != nil
         interactiveSignInActive = true
         interactiveAuthURL = nil
         submittingInteractiveCode = false
@@ -599,6 +621,7 @@ enum ProviderOffer: Equatable {
 
         let started = Task { [weak self, source] in
             await pendingRemoval?.value
+            await drainingPress?.value
             await running?.value
             guard let self, self.interactiveGeneration == attempt else { return }
             defer {
@@ -621,9 +644,9 @@ enum ProviderOffer: Equatable {
                 },
                 pastedCode: stream
             )
-            // If Cancel raced after credentials were already committed to disk, keep the UI reconciled with disk state.
+            // If Cancel raced after credentials were already committed to disk, reconcile only when no Remove ran since.
             guard self.interactiveGeneration == attempt else {
-                if !self.interactiveSignInActive { self.show(outcome.snapshot) }
+                if !self.interactiveSignInActive, self.removalGeneration == startedRemoval { self.show(outcome.snapshot) }
                 return
             }
             self.show(outcome.snapshot)
@@ -662,11 +685,28 @@ enum ProviderOffer: Equatable {
         interactiveGeneration += 1
         interactiveCodeContinuation?.finish()
         interactiveCodeContinuation = nil
-        press?.cancel()
+        if let active = press {
+            active.cancel()
+            trackCancellingPress(active)
+        }
         press = nil
         clearInteractiveState()
         notice = ""
         offer = nil
+    }
+
+    /// Retains a cancelled sign-in task until it finishes draining so subsequent refresh/connect/remove serialize behind it.
+    private func trackCancellingPress(_ cancelled: Task<Void, Never>) {
+        let previous = cancellingPress
+        cancellingPressGeneration += 1
+        let generation = cancellingPressGeneration
+        let draining = Task { [weak self] in
+            await previous?.value
+            await cancelled.value
+            guard let self, self.cancellingPressGeneration == generation else { return }
+            self.cancellingPress = nil
+        }
+        cancellingPress = draining
     }
 
     /// Opens the validated OAuth authorization URL in the default browser.
@@ -721,8 +761,13 @@ enum ProviderOffer: Equatable {
                 if self.pressGeneration == token {
                     self.press = nil
                     self.activeWatchPress = false
+                    self.pressWaits = false
+                    self.pressing = false
+                    self.busy = self.task != nil
                 }
             }
+            // If the owner pressed Cancel while this watch press was queued behind a refresh/removal, stop before Chrome.
+            if forWatch, !self.waitingForSignIn || Task.isCancelled { return }
             if self.pressGeneration == token { self.pressWaits = false }
             // The watch's baseline is taken before the read, so a sign-in Chrome saves while the read runs still
             // changes the token the watch compares against. The watch takes its own token before each of its reads.
@@ -800,6 +845,7 @@ enum ProviderOffer: Equatable {
             try? await Task.sleep(nanoseconds: UInt64(signInPollInterval * 1_000_000_000))
             guard !Task.isCancelled else { return }
             let current = await source.signInStamp()
+            guard !Task.isCancelled, waitingForSignIn else { return }
             guard current != seen else { continue }
             seen = current
             // Chrome wrote something: one read, run as a press so that it never overlaps a refresh or a removal. It
@@ -845,9 +891,10 @@ enum ProviderOffer: Equatable {
         defer {
             if activeIsolatedDirectory == directory {
                 activeIsolatedDirectory = nil
-                cleanupIsolatedDirectory(directory)
             }
+            cleanupIsolatedDirectory(directory)
         }
+        guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
         let launchResult = await openIsolatedInChrome(text.signInURL, directory)
         guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
         switch launchResult {
@@ -899,8 +946,13 @@ enum ProviderOffer: Equatable {
                 if self.pressGeneration == token {
                     self.press = nil
                     self.activeWatchPress = false
+                    self.pressWaits = false
+                    self.pressing = false
+                    self.busy = self.task != nil
                 }
             }
+            // Recheck watch ownership after queued waits so Cancel never lets a queued child read the isolated directory.
+            guard self.waitingForSignIn, self.activeIsolatedDirectory == directory, !Task.isCancelled else { return }
             if self.pressGeneration == token { self.pressWaits = false }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.connectIsolated(in: directory, now: self.now())
@@ -922,11 +974,16 @@ enum ProviderOffer: Equatable {
 
     /// Stops waiting for a sign-in and clears the waiting line. Called by the section's Cancel button.
     func cancelWaiting() {
+        let activeWatch = signInWatch
         signInWatch?.cancel()
         signInWatch = nil
+        // Clear ownership immediately so queued watch presses exit before touching Chrome; let `watchIsolatedSignIn`
+        // clean up `dir` in its defer once any in-flight isolated read finishes (or clean up now if no watch runs).
         if let dir = activeIsolatedDirectory {
             activeIsolatedDirectory = nil
-            cleanupIsolatedDirectory(dir)
+            if activeWatch == nil {
+                cleanupIsolatedDirectory(dir)
+            }
         }
         waitingForSignIn = false
         notice = ""
@@ -945,6 +1002,7 @@ enum ProviderOffer: Equatable {
     /// Starts a visit: the notice of the last visit and the step it offered go, and a reading older than a
     /// minute is read again (only for providers that refresh automatically).
     func willOpen() {
+        popoverOpen = true
         clock = now()
         // The popover that comes back after a press shows what that press came to, and an interactive CLI or token
         // sign-in must survive the popover closing while the owner visits their browser.
@@ -952,8 +1010,20 @@ enum ProviderOffer: Equatable {
         notice = ""
         // The offered step belongs to that sentence: alone it would be a button that nothing explains.
         offer = nil
+        maybeRefreshOnPopoverOpen()
+    }
+
+    /// Records that the popover closed so a delayed startup restore does not trigger a popover-open read later.
+    func didClose() {
+        popoverOpen = false
+    }
+
+    private func maybeRefreshOnPopoverOpen() {
         if text.refreshesAutomatically {
-            if let lastReadEnded, now().timeIntervalSince(lastReadEnded) < Self.freshness { return }
+            if let lastReadEnded {
+                let elapsed = now().timeIntervalSince(lastReadEnded)
+                if elapsed >= 0, elapsed < Self.freshness { return }
+            }
             read(.popover)
         } else if let interval = text.popoverRefreshInterval {
             // Refresh immediately if any meter expired since the last read attempt; otherwise enforce `interval`
@@ -964,7 +1034,10 @@ enum ProviderOffer: Equatable {
                     return ends <= clock && (lastReadEnded.map { ends > $0 } ?? true)
                 }
             }
-            if !expiredSinceLastRead, let lastReadEnded, now().timeIntervalSince(lastReadEnded) < interval { return }
+            if !expiredSinceLastRead, let lastReadEnded {
+                let elapsed = now().timeIntervalSince(lastReadEnded)
+                if elapsed >= 0, elapsed < interval { return }
+            }
             read(.popover)
         }
     }
@@ -972,7 +1045,10 @@ enum ProviderOffer: Equatable {
     /// One catch-up read after the Mac wakes, when the last read is older than `interval`.
     @discardableResult func didWake(interval: TimeInterval) -> Task<Void, Never>? {
         guard text.refreshesAutomatically else { return nil }
-        if let lastReadEnded, now().timeIntervalSince(lastReadEnded) < interval { return nil }
+        if let lastReadEnded {
+            let elapsed = now().timeIntervalSince(lastReadEnded)
+            if elapsed >= 0, elapsed < interval { return nil }
+        }
         return read(.scheduled)
     }
 
@@ -986,21 +1062,41 @@ enum ProviderOffer: Equatable {
         if let press { return press }
         if let task { return task }
         let pendingRemoval = removal
+        let drainingPress = cancellingPress
+        let startedRemoval = removalGeneration
+        refreshGeneration += 1
+        let token = refreshGeneration
         busy = true
         let started = Task { [weak self, source] in
+            defer {
+                if let self, self.refreshGeneration == token {
+                    self.task = nil
+                    // A press that waited for this read keeps the section busy.
+                    if self.press == nil { self.busy = false }
+                }
+            }
             await pendingRemoval?.value
-            guard let self else { return }
+            await drainingPress?.value
+            guard let self, !Task.isCancelled, self.removalGeneration == startedRemoval, self.connected else { return }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.refresh(trigger, now: self.now()) { [weak self] snapshot in
+                guard let self, !Task.isCancelled, self.removalGeneration == startedRemoval else { return }
                 // Each account's card changes as soon as its own read has ended.
-                self?.show(snapshot)
+                self.show(snapshot)
             }
-            self.show(outcome.snapshot)
+            guard !Task.isCancelled else { return }
+            if self.removalGeneration == startedRemoval {
+                self.show(outcome.snapshot)
+            } else if self.removal == nil {
+                // One account was removed during a multi-account refresh: reload the authoritative snapshot so
+                // remaining accounts still display their newly refreshed cards without resurrecting the removed one.
+                let currentRemoval = self.removalGeneration
+                let latest = await source.snapshot()
+                guard !Task.isCancelled, self.removalGeneration == currentRemoval else { return }
+                self.show(latest)
+            }
             self.log(outcome.events, trigger: trigger, since: begun)
-            self.lastReadEnded = self.now()
-            self.task = nil
-            // A press that waited for this read keeps the section busy.
-            if self.press == nil { self.busy = false }
+            if self.connected { self.lastReadEnded = self.now() }
         }
         task = started
         return started
@@ -1019,6 +1115,7 @@ enum ProviderOffer: Equatable {
         let runningPress = press
         if interactiveSignInActive { cancelInteractiveSignIn() }
         if tokenSignInActive { cancelTokenSignIn() }
+        let drainingPress = cancellingPress
         // Cancel an in-flight CLI or whole-provider refresh so its subprocess stops before credentials are removed.
         let runningRefresh = task
         let cancelsRefresh = source.supportsInteractiveCodeSignIn || text.removesWholeProvider
@@ -1029,6 +1126,7 @@ enum ProviderOffer: Equatable {
         let started = Task { [weak self, source] in
             await priorRemoval?.value
             await runningPress?.value
+            await drainingPress?.value
             if cancelsRefresh { await runningRefresh?.value }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.remove(id)
@@ -1068,11 +1166,16 @@ enum ProviderOffer: Equatable {
         }
     }
 
-    /// Opens the service's own page in Google Chrome, where its sign-in lives. Called by the section's link.
+    /// Opens the service's own page in Google Chrome (for Chrome-backed providers) or the default browser (for CLI
+    /// and token-authenticated providers). Called by the section's link.
     ///
     /// - Returns: The opening, or `nil` for a provider without a page. Await it to observe the notice it may set.
     @discardableResult func openDashboard() -> Task<Void, Never>? {
         guard let url = text.dashboardURL else { return nil }
+        if source.supportsInteractiveCodeSignIn || source.supportsTokenSignIn || text.usesDefaultBrowserForSignIn {
+            if !openBrowserURL(url) { notice = "Couldn’t open your browser." }
+            return Task {}
+        }
         return Task { [weak self] in
             guard let self else { return }
             switch await self.openInChrome(url) {
@@ -1308,6 +1411,11 @@ enum ProviderOffer: Equatable {
     /// The popover opens: every provider starts its visit.
     func willOpen() {
         models.forEach { $0.willOpen() }
+    }
+
+    /// The popover closes: clear open state so delayed startup restores do not trigger popover reads after close.
+    func didClose() {
+        models.forEach { $0.didClose() }
     }
 
     /// Refresh, pressed by the owner: every connected provider reads.

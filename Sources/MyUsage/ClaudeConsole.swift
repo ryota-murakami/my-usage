@@ -947,13 +947,15 @@ actor ClaudeConsoleAccounts: QuotaSource {
             var hadTransientFailure = false
             var chromeSessions: [SiteCookieSession] = []
             do {
-                chromeSessions = try await cookies.sessions(
+                let scan = try await cookies.sessionsWithStatus(
                     host: ClaudeConsole.host,
                     required: ClaudeConsole.sessionCookieName,
                     only: [ClaudeConsole.sessionCookieName],
                     interactive: false,
                     now: clock()
                 )
+                chromeSessions = scan.sessions
+                if scan.hadPartialFailure { hadTransientFailure = true }
                 chromeReadSucceeded = true
             } catch {
                 // Never prompt or overwrite `.signInEnded` when Chrome's store cannot be read silently.
@@ -1150,13 +1152,27 @@ actor ClaudeConsoleAccounts: QuotaSource {
     /// Keychain item cannot be read or understood forms a group of its own, and its read says why.
     ///
     /// - Returns: The groups, none of them empty, in the order of their first account.
+    /// Normalized `(name, value)` pairs for comparing whether two stored sessions carry the same cookies, ignoring
+    /// `expires` drift across orgs that refreshed at different times or skipped minor expiry bumps.
+    private static func cookiePairs(of session: SiteCookieSession) -> [(String, String)] {
+        session.cookies.map { ($0.name, $0.value) }.sorted { ($0.0, $0.1) < ($1.0, $1.1) }
+    }
+
+    private static func sameCookieValues(_ lhs: SiteCookieSession, _ rhs: SiteCookieSession) -> Bool {
+        let left = cookiePairs(of: lhs), right = cookiePairs(of: rhs)
+        guard left.count == right.count else { return false }
+        return zip(left, right).allSatisfy { $0.0 == $1.0 && $0.1 == $1.1 }
+    }
+
     private func signInGroups(_ accounts: [StoredAccount]) -> [[StoredAccount]] {
         var groups: [(session: SiteCookieSession?, accounts: [StoredAccount])] = []
         for account in accounts {
             let session = (try? secrets.load(Self.secretName(account.id))).flatMap { data in
                 try? JSONDecoder().decode(SiteCookieSession.self, from: data)
             }
-            if let session, let index = groups.firstIndex(where: { $0.session == session }) {
+            if let session, let index = groups.firstIndex(where: { existing in
+                existing.session.map { Self.sameCookieValues($0, session) } == true
+            }) {
                 groups[index].accounts.append(account)
             } else {
                 groups.append((session, [account]))
@@ -1327,7 +1343,8 @@ actor ClaudeConsoleAccounts: QuotaSource {
         for account in list() {
             let name = Self.secretName(account.id)
             guard let stored = try? secrets.load(name),
-                  (try? JSONDecoder().decode(SiteCookieSession.self, from: stored)) == old else { continue }
+                  let decoded = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
+                  Self.sameCookieValues(decoded, old) else { continue }
             try? secrets.save(data, account: name, label: "MyUsage Claude Console session")
         }
     }

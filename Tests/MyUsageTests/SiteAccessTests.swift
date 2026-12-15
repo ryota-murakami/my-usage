@@ -540,4 +540,42 @@ final class SiteAccessTests: XCTestCase {
         XCTAssertEqual(kept, Data("fake-two".utf8))
         XCTAssertNil(gone)
     }
+
+    // Value: protects=one readable Chrome root beside an inaccessible root returns the readable session while setting
+    //   hadPartialFailure=true so Claude Console recovery does not cache recoveryIdle; fails_when=sessionsWithStatus
+    //   misses directory enumeration errors; why_new=partial-profile recovery guard; seam=FileManager/FakeChrome;
+    //   no_claim=real Chrome SQLite lock
+    func testChromeSiteCookieStoreReportsPartialFailureWhenAnotherChromeRootIsUnreadable() async throws {
+        // Arrange: readable FakeChrome root + an unreadable 0000 sibling Chrome root.
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.setCookie(hostKey: "platform.claude.com", name: "sessionKey", value: "fake-claude-session",
+                             expires: now.addingTimeInterval(3_600), encryptedWith: password)
+        let blockedRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MyUsageBlockedChrome-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: blockedRoot, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: blockedRoot.path)
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: blockedRoot.path)
+            try? FileManager.default.removeItem(at: blockedRoot)
+        }
+        let keychain = chrome.keychain
+        let reader = ChromeCookieReader(
+            homes: [chrome.home],
+            extraDataFolders: { [blockedRoot] },
+            temporaryDirectory: chrome.copies,
+            keychain: { keychain.answer(allowInteraction: $0) },
+            access: { .open }
+        )
+        let siteStore = ChromeSiteCookieStore(reader: reader)
+
+        // Act
+        let scan = try await siteStore.sessionsWithStatus(
+            host: "platform.claude.com", required: "sessionKey", only: ["sessionKey"],
+            interactive: false, now: now
+        )
+
+        // Assert
+        XCTAssertEqual(scan.sessions.map { $0.header(now: now) }, ["sessionKey=fake-claude-session"])
+        XCTAssertTrue(scan.hadPartialFailure)
+    }
 }

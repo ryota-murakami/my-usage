@@ -76,6 +76,14 @@ struct SiteCookieSession: Equatable, Codable, Sendable, CustomStringConvertible,
 
 // MARK: - Chrome's cookies for a site
 
+/// One scan of Chrome's cookie store for a site, recording whether any other profile or root failed to read or decrypt.
+struct SiteCookieScan: Equatable, Sendable {
+    let sessions: [SiteCookieSession]
+    /// `true` when at least one profile database or Chrome data folder could not be read or decrypted alongside usable
+    /// sessions, so callers avoid caching an incomplete idle stamp.
+    let hadPartialFailure: Bool
+}
+
 /// Chrome's cookie store for a site other than CodeRabbit. Tests replace it with a scripted store.
 ///
 /// CodeRabbit keeps its own protocol, ``ChromeSessionStore``, which predates this one and belongs to the provider
@@ -98,6 +106,10 @@ protocol SiteCookieStore: Sendable {
     func sessions(host: String, required: String?, only: Set<String>?,
                   interactive: Bool, now: Date) async throws -> [SiteCookieSession]
 
+    /// Returns Chrome sessions alongside whether another profile or Chrome root failed to read or decrypt.
+    func sessionsWithStatus(host: String, required: String?, only: Set<String>?,
+                            interactive: Bool, now: Date) async throws -> SiteCookieScan
+
     /// A token that changes whenever Chrome writes its cookie files, from the files' sizes and modification times.
     ///
     /// It reads no cookie value and does not ask the Keychain, so a provider may call it while it waits for the
@@ -118,6 +130,15 @@ protocol SiteCookieStore: Sendable {
 
 extension SiteCookieStore {
     var supportsIsolatedSignIn: Bool { false }
+
+    func sessionsWithStatus(host: String, required: String?, only: Set<String>?,
+                            interactive: Bool, now: Date) async throws -> SiteCookieScan {
+        SiteCookieScan(
+            sessions: try await sessions(host: host, required: required, only: only,
+                                         interactive: interactive, now: now),
+            hadPartialFailure: false
+        )
+    }
 
     func sessions(in directory: URL, host: String, required: String?, only: Set<String>?,
                   interactive: Bool, now: Date) async throws -> [SiteCookieSession] {
@@ -260,10 +281,16 @@ struct ChromeSiteCookieStore: SiteCookieStore {
 
     func sessions(host: String, required: String?, only: Set<String>?,
                   interactive: Bool, now: Date) async throws -> [SiteCookieSession] {
+        try await sessionsWithStatus(host: host, required: required, only: only,
+                                     interactive: interactive, now: now).sessions
+    }
+
+    func sessionsWithStatus(host: String, required: String?, only: Set<String>?,
+                            interactive: Bool, now: Date) async throws -> SiteCookieScan {
         // The read runs on the reader's queue, so the macOS prompt keeps no thread of the concurrency pool waiting.
         try await ChromeCookieReader.offPool { [reader] in
-            try Self.sessions(reading: reader, host: host, required: required, only: only,
-                              interactive: interactive, now: now)
+            try Self.sessionsWithStatus(reading: reader, host: host, required: required, only: only,
+                                        interactive: interactive, now: now)
         }
     }
 
@@ -271,8 +298,8 @@ struct ChromeSiteCookieStore: SiteCookieStore {
                   interactive: Bool, now: Date) async throws -> [SiteCookieSession] {
         let isolatedReader = reader.scoped(to: [directory])
         return try await ChromeCookieReader.offPool {
-            try Self.sessions(reading: isolatedReader, host: host, required: required, only: only,
-                              interactive: interactive, now: now)
+            try Self.sessionsWithStatus(reading: isolatedReader, host: host, required: required, only: only,
+                                        interactive: interactive, now: now).sessions
         }
     }
 
@@ -281,19 +308,21 @@ struct ChromeSiteCookieStore: SiteCookieStore {
     func stamp(in directory: URL) -> String? { reader.scoped(to: [directory]).stamp() }
 
     /// The read itself, on the reader's queue.
-    private static func sessions(reading reader: ChromeCookieReader, host: String, required: String?,
-                                 only: Set<String>?, interactive: Bool, now: Date) throws -> [SiteCookieSession] {
+    private static func sessionsWithStatus(reading reader: ChromeCookieReader, host: String, required: String?,
+                                           only: Set<String>?, interactive: Bool, now: Date) throws -> SiteCookieScan {
         // An empty result is checked first: a folder macOS keeps from the app must not read as "no sign-in".
-        var profiles = try reader.profilesOrAccessFailure()
-        guard !profiles.isEmpty else { return [] }
+        var scan = try reader.profilesWithAccessStatus()
+        guard !scan.profiles.isEmpty else {
+            return SiteCookieScan(sessions: [], hadPartialFailure: scan.hadUnreadableFolder)
+        }
         reader.removeLeftoverCopies()
         if interactive {
             // Ask for the key before looking for rows, so the prompt appears on this press.
             try reader.requestKey()
             // Chrome's profiles are looked for again: one that appeared while the prompt was open is read too.
-            profiles = try reader.profilesOrAccessFailure()
+            scan = try reader.profilesWithAccessStatus()
         }
-        let read = try reader.read(profiles, hosts: domains(for: host), now: now)
+        let read = try reader.read(scan.profiles, hosts: domains(for: host), now: now)
         var order: [String] = []
         var byProfile: [String: [ChromeCookie]] = [:]
         for (profile, cookies) in read.profiles {
@@ -319,7 +348,8 @@ struct ChromeSiteCookieStore: SiteCookieStore {
                 && (required.map { cookie.name == $0 } ?? true)
         }
         if sessions.isEmpty, undecrypted { throw ChromeStoreError.unreadable(code: ChromeCookieReader.decryptCode) }
-        return sessions
+        return SiteCookieScan(sessions: sessions,
+                              hadPartialFailure: scan.hadUnreadableFolder || read.unreadable || undecrypted)
     }
 
     /// The host and its parent domains, the names a cookie for that host can be stored under.

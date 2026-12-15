@@ -263,6 +263,11 @@ struct PopoverView: View {
                     )
                     .offset(y: isDragging ? dragVisualOffset(for: id) : 0)
                 }
+                // Snap the dragged slot instantaneously on swap so `.offset` stays pinned under the pointer while
+                // non-dragging siblings glide smoothly into their new slots.
+                .transaction { transaction in
+                    if isDragging { transaction.disablesAnimations = true }
+                }
                 // Measure the un-offset layout slot so drag swap math never feeds back into itself.
                 .onGeometryChange(for: CGRect.self) { proxy in
                     proxy.frame(in: .named("MyUsage.sections"))
@@ -299,7 +304,7 @@ struct PopoverView: View {
             )
             .sectionSurface(appearance.theme, dragging: dragging)
         } else if let provider {
-            ProviderSection(model: provider, appearance: appearance, dragging: dragging) {
+            ProviderSection(model: provider, appearance: appearance, dragging: dragging, visitID: model.visitID) {
                 if canReorder {
                     reorderHandle(for: id, name: provider.text.name, index: index, total: total, dragging: dragging)
                 }
@@ -389,11 +394,12 @@ struct PopoverView: View {
                     .frame(width: 7, height: 7)
                     .accessibilityHidden(true)
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("CodeRabbit").font(.headline)
+                    Text("CodeRabbit").font(.headline).lineLimit(1).layoutPriority(1)
                     Text(model.organization.map { "\($0) · Personal Usage" } ?? "Personal Usage")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 Spacer(minLength: 4)
                 if canReorder {
@@ -439,10 +445,11 @@ struct PopoverView: View {
                 } else if model.busy, !model.readingSignIn {
                     // The read that Use Chrome Sign-In started already reports its progress under that button.
                     HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
                         Text("Reading Personal Usage…")
                     }
                     .font(.callout).padding(.horizontal, 17).padding(.vertical, 12)
+                    .accessibilityElement(children: .combine)
                 }
                 innerDivider
                 codeRabbitLinks
@@ -480,6 +487,7 @@ struct PopoverView: View {
         if !model.notice.isEmpty {
             Label(model.notice, systemImage: "exclamationmark.triangle")
                 .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 17).padding(.top, 8)
         }
         if let warning = model.cacheWarning {
@@ -528,7 +536,9 @@ struct PopoverView: View {
                     // The second step for an owner who never completed a read: Refresh is not theirs yet. The cue
                     // above it says when it is the one to press.
                     if let cue = model.chromeSignInRetryCue {
-                        Text(cue).font(.caption).foregroundStyle(.secondary).padding(.top, 4)
+                        Text(cue).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 4)
                         Button("Use Chrome Sign-In") { model.useChromeSignIn() }
                             .disabled(model.readingSignIn)
                         readingSignInRow
@@ -546,10 +556,11 @@ struct PopoverView: View {
     @ViewBuilder private var readingSignInRow: some View {
         if model.readingSignIn {
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
+                ProgressView().controlSize(.small).accessibilityHidden(true)
                 Text("Reading your sign-in from Chrome…")
             }
             .font(.callout)
+            .accessibilityElement(children: .combine)
         }
     }
 
@@ -557,21 +568,34 @@ struct PopoverView: View {
         if let rate = model.rate {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Refill rate").font(.headline)
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Text(number(rate.hourly))
-                            .font(.system(size: 39, weight: .semibold)).monospacedDigit()
-                        Text("reviews/hour").font(.system(size: 14, weight: .medium))
+                let hero = HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(number(rate.hourly))
+                        .font(.system(size: 39, weight: .semibold)).monospacedDigit().lineLimit(1)
+                    Text("reviews/hour").font(.system(size: 14, weight: .medium)).lineLimit(1)
+                }
+                .fixedSize()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(number(rate.hourly)) reviews/hour")
+                .accessibilityIdentifier("MyUsage.hourly")
+
+                if let previous = model.previousRate, previous != rate.hourly {
+                    let delta = Text("\(previous < rate.hourly ? "↑" : "↓") from \(number(previous)) last visit")
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        .lineLimit(1).fixedSize()
+                        .accessibilityLabel("Previous visit \(number(previous)) reviews per hour")
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            hero
+                            Spacer(minLength: 2)
+                            delta
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            hero
+                            delta
+                        }
                     }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(number(rate.hourly)) reviews/hour")
-                    .accessibilityIdentifier("MyUsage.hourly")
-                    Spacer(minLength: 2)
-                    if let previous = model.previousRate, previous != rate.hourly {
-                        Text("\(previous < rate.hourly ? "↑" : "↓") from \(number(previous)) last visit")
-                            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                            .accessibilityLabel("Previous visit \(number(previous)) reviews per hour")
-                    }
+                } else {
+                    hero
                 }
                 HStack(spacing: 4) {
                     Text(rate.countText(for: appearance.gaugeMode))
@@ -612,6 +636,7 @@ struct PopoverView: View {
                 if detail == .refill, let threshold = rate.threshold {
                     Text("\(rate.used) included reviews count toward the current refill-rate band’s threshold of \(threshold).")
                         .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                         .background(DisclosureEscape {
                             detail = nil
                             helpFocused = true
@@ -681,7 +706,9 @@ struct PopoverView: View {
             Spacer()
             // One indicator per read: the footer's only when no progress line is on screen above.
             if model.showsFooterProgress || hub.busy {
-                ProgressView().controlSize(.mini).accessibilityLabel("Refreshing")
+                ProgressView().controlSize(.mini)
+                    .accessibilityLabel("Refreshing")
+                    .accessibilityValue("")
             }
             Button {
                 model.refresh()
@@ -828,6 +855,7 @@ struct DailyActivityView: View {
             if showsPeriod {
                 Text("\(activity.period)\nThe first and last dates include only events within this interval.")
                     .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .background(DisclosureEscape {
                         showsPeriod = false
                         periodFocused = true
@@ -891,14 +919,15 @@ struct DailyActivityView: View {
         let ticks = Array(Set([0, Int((Double(scale) / 3).rounded()),
                                Int((Double(scale) * 2 / 3).rounded()), scale])).sorted()
         return GeometryReader { geometry in
-            let left: CGFloat = 24
+            let left: CGFloat = 28
             let plotHeight = geometry.size.height - 18
             let plotWidth = max(0, geometry.size.width - left)
             let column = plotWidth / CGFloat(max(buckets.count, 1))
             ZStack(alignment: .topLeading) {
                 ForEach(ticks, id: \.self) { tick in
                     let y = plotHeight * (1 - CGFloat(tick) / CGFloat(scale))
-                    Text(verbatim: "\(tick)").font(.system(size: 9)).monospacedDigit().foregroundStyle(.secondary)
+                    Text(verbatim: "\(tick)").font(.system(size: 9)).monospacedDigit().lineLimit(1).fixedSize()
+                        .foregroundStyle(.secondary)
                         .opacity(Self.opacity(of: .labels, dimmed: dimmed))
                         .frame(width: left - 4, alignment: .trailing)
                         .position(x: (left - 4) / 2, y: y)

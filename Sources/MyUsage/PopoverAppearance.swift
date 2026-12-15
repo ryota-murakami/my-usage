@@ -141,6 +141,15 @@ import SwiftUI
             return (used, total)
         }
 
+        /// Whether a meter row whose stored text is `value` needs a companion percentage label beside its gauge bar.
+        ///
+        /// Currency and token balances (`"$20.00 left"`, `"1.5B tokens left"`) do not carry a percentage share in
+        /// `value`, so displaying `"0% used"` / `"100% left"` beside the bar keeps Used and Remaining modes unambiguous.
+        /// Pure percentages (`"9% used"`) and bounded counts (`"0 of 10 used"`) already communicate their share.
+        static func showsCompanionPercent(for value: String) -> Bool {
+            !isPurePercentageValue(value) && parsedCountValue(value) == nil
+        }
+
         /// Syncs pure percentage meter values (`"9% used"`, `"41% left"`) and bounded count meter values
         /// (`"0 of 3 left"`, `"3 of 3 used"`) with the active gauge mode while leaving money or token balances
         /// (`"$124.75 left"`, `"1.5B tokens left"`) unchanged.
@@ -349,18 +358,20 @@ struct SectionSurface: ViewModifier {
                                 : Color.clear
                         )
                     }
+                    // Inset drag chrome inside the 350 pt scroll bounds so lifted borders and shadows never clip.
+                    .padding(.horizontal, dragging ? 4 : 0)
                 )
                 .overlay(
                     dragShape.strokeBorder(
                         dragging ? Color.accentColor.opacity(0.45) : Color.clear,
                         lineWidth: 1
                     )
+                    .padding(.horizontal, dragging ? 4 : 0)
                 )
-                .scaleEffect(dragging && !reduceMotion ? 1.012 : 1.0)
                 .shadow(
                     color: dragging ? .black.opacity(dark ? 0.42 : 0.16) : .clear,
-                    radius: dragging ? 12 : 0,
-                    y: dragging ? 5 : 0
+                    radius: dragging ? 10 : 0,
+                    y: dragging ? 4 : 0
                 )
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: dragging)
         case .liquidGlass:
@@ -489,13 +500,15 @@ struct UsageGauge: View {
 struct ServiceLink: View {
     let title: String
     let theme: PopoverAppearance.Theme
+    /// Aligns the Classic link's outer trailing edge flush with the popover's right margin when sharing a button row.
+    var alignTrailing: Bool = false
     let action: () -> Void
 
     var body: some View {
         switch theme {
         case .classic:
             Button(action: action) { label }
-                .buttonStyle(ClassicLinkButtonStyle())
+                .buttonStyle(ClassicLinkButtonStyle(alignTrailing: alignTrailing))
         case .liquidGlass:
             Button(action: action) { label }
                 .buttonStyle(GlassPillButtonStyle(trailingIcon: true))
@@ -507,6 +520,7 @@ struct ServiceLink: View {
             Text(title)
             Image(systemName: "arrow.up.right")
                 .font(.system(size: 10.5, weight: .semibold))
+                .accessibilityHidden(true)
         }
     }
 }
@@ -628,11 +642,54 @@ struct ContextualSwapIcon: View {
     }
 }
 
+/// Coordinates AppKit's global `NSCursor` stack across all ``ReorderHandle`` instances so at most one cursor override
+/// is pushed at a time, dragging always wins over hovering, and handles never pop each other's cursors.
+@MainActor private final class ReorderCursorCoordinator {
+    enum CursorState: Equatable { case none, openHand, closedHand }
+
+    static let shared = ReorderCursorCoordinator()
+
+    private var hoveredHandles: Set<UUID> = []
+    private var draggingHandles: Set<UUID> = []
+    private var active: CursorState = .none
+
+    func setHovered(_ hovered: Bool, id: UUID) {
+        if hovered { hoveredHandles.insert(id) } else { hoveredHandles.remove(id) }
+        sync()
+    }
+
+    func setDragging(_ dragging: Bool, id: UUID) {
+        if dragging { draggingHandles.insert(id) } else { draggingHandles.remove(id) }
+        sync()
+    }
+
+    func unregister(id: UUID) {
+        hoveredHandles.remove(id)
+        draggingHandles.remove(id)
+        sync()
+    }
+
+    private func sync() {
+        let desired: CursorState
+        if !draggingHandles.isEmpty { desired = .closedHand }
+        else if !hoveredHandles.isEmpty { desired = .openHand }
+        else { desired = .none }
+        guard desired != active else { return }
+        if active != .none { NSCursor.pop() }
+        switch desired {
+        case .none: break
+        case .openHand: NSCursor.openHand.push()
+        case .closedHand: NSCursor.closedHand.push()
+        }
+        active = desired
+    }
+}
+
 /// Tactile 6-dot drag grip placed in each section header for OpenUsage-style vertical DnD reordering.
 ///
 /// Renders a crisp 2x3 dot grid (never confused with a menu icon), expands its hit area to `24x22` without
-/// colliding with adjacent buttons, updates the pointer cursor on hover/drag, and exposes VoiceOver Move Up /
-/// Move Down actions so keyboard and screen-reader users can reorder every section.
+/// colliding with adjacent buttons, coordinates the pointer cursor across handles on hover/drag, and exposes
+/// keyboard focus + Up/Down arrow keys and boundary-aware VoiceOver actions without changing view identity.
 struct ReorderHandle: View {
     let sectionName: String
     let canMoveUp: Bool
@@ -641,8 +698,8 @@ struct ReorderHandle: View {
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
 
+    @State private var handleID = UUID()
     @State private var hovered = false
-    @State private var cursorPushed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -661,35 +718,36 @@ struct ReorderHandle: View {
                 .fill(dragging ? Color.accentColor.opacity(0.14) : (hovered ? Color.popoverWell : Color.clear))
         )
         .contentShape(Rectangle())
+        .focusable()
+        .onMoveCommand { direction in
+            switch direction {
+            case .up where canMoveUp: onMoveUp()
+            case .down where canMoveDown: onMoveDown()
+            default: break
+            }
+        }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: dragging)
         .onHover { inside in
             hovered = inside
-            if inside, !cursorPushed {
-                NSCursor.openHand.push()
-                cursorPushed = true
-            } else if !inside, cursorPushed {
-                NSCursor.pop()
-                cursorPushed = false
-            }
+            ReorderCursorCoordinator.shared.setHovered(inside, id: handleID)
+        }
+        .onChange(of: dragging) {
+            ReorderCursorCoordinator.shared.setDragging(dragging, id: handleID)
         }
         .onDisappear {
-            if cursorPushed {
-                NSCursor.pop()
-                cursorPushed = false
-            }
             hovered = false
+            ReorderCursorCoordinator.shared.unregister(id: handleID)
         }
         .help("Drag to reorder \(sectionName)")
         .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
         .accessibilityLabel("Reorder \(sectionName)")
-        .accessibilityHint("Drag vertically or use Move Up and Move Down actions.")
+        .accessibilityHint("Drag vertically or use the up and down arrow keys to reorder.")
         .accessibilityIdentifier("MyUsage.reorder.\(sectionName.lowercased().replacingOccurrences(of: " ", with: "_"))")
-        .accessibilityAction(named: "Move Up") {
-            if canMoveUp { onMoveUp() }
-        }
-        .accessibilityAction(named: "Move Down") {
-            if canMoveDown { onMoveDown() }
+        .accessibilityActions {
+            if canMoveUp { Button("Move Up", action: onMoveUp) }
+            if canMoveDown { Button("Move Down", action: onMoveDown) }
         }
     }
 }

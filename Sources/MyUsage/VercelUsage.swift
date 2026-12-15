@@ -409,12 +409,26 @@ enum VercelUsage {
         var aiDaily: [String: [String: Double]] = [:]
         var aiTotals: [String: Double] = [:]
 
+        // Reuse one Pacific calendar and memoize by floored UTC hour bucket (LA DST shifts fall on whole hours)
+        // to avoid tens of thousands of Calendar/TimeZone/String(format:) allocations on multi-MiB FOCUS payloads.
+        let pacificCalendar = makePacificCalendar()
+        var hourDayCache: [Int64: String] = [:]
+        func cachedPacificDayKey(_ date: Date) -> String {
+            let epoch = date.timeIntervalSince1970
+            guard epoch >= 0 else { return formatPacificDayKey(date, calendar: pacificCalendar) }
+            let hourBucket = Int64(floor(epoch / 3600.0))
+            if let cached = hourDayCache[hourBucket] { return cached }
+            let key = formatPacificDayKey(date, calendar: pacificCalendar)
+            hourDayCache[hourBucket] = key
+            return key
+        }
+
         for row in charges {
             // Preserve signed FOCUS v1.3 costs so negative usage refunds net out accurately in totals.
             // Only rows with a valid ChargePeriodStart are plotted on daily buckets; undated rows stay in totals only.
             let cost = row.effectiveCost
             let billed = row.billedCost
-            let day = row.chargePeriodStart.map(pacificDayKey)
+            let day = row.chargePeriodStart.map(cachedPacificDayKey)
             switch classify(row) {
             case .proPlan(let service, let isSubscription):
                 if isSubscription {
@@ -639,6 +653,23 @@ enum VercelUsage {
 
     // MARK: Formatting & Chart Helpers
 
+    /// Returns `true` when the Marketplace card will display its empty-state copy and therefore needs installed vendor names.
+    static func needsInstalledMarketplaceVendors(for summary: BillingSummary) -> Bool {
+        let chart = buildSpendChart(
+            periodLabel: summary.periodLabel,
+            total: summary.marketplaceTotalCost,
+            currency: summary.currency,
+            allDays: summary.allDays,
+            dailyBySeries: summary.marketplaceDailyByVendor,
+            seriesTotals: summary.marketplaceVendorTotals,
+            palette: [.green, .teal, .orange, .indigo, .purple, .pink],
+            lineColor: .teal,
+            fixedVendorColors: true,
+            emptyMessage: "empty"
+        )
+        return chart.emptyMessage != nil
+    }
+
     private static func buildSpendChart(
         periodLabel: String,
         total: Double,
@@ -657,30 +688,29 @@ enum VercelUsage {
         let topSet = Set(topNames)
 
         var colorMap: [String: SpendSeriesColor] = [:]
+        var usedColors = Set<SpendSeriesColor>()
         var paletteIndex = 0
-        for name in topNames {
-            if fixedVendorColors, let fixed = fixedColor(forVendor: name) {
-                colorMap[name] = fixed
-            } else {
-                colorMap[name] = palette[paletteIndex % palette.count]
+        func nextUnusedColor() -> SpendSeriesColor {
+            while paletteIndex < palette.count {
+                let candidate = palette[paletteIndex]
                 paletteIndex += 1
+                if !usedColors.contains(candidate) { return candidate }
             }
+            return SpendSeriesColor.allCases.first { !usedColors.contains($0) } ?? lineColor
         }
-        let otherColor: SpendSeriesColor = .indigo
+        for name in topNames {
+            let chosen: SpendSeriesColor
+            if fixedVendorColors, let fixed = fixedColor(forVendor: name), !usedColors.contains(fixed) {
+                chosen = fixed
+            } else {
+                chosen = nextUnusedColor()
+            }
+            colorMap[name] = chosen
+            usedColors.insert(chosen)
+        }
+        // Pick an unused color for v1.12.3 compatibility; SpendBarLineChartView renders `isTail` / `tail:__other__` in neutral gray.
+        let otherColor: SpendSeriesColor = nextUnusedColor()
         let tailLabel = topSet.contains("Other") ? "Other services" : "Other"
-
-        var legend: [SpendLegendItem] = topNames.map { name in
-            SpendLegendItem(
-                label: name,
-                total: seriesTotals[name] ?? 0,
-                color: colorMap[name] ?? lineColor,
-                seriesID: "series:\(name)"
-            )
-        }
-        let otherTotal = ranked.dropFirst(3).reduce(0.0) { $0 + $1.value }
-        if abs(otherTotal) >= 0.005 {
-            legend.append(SpendLegendItem(label: tailLabel, total: otherTotal, color: otherColor, seriesID: "tail:__other__"))
-        }
 
         // Preserve signed daily amounts in SpendDay segments so refunds stay visible in the daily readout while
         // SpendBarLineChartView renders positive stacked bars without clipping.
@@ -694,9 +724,23 @@ enum VercelUsage {
             }
             let dayOther = entries.filter { !topSet.contains($0.key) }.values.reduce(0.0, +)
             if abs(dayOther) >= 0.0001 {
-                segments.append(SpendSegment(label: tailLabel, amount: dayOther, color: otherColor))
+                segments.append(SpendSegment(label: tailLabel, amount: dayOther, color: otherColor, isTail: true))
             }
             return SpendDay(date: date, segments: segments)
+        }
+
+        var legend: [SpendLegendItem] = topNames.map { name in
+            SpendLegendItem(
+                label: name,
+                total: seriesTotals[name] ?? 0,
+                color: colorMap[name] ?? lineColor,
+                seriesID: "series:\(name)"
+            )
+        }
+        let otherTotal = ranked.dropFirst(3).reduce(0.0) { $0 + $1.value }
+        let tailHasPlottedActivity = days.contains { day in day.segments.contains { $0.isTail == true } }
+        if abs(otherTotal) >= 0.005 || tailHasPlottedActivity {
+            legend.append(SpendLegendItem(label: tailLabel, total: otherTotal, color: otherColor, seriesID: "tail:__other__"))
         }
 
         let hasDatedActivity = days.contains { !$0.segments.isEmpty }
@@ -778,25 +822,39 @@ enum VercelUsage {
         return formatter.string(from: date)
     }
 
-    /// Formats a UTC instant into Vercel's billing timezone (`America/Los_Angeles`) `YYYY-MM-DD`.
-    static func pacificDayKey(_ date: Date) -> String {
+    /// Builds a Gregorian calendar pinned to Vercel's billing timezone (`America/Los_Angeles`).
+    private static func makePacificCalendar() -> Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "America/Los_Angeles") ?? TimeZone(secondsFromGMT: -8 * 3600)!
+        return calendar
+    }
+
+    private static func formatPacificDayKey(_ date: Date, calendar: Calendar) -> String {
         let comps = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", comps.year ?? 1970, comps.month ?? 1, comps.day ?? 1)
+        let year = comps.year ?? 1970
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        let y = year < 1000 ? String(format: "%04d", year) : "\(year)"
+        let m = month < 10 ? "0\(month)" : "\(month)"
+        let d = day < 10 ? "0\(day)" : "\(day)"
+        return "\(y)-\(m)-\(d)"
+    }
+
+    /// Formats a UTC instant into Vercel's billing timezone (`America/Los_Angeles`) `YYYY-MM-DD`.
+    static func pacificDayKey(_ date: Date) -> String {
+        formatPacificDayKey(date, calendar: makePacificCalendar())
     }
 
     /// Builds a sorted, contiguous list of `America/Los_Angeles` calendar days from `start` through `end` (max 366).
     static func pacificCalendarDays(from start: Date, through end: Date) -> [String] {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "America/Los_Angeles") ?? TimeZone(secondsFromGMT: -8 * 3600)!
+        let calendar = makePacificCalendar()
         let startDay = calendar.startOfDay(for: start)
         let endDay = calendar.startOfDay(for: end)
-        guard startDay <= endDay else { return [pacificDayKey(start)] }
+        guard startDay <= endDay else { return [formatPacificDayKey(start, calendar: calendar)] }
         var result: [String] = []
         var cursor = startDay
         while cursor <= endDay, result.count < 366 {
-            result.append(pacificDayKey(cursor))
+            result.append(formatPacificDayKey(cursor, calendar: calendar))
             guard let next = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }
             cursor = next
         }
@@ -926,21 +984,21 @@ actor VercelSession: QuotaSource {
         switch await fetchTeamDetail(teamID: profile.teamID, fallback: profile, token: token, generation: started) {
         case .team(let found): team = found
         case .problem(let problem):
-            guard generation == started else { return ProviderOutcome(snapshot: current()) }
+            guard !Task.isCancelled, generation == started else { return ProviderOutcome(snapshot: current()) }
             return finishProblem(problem)
         }
-        guard generation == started else { return ProviderOutcome(snapshot: current()) }
+        guard !Task.isCancelled, generation == started else { return ProviderOutcome(snapshot: current()) }
 
         switch await fetchCards(team: team, token: token, trigger: trigger, generation: started, now: max(now, clock())) {
         case .cards(let cards):
-            guard generation == started else { return ProviderOutcome(snapshot: current()) }
+            guard !Task.isCancelled, generation == started else { return ProviderOutcome(snapshot: current()) }
             // Clear primary backoff on primary success; optional endpoint backoffs are managed independently.
             retryAfter = nil
             save(profile: VercelProfile(teamID: team.id, teamSlug: team.slug, teamName: team.name, plan: team.plan))
             save(reading: StoredReading(cards: cards, problem: nil))
             return ProviderOutcome(snapshot: current(), events: [ProviderEvent(account: nil, code: .ready, detail: nil)])
         case .problem(let problem):
-            guard generation == started else { return ProviderOutcome(snapshot: current()) }
+            guard !Task.isCancelled, generation == started else { return ProviderOutcome(snapshot: current()) }
             return finishProblem(problem)
         }
     }
@@ -1060,6 +1118,12 @@ actor VercelSession: QuotaSource {
         }
     }
 
+    private struct AIGatewayCreditsResult: Sendable {
+        let credits: VercelUsage.AIGatewayCredits?
+        let retryHold: Date?
+        let clearedHold: Bool
+    }
+
     private func fetchCards(
         team: VercelUsage.TeamInfo,
         token: String,
@@ -1071,48 +1135,85 @@ actor VercelSession: QuotaSource {
         let chargesReq = VercelUsage.chargesRequest(
             teamID: team.id, from: periodStart, to: periodEnd, token: token, userAgent: userAgent
         )
+        let transport = self.transport
+        let clock = self.clock
+        let skipCredits = aiCreditsRetryAfter.map { clock() < $0 && trigger != .refresh && trigger != .signIn } ?? false
+        let creditsReq = VercelUsage.aiGatewayCreditsRequest(teamID: team.id, token: token, userAgent: userAgent)
+
+        // Run the primary FOCUS stream and optional AI Gateway credits concurrently without mutating actor state
+        // from the speculative child; apply supplemental backoff only if primary charges succeeds for this generation.
+        async let chargesOutcome = send(chargesReq, timeout: Self.chargesRequestLimit, maxBytes: VercelUsage.chargesMaxBytes)
+        async let aiCreditsOutcome: AIGatewayCreditsResult = {
+            guard !skipCredits else { return AIGatewayCreditsResult(credits: nil, retryHold: nil, clearedHold: false) }
+            return await Self.fetchAIGatewayCreditsIsolated(request: creditsReq, transport: transport, clock: clock)
+        }()
+
         let charges: [VercelUsage.FocusCharge]
-        switch await send(chargesReq, timeout: Self.chargesRequestLimit, maxBytes: VercelUsage.chargesMaxBytes) {
+        switch await chargesOutcome {
         case .body(let body):
             do { charges = try VercelUsage.focusCharges(from: body) }
             catch { return .problem(.formatChanged(rule: Self.rule(of: error))) }
         case .rateLimited(let wait):
-            if generation == started { retryAfter = clock().addingTimeInterval(wait) }
+            if !Task.isCancelled, generation == started { retryAfter = clock().addingTimeInterval(wait) }
             return .problem(.unavailable(status: "429"))
         case .status(401, _):
             return .problem(.signInEnded)
         case .status(403, _):
             return .problem(.accessDenied)
         case .status(let code, let retryWait):
-            if let retryWait, generation == started { retryAfter = clock().addingTimeInterval(retryWait) }
+            if let retryWait, !Task.isCancelled, generation == started { retryAfter = clock().addingTimeInterval(retryWait) }
             return .problem(.unavailable(status: "\(code)"))
         case .problem(let problem):
             return .problem(problem)
         }
 
-        // AI Gateway credits and installed Marketplace vendor names are best-effort supplements with own 429 holds.
-        let aiCredits = await fetchAIGatewayCredits(teamID: team.id, token: token, trigger: trigger, generation: started)
-        let installedVendors = await fetchInstalledVendors(teamID: team.id, token: token, trigger: trigger, generation: started)
+        let aiResult = await aiCreditsOutcome
+        if !Task.isCancelled, generation == started {
+            if aiResult.clearedHold { aiCreditsRetryAfter = nil }
+            else if let hold = aiResult.retryHold { aiCreditsRetryAfter = hold }
+        }
+
         let summary = VercelUsage.summarize(charges, periodStart: periodStart, periodEnd: periodEnd, now: now)
+        // Only query installed Marketplace vendors when the Marketplace card will actually render its empty-state copy.
+        let installedVendors: [String]
+        if VercelUsage.needsInstalledMarketplaceVendors(for: summary) {
+            installedVendors = await fetchInstalledVendors(teamID: team.id, token: token, trigger: trigger, generation: started)
+        } else {
+            installedVendors = []
+        }
         return .cards(VercelUsage.cards(
-            team: team, summary: summary, aiCredits: aiCredits, installedIntegrations: installedVendors, now: now
+            team: team, summary: summary, aiCredits: aiResult.credits, installedIntegrations: installedVendors, now: now
         ))
     }
 
-    private func fetchAIGatewayCredits(
-        teamID: String, token: String, trigger: ReadTrigger, generation started: Int
-    ) async -> VercelUsage.AIGatewayCredits? {
-        if let hold = aiCreditsRetryAfter, clock() < hold, trigger != .refresh { return nil }
-        let req = VercelUsage.aiGatewayCreditsRequest(teamID: teamID, token: token, userAgent: userAgent)
-        switch await send(req, timeout: Self.requestLimit, maxBytes: nil) {
-        case .body(let body):
-            if generation == started { aiCreditsRetryAfter = nil }
-            return try? VercelUsage.aiGatewayCredits(from: body)
-        case .rateLimited(let wait):
-            if generation == started { aiCreditsRetryAfter = clock().addingTimeInterval(wait) }
-            return nil
+    private static func fetchAIGatewayCreditsIsolated(
+        request: URLRequest,
+        transport: HTTPTransport,
+        clock: @Sendable () -> Date
+    ) async -> AIGatewayCreditsResult {
+        let reply: HTTPReply
+        do {
+            reply = try await transport.send(request, timeout: Self.requestLimit, maxBytes: nil)
+        } catch {
+            return AIGatewayCreditsResult(credits: nil, retryHold: nil, clearedHold: false)
+        }
+        if reply.isBotChallenge { return AIGatewayCreditsResult(credits: nil, retryHold: nil, clearedHold: false) }
+        switch reply.status {
+        case 200..<300:
+            return AIGatewayCreditsResult(
+                credits: try? VercelUsage.aiGatewayCredits(from: reply.body),
+                retryHold: nil,
+                clearedHold: true
+            )
+        case 429:
+            let wait = Self.rateLimitWait(
+                retryAfter: reply.header("Retry-After"),
+                rateLimitReset: reply.header("X-RateLimit-Reset"),
+                now: clock()
+            )
+            return AIGatewayCreditsResult(credits: nil, retryHold: clock().addingTimeInterval(wait), clearedHold: false)
         default:
-            return nil
+            return AIGatewayCreditsResult(credits: nil, retryHold: nil, clearedHold: false)
         }
     }
 

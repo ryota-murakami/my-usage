@@ -11,7 +11,7 @@ enum MeterKind: String, Codable, Sendable {
 }
 
 /// Semantic palette key for one spend-chart series, resolved to SwiftUI `Color` in `SpendChartView.swift`.
-enum SpendSeriesColor: String, Codable, Equatable, Sendable {
+enum SpendSeriesColor: String, Codable, Equatable, CaseIterable, Sendable {
     case blue, teal, green, purple, orange, pink, indigo, yellow
 }
 
@@ -20,6 +20,8 @@ struct SpendSegment: Equatable, Codable, Sendable {
     let label: String
     let amount: Double
     let color: SpendSeriesColor
+    /// Marks the folded tail bucket (`Other`) so UI renders neutral gray and orders it last without matching display names.
+    var isTail: Bool? = nil
 }
 
 /// One calendar day (`YYYY-MM-DD`) in a daily spend bar-and-line chart.
@@ -114,8 +116,8 @@ struct SpendChart: Equatable, Codable, Sendable {
 enum QuotaLine: Equatable, Codable, Sendable {
     /// label | bar (the used share) | value | countdown to `ends` (or `idleChip` when an unused rolling window has no active reset timestamp).
     case meter(label: String, usedPercent: Double, value: String, ends: Date?, kind: MeterKind, idleChip: String? = nil)
-    /// label | value.
-    case amount(label: String, value: String)
+    /// label | value (when `ends` is present, views recompute the countdown live against `clock` while keeping `value` as a v1.12.3-compatible fallback).
+    case amount(label: String, value: String, ends: Date? = nil)
     /// Auto-scaled daily spend bar-and-line chart (`SpendBarLineChartView`).
     case spendChart(SpendChart)
 }
@@ -296,19 +298,123 @@ enum Quota {
     /// Parses an ISO 8601 timestamp with or without fractional seconds.
     ///
     /// A timestamp that names no time zone is read as UTC: the Console's grants end at midnight UTC.
+    /// Uses a zero-allocation ASCII Gregorian fast path for UTC timestamps (`Z` or zone-less, 0–3 fractional digits)
+    /// to avoid per-row formatter and regex overhead on multi-megabyte FOCUS streams, falling back to
+    /// `ISO8601DateFormatter` for offsets or extended fractional precision.
     ///
     /// - Returns: The moment, or `nil` when the text is not such a timestamp.
     static func timestamp(_ text: String) -> Date? {
-        var text = text
+        switch parseFastUTCISO8601(text) {
+        case .parsed(let date): return date
+        case .invalid: return nil
+        case .fallback: break
+        }
+        var normalized = text
         // `2026-12-16T00:00:00` and `2026-12-16T00:00:00.000` carry no zone.
-        if text.range(of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?$"#, options: .regularExpression) != nil {
-            text += "Z"
+        if normalized.range(of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?$"#, options: .regularExpression) != nil {
+            normalized += "Z"
         }
         let plain = ISO8601DateFormatter()
         plain.formatOptions = [.withInternetDateTime]
-        if let date = plain.date(from: text) { return date }
+        if let date = plain.date(from: normalized) { return date }
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: text)
+        return fractional.date(from: normalized)
+    }
+
+    private enum FastTimestampResult {
+        case parsed(Date)
+        case invalid
+        case fallback
+    }
+
+    /// Zero-allocation parser for strict Gregorian UTC timestamps (`YYYY-MM-DDTHH:MM:SS[.d{1,3}][Z]`).
+    ///
+    /// Rejects impossible UTC calendar dates (e.g. `2025-02-29` or `24:00:00`) directly as `.invalid` rather than
+    /// falling back to `ISO8601DateFormatter`'s lenient rollover, while delegating timezone offsets and 4+ fractional
+    /// digits to Foundation via `.fallback`.
+    private static func parseFastUTCISO8601(_ text: String) -> FastTimestampResult {
+        let utf8 = text.utf8
+        let count = utf8.count
+        guard count >= 19 else { return .fallback }
+        let start = utf8.startIndex
+        func byte(at offset: Int) -> UInt8 {
+            utf8[utf8.index(start, offsetBy: offset)]
+        }
+        guard byte(at: 4) == 0x2D, byte(at: 7) == 0x2D, byte(at: 10) == 0x54,
+              byte(at: 13) == 0x3A, byte(at: 16) == 0x3A else {
+            return .fallback
+        }
+
+        func parseDigits(_ offset: Int, _ length: Int) -> Int? {
+            var value = 0
+            for index in offset..<(offset + length) {
+                let digit = byte(at: index)
+                guard digit >= 0x30, digit <= 0x39 else { return nil }
+                value = value * 10 + Int(digit - 0x30)
+            }
+            return value
+        }
+
+        guard let year = parseDigits(0, 4),
+              let month = parseDigits(5, 2),
+              let day = parseDigits(8, 2),
+              let hour = parseDigits(11, 2),
+              let minute = parseDigits(14, 2),
+              let second = parseDigits(17, 2) else {
+            return .fallback
+        }
+
+        var index = 19
+        var millis = 0
+        var hasExtendedFraction = false
+        if index < count, byte(at: index) == 0x2E { // '.'
+            index += 1
+            var fracDigits = 0
+            var scale = 100
+            while index < count {
+                let digit = byte(at: index)
+                guard digit >= 0x30, digit <= 0x39 else { break }
+                fracDigits += 1
+                if fracDigits <= 3 {
+                    millis += Int(digit - 0x30) * scale
+                    scale /= 10
+                } else {
+                    hasExtendedFraction = true
+                }
+                index += 1
+            }
+            guard fracDigits > 0 else { return .invalid }
+        }
+        if index < count {
+            // Non-'Z' suffix (such as +09:00 or -07:00) delegates to ISO8601DateFormatter.
+            guard index == count - 1, byte(at: index) == 0x5A else { return .fallback } // 'Z'
+        }
+
+        // Validate calendar and time ranges before delegating extended fractional precision to Foundation,
+        // so impossible dates like `2025-02-29T00:00:00.1234Z` are rejected instead of rolling over.
+        guard year >= 1, (1...12).contains(month), day >= 1,
+              (0...23).contains(hour), (0...59).contains(minute), (0...59).contains(second) else {
+            return .invalid
+        }
+        let isLeapYear = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        let maxDay: Int
+        switch month {
+        case 2: maxDay = isLeapYear ? 29 : 28
+        case 4, 6, 9, 11: maxDay = 30
+        default: maxDay = 31
+        }
+        guard day <= maxDay else { return .invalid }
+        if hasExtendedFraction { return .fallback }
+
+        // Howard Hinnant's proleptic Gregorian days-since-1970-01-01 formula.
+        let adjYear = month <= 2 ? year - 1 : year
+        let era = (adjYear >= 0 ? adjYear : adjYear - 399) / 400
+        let yearOfEra = adjYear - era * 400
+        let dayOfYear = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+        let daysSinceEpoch = era * 146_097 + dayOfEra - 719_468
+        let wholeSeconds = Int64(daysSinceEpoch) * 86_400 + Int64(hour * 3600 + minute * 60 + second)
+        return .parsed(Date(timeIntervalSince1970: Double(wholeSeconds) + Double(millis) / 1000.0))
     }
 }

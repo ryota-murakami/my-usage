@@ -9,6 +9,7 @@ struct ProviderSection<DragHandle: View>: View {
     @ObservedObject var model: ProviderModel
     @ObservedObject var appearance: PopoverAppearance
     var dragging: Bool = false
+    var visitID: Int = 0
     private let dragHandle: DragHandle
     @State private var copiedAuthLink = false
     @Environment(\.displayScale) private var displayScale
@@ -17,18 +18,21 @@ struct ProviderSection<DragHandle: View>: View {
         model: ProviderModel,
         appearance: PopoverAppearance,
         dragging: Bool = false,
+        visitID: Int = 0,
         @ViewBuilder dragHandle: () -> DragHandle
     ) {
         self.model = model
         self.appearance = appearance
         self.dragging = dragging
+        self.visitID = visitID
         self.dragHandle = dragHandle()
     }
 
-    init(model: ProviderModel, appearance: PopoverAppearance) where DragHandle == EmptyView {
+    init(model: ProviderModel, appearance: PopoverAppearance, visitID: Int = 0) where DragHandle == EmptyView {
         self.model = model
         self.appearance = appearance
         self.dragging = false
+        self.visitID = visitID
         self.dragHandle = EmptyView()
     }
 
@@ -48,7 +52,9 @@ struct ProviderSection<DragHandle: View>: View {
                 Spacer(minLength: 4)
                 // The press reports its own progress under the button.
                 if model.busy, !model.pressing {
-                    ProgressView().controlSize(.mini).accessibilityLabel("Reading \(model.text.name)")
+                    ProgressView().controlSize(.mini)
+                        .accessibilityLabel("Reading \(model.text.name)")
+                        .accessibilityValue("")
                 }
                 dragHandle
             }
@@ -69,7 +75,7 @@ struct ProviderSection<DragHandle: View>: View {
                 }
                 QuotaCardView(card: card, problem: model.problems[card.id], clock: model.clock,
                               provider: model.text.name, button: model.text.button, accent: model.text.accent,
-                              gaugeMode: appearance.gaugeMode)
+                              gaugeMode: appearance.gaugeMode, visitID: visitID)
             }
             if !model.notice.isEmpty {
                 Label(model.notice, systemImage: "info.circle")
@@ -104,10 +110,11 @@ struct ProviderSection<DragHandle: View>: View {
     @ViewBuilder private var waitingRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
+                ProgressView().controlSize(.small).accessibilityHidden(true)
                 Text("Waiting for your \(model.text.name) sign-in in Chrome…")
             }
             .font(.callout)
+            .accessibilityElement(children: .combine)
             Button("Cancel") { model.cancelWaiting() }
                 .accessibilityIdentifier("MyUsage.\(model.id).cancelWait")
         }
@@ -120,10 +127,11 @@ struct ProviderSection<DragHandle: View>: View {
         VStack(alignment: .leading, spacing: 8) {
             if model.submittingInteractiveCode {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
                     Text("Signing in to \(model.text.name)…")
                 }
                 .font(.callout)
+                .accessibilityElement(children: .combine)
                 Button("Cancel") { model.cancelInteractiveSignIn() }
                     .accessibilityIdentifier("MyUsage.\(model.id).cancelSignIn")
             } else if model.interactiveAuthURL != nil {
@@ -166,10 +174,11 @@ struct ProviderSection<DragHandle: View>: View {
                 }
             } else {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
                     Text(model.pressProgress ?? model.text.pressProgress)
                 }
                 .font(.callout)
+                .accessibilityElement(children: .combine)
                 Button("Cancel") { model.cancelInteractiveSignIn() }
                     .accessibilityIdentifier("MyUsage.\(model.id).cancelSignIn")
             }
@@ -205,10 +214,11 @@ struct ProviderSection<DragHandle: View>: View {
         VStack(alignment: .leading, spacing: 8) {
             if model.submittingToken {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
                     Text(model.pressProgress ?? "Verifying \(model.text.name) token…")
                 }
                 .font(.callout)
+                .accessibilityElement(children: .combine)
                 Button("Cancel") { model.cancelTokenSignIn() }
                     .accessibilityIdentifier("MyUsage.\(model.id).cancelToken")
             } else {
@@ -255,6 +265,7 @@ struct ProviderSection<DragHandle: View>: View {
             Text(title)
             Image(systemName: systemImage)
                 .font(.system(size: 10.5, weight: .semibold))
+                .accessibilityHidden(true)
         }
         switch appearance.theme {
         case .liquidGlass:
@@ -272,15 +283,30 @@ struct ProviderSection<DragHandle: View>: View {
                 offeredStep
                 if model.offersButton {
                     if model.connected, !model.cards.isEmpty {
-                        // Beside a card the button is the quieter of the section's controls.
-                        HStack(spacing: 8) {
+                        // Beside a card the button is the quieter of the section's controls; stack cleanly when a long
+                        // button+link pair (such as CodeRabbit CLI's) would otherwise overflow the card width.
+                        if showsLink {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 8) {
+                                    quietButton
+                                        .fixedSize()
+                                        .disabled(model.pressing)
+                                        .help(model.text.addHint ?? "")
+                                    Spacer(minLength: 8)
+                                    dashboardLink(alignTrailing: true)
+                                        .fixedSize()
+                                }
+                                VStack(alignment: .leading, spacing: 6) {
+                                    quietButton
+                                        .disabled(model.pressing)
+                                        .help(model.text.addHint ?? "")
+                                    dashboardLink(alignTrailing: false)
+                                }
+                            }
+                        } else {
                             quietButton
                                 .disabled(model.pressing)
                                 .help(model.text.addHint ?? "")
-                            if showsLink {
-                                Spacer(minLength: 8)
-                                dashboardLink
-                            }
                         }
                     } else {
                         Button(model.text.button) { model.connect() }
@@ -289,10 +315,11 @@ struct ProviderSection<DragHandle: View>: View {
                 }
                 if let progress = model.pressProgress {
                     HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
                         Text(progress)
                     }
                     .font(.callout)
+                    .accessibilityElement(children: .combine)
                 }
                 // Liquid Glass keeps the hint in the button's tooltip, as design F shows no sentence there.
                 if model.connected, appearance.theme == .classic, let hint = model.text.addHint {
@@ -328,8 +355,14 @@ struct ProviderSection<DragHandle: View>: View {
     }
 
     private var dashboardLink: some View {
-        ServiceLink(title: model.text.dashboardTitle, theme: appearance.theme) { model.openDashboard() }
-            .accessibilityIdentifier("MyUsage.\(model.id).dashboard")
+        dashboardLink(alignTrailing: false)
+    }
+
+    private func dashboardLink(alignTrailing: Bool) -> some View {
+        ServiceLink(title: model.text.dashboardTitle, theme: appearance.theme, alignTrailing: alignTrailing) {
+            model.openDashboard()
+        }
+        .accessibilityIdentifier("MyUsage.\(model.id).dashboard")
     }
 
     /// The button for the step a failed press asked for: the provider's sign-in page, or System Settings.
@@ -339,13 +372,23 @@ struct ProviderSection<DragHandle: View>: View {
             Button {
                 model.signIn()
             } label: {
-                HStack(spacing: 3) { Text(model.text.signInTitle); Image(systemName: "arrow.up.right") }
+                HStack(spacing: 4) {
+                    Text(model.text.signInTitle)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .accessibilityHidden(true)
+                }
             }
         case .openSystemSettings:
             Button {
                 model.openChromeDataSettings()
             } label: {
-                HStack(spacing: 3) { Text("Open System Settings"); Image(systemName: "arrow.up.right") }
+                HStack(spacing: 4) {
+                    Text("Open System Settings")
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .accessibilityHidden(true)
+                }
             }
         case nil:
             EmptyView()
@@ -378,6 +421,8 @@ struct QuotaCardView: View {
     var accent: ProviderAccent = .blue
     /// Whether meter gauges and percentage labels show consumed (`.used`) or remaining (`.remaining`) share.
     var gaugeMode: PopoverAppearance.GaugeMode = .used
+    /// Passed through to spend charts so each popover open resets hover selection to peak spend.
+    var visitID: Int = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -401,8 +446,10 @@ struct QuotaCardView: View {
                     if let badge = card.badge, !badge.isEmpty {
                         Text(badge)
                             .font(.system(size: 10, weight: .semibold)).foregroundStyle(accent.color)
+                            .lineLimit(1)
                             .padding(.horizontal, 6).padding(.vertical, 1)
                             .background(Capsule().fill(accent.color.opacity(0.14)))
+                            .fixedSize()
                             .opacity(Self.opacity(of: problem))
                     }
                 }
@@ -428,9 +475,6 @@ struct QuotaCardView: View {
                     row(line)
                 }
             }
-            // A card that could not be refreshed is drawn dimmed, title and rows alike, and stays legible. Its
-            // state, and the sentence that says what to do, keep their full strength.
-            .opacity(Self.opacity(of: problem))
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .contain)
@@ -440,8 +484,14 @@ struct QuotaCardView: View {
     @ViewBuilder private func row(_ line: QuotaLine) -> some View {
         switch line {
         case .meter(let label, let usedPercent, let value, let ends, let kind, let idleChip):
-            let countdown = ends.map { Quota.countdown(to: $0, now: clock) }
+            let countdown = ends.map { end -> String in
+                if problem != nil, end <= clock {
+                    return kind == .credit ? "ended" : "reset"
+                }
+                return Quota.countdown(to: end, now: clock)
+            }
             let shownValue = gaugeMode.displayedMeterValue(value, usedPercent: usedPercent)
+            let showPercent = PopoverAppearance.GaugeMode.showsCompanionPercent(for: value)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     // The label takes what the value leaves. A long name gets a second line before it is cut short.
@@ -455,8 +505,9 @@ struct QuotaCardView: View {
                     UsageGauge(usedPercent: usedPercent,
                                tint: tint(Quota.barTint(usedPercent: usedPercent, kind: kind)),
                                mode: gaugeMode)
-                    // An allowance's value is its share already; a credit shows the share beside its gauge.
-                    if case .credit = kind {
+                    // Pure percentage and bounded-count rows already display their share; currency/token balances show
+                    // the share beside their gauge so Used and Remaining modes stay unambiguous.
+                    if showPercent {
                         Text(gaugeMode.percentLabel(usedPercent: usedPercent)).monospacedDigit().lineLimit(1)
                             .foregroundStyle(.secondary)
                     }
@@ -471,20 +522,27 @@ struct QuotaCardView: View {
                 }
                 .font(.system(size: 11))
             }
+            // Dim non-chart rows when stale; SpendBarLineChartView handles its own single-pass dimming.
+            .opacity(Self.opacity(of: problem))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Self.spokenMeter(label: label, usedPercent: usedPercent, value: value,
                                                  countdown: countdown, idleChip: idleChip, kind: kind, mode: gaugeMode))
-        case .amount(let label, let value):
+        case .amount(let label, let value, let ends):
+            let displayValue = ends.map { end -> String in
+                if problem != nil, end <= clock { return "reset" }
+                return Quota.countdown(to: end, now: clock)
+            } ?? value
             HStack(spacing: 8) {
                 Text(label).lineLimit(1)
                 Spacer(minLength: 4)
-                Text(value).monospacedDigit().lineLimit(1)
+                Text(displayValue).monospacedDigit().lineLimit(1)
             }
             .font(.system(size: 12))
+            .opacity(Self.opacity(of: problem))
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(label), \(value)")
+            .accessibilityLabel("\(label), \(displayValue)")
         case .spendChart(let chart):
-            SpendBarLineChartView(chart: chart, dimmed: problem != nil)
+            SpendBarLineChartView(chart: chart, dimmed: problem != nil, visitID: visitID)
         }
     }
 
@@ -499,8 +557,8 @@ struct QuotaCardView: View {
 
     /// What VoiceOver says for one meter row, which it reads as a single element.
     ///
-    /// A credit's value names the money left, so the percentage share is added in the active gauge mode; an
-    /// allowance's value already reflects its share (or remaining currency balance). A credit ends, an allowance resets.
+    /// Rows whose value is money or tokens (rather than a pure percentage or count) include the active gauge mode's
+    /// percentage share. A credit ends, an allowance resets.
     ///
     /// - Parameters:
     ///   - value: The row's stored value text, such as `$50.00 left` or `9% used`.
@@ -509,19 +567,25 @@ struct QuotaCardView: View {
     static func spokenMeter(label: String, usedPercent: Double, value: String, countdown: String?,
                             idleChip: String? = nil, kind: MeterKind, mode: PopoverAppearance.GaugeMode = .used) -> String {
         let shownValue = mode.displayedMeterValue(value, usedPercent: usedPercent)
-        let idleSuffix: String
-        if countdown == nil, let idleChip, !idleChip.isEmpty {
-            idleSuffix = ", \(idleChip)"
+        let percentSuffix = PopoverAppearance.GaugeMode.showsCompanionPercent(for: value)
+            ? ", \(mode.percentLabel(usedPercent: usedPercent))"
+            : ""
+        let timeSuffix: String
+        if let countdown {
+            switch countdown {
+            case "now":
+                timeSuffix = kind == .credit ? ", ends now" : ", resets now"
+            case "ended", "reset":
+                timeSuffix = ", \(countdown)"
+            default:
+                timeSuffix = kind == .credit ? ", ends in \(countdown)" : ", resets in \(countdown)"
+            }
+        } else if let idleChip, !idleChip.isEmpty {
+            timeSuffix = ", \(idleChip)"
         } else {
-            idleSuffix = ""
+            timeSuffix = ""
         }
-        switch kind {
-        case .credit:
-            return "\(label), \(shownValue), \(mode.percentLabel(usedPercent: usedPercent))"
-                + (countdown.map { ", ends in \($0)" } ?? idleSuffix)
-        case .allowance:
-            return "\(label), \(shownValue)" + (countdown.map { ", resets in \($0)" } ?? idleSuffix)
-        }
+        return "\(label), \(shownValue)\(percentSuffix)\(timeSuffix)"
     }
 
     /// The gauge's colour: the provider's own unless the meter warns.

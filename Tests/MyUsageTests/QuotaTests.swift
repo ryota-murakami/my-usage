@@ -249,6 +249,8 @@ final class QuotaTests: XCTestCase {
             QuotaCardView.spokenMeter(label: antigravity.label, usedPercent: antigravity.used, value: antigravity.value,
                                       countdown: antigravity.countdown, kind: .allowance, mode: .remaining),
             QuotaCardView.spokenMeter(label: vercelPro.label, usedPercent: vercelPro.used, value: vercelPro.value,
+                                      countdown: vercelPro.countdown, kind: .allowance, mode: .used),
+            QuotaCardView.spokenMeter(label: vercelPro.label, usedPercent: vercelPro.used, value: vercelPro.value,
                                       countdown: vercelPro.countdown, kind: .allowance, mode: .remaining)
         ]
 
@@ -258,7 +260,8 @@ final class QuotaTests: XCTestCase {
             "Weekly, 91% left, resets in 3d 2h",
             "Weekly, 59% used, resets in 4d 5h",
             "Weekly, 41% left, resets in 4d 5h",
-            "Included credit, $7.70 left, resets in 16d"
+            "Included credit, $7.70 left, 62% used, resets in 16d",
+            "Included credit, $7.70 left, 38% left, resets in 16d"
         ])
     }
 
@@ -303,5 +306,112 @@ final class QuotaTests: XCTestCase {
         ])
         XCTAssertEqual(spokenUsed, "5-hour, 0% used, 5h window")
         XCTAssertEqual(spokenRemaining, "5-hour, 100% left, 5h window")
+    }
+
+    // Value: protects=fast ASCII timestamp parser matches ISO8601DateFormatter across fractional UTC, numeric offsets,
+    //   leap days, pre-1970 dates, and rejects malformed inputs; fails_when=instant diverges on fractional/offset/
+    //   pre-1970 dates or malformed input passes; why_new=new fast path in Quota.timestamp; seam=none; no_claim=none
+    func testFastTimestampParserMatchesISO8601DateFormatterAcrossFractionalOffsetsLeapDaysAndInvalidInputs() {
+        // Arrange
+        let withFraction = ISO8601DateFormatter()
+        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let wholeSeconds = ISO8601DateFormatter()
+        wholeSeconds.formatOptions = [.withInternetDateTime]
+
+        let validSamples = [
+            "2026-12-01T00:00:00Z",
+            "2026-12-01T23:59:59.5Z",
+            "2026-12-01T23:59:59.05Z",
+            "2026-12-01T23:59:59.123Z",
+            "2026-12-01T23:59:59.123456Z",
+            "2024-02-29T12:34:56.789Z",
+            "1969-12-31T23:59:59Z",
+            "1969-12-31T23:59:59.250Z",
+            "2026-12-01T08:00:00+09:00",
+            "2026-12-01T08:00:00.250-07:00"
+        ]
+        let invalidSamples = [
+            "",
+            "2025-02-29T00:00:00Z",
+            "2025-02-29T00:00:00.1234Z",
+            "2026-13-01T00:00:00Z",
+            "2026-12-32T00:00:00Z",
+            "2026-12-01T24:00:00Z",
+            "2026-12-01T00:60:00Z",
+            "2026-12-01T00:00:60Z",
+            "2026-12-01 00:00:00Z",
+            "2026-12-01T00:00:00.Z",
+            "not-a-timestamp"
+        ]
+
+        // Act & Assert
+        for sample in validSamples {
+            let expected = withFraction.date(from: sample) ?? wholeSeconds.date(from: sample)
+            let actual = Quota.timestamp(sample)
+            XCTAssertNotNil(actual, "Expected valid date for \(sample)")
+            XCTAssertNotNil(expected, "Expected reference date for \(sample)")
+            if let actual, let expected {
+                XCTAssertEqual(actual.timeIntervalSince1970, expected.timeIntervalSince1970, accuracy: 0.0005,
+                               "Timestamp mismatch for \(sample)")
+            }
+        }
+        for sample in invalidSamples {
+            XCTAssertNil(Quota.timestamp(sample), "Expected nil for invalid timestamp \(sample)")
+        }
+    }
+
+    // Value: protects=rollback to v1.12.3 preserves cached cards without stranding connected providers;
+    //   fails_when=unknown enum cases break JSONDecoder on v1.12.3 or v1.12.3 JSON fails on v1.12.4;
+    //   why_new=additive fields replace breaking enum cases; seam=JSONDecoder; no_claim=live downgrade install
+    func testV1124AdditiveQuotaLineAndSpendSegmentFieldsDecodeCleanlyUnderV1123Shape() throws {
+        // Arrange: strict v1.12.3 Codable mirror lacking `ends` on `.amount` and `isTail` on `SpendSegment`.
+        struct V1123Segment: Codable, Equatable {
+            let label: String
+            let amount: Double
+            let color: SpendSeriesColor
+        }
+        enum V1123Line: Codable, Equatable {
+            case amount(label: String, value: String)
+        }
+        let resetsAt = Date(timeIntervalSince1970: 1_798_000_000)
+        let v1124Amount = QuotaLine.amount(label: "Period resets", value: "3d 6h", ends: resetsAt)
+        let v1124Segment = SpendSegment(label: "Other", amount: 1.25, color: .purple, isTail: true)
+        let v1123AmountJSON = Data(#"{"amount":{"label":"Period resets","value":"3d 6h"}}"#.utf8)
+        let v1123SegmentJSON = Data(#"{"label":"Other","amount":1.25,"color":"indigo"}"#.utf8)
+
+        // Act
+        let encodedAmount = try JSONEncoder().encode(v1124Amount)
+        let encodedSegment = try JSONEncoder().encode(v1124Segment)
+        let decodedByV1123Line = try JSONDecoder().decode(V1123Line.self, from: encodedAmount)
+        let decodedByV1123Segment = try JSONDecoder().decode(V1123Segment.self, from: encodedSegment)
+        let decodedFromV1123Line = try JSONDecoder().decode(QuotaLine.self, from: v1123AmountJSON)
+        let decodedFromV1123Segment = try JSONDecoder().decode(SpendSegment.self, from: v1123SegmentJSON)
+
+        // Assert
+        XCTAssertEqual(decodedByV1123Line, .amount(label: "Period resets", value: "3d 6h"))
+        XCTAssertEqual(decodedByV1123Segment, V1123Segment(label: "Other", amount: 1.25, color: .purple))
+        XCTAssertEqual(decodedFromV1123Line, .amount(label: "Period resets", value: "3d 6h", ends: nil))
+        XCTAssertEqual(decodedFromV1123Segment, SpendSegment(label: "Other", amount: 1.25, color: .indigo, isTail: nil))
+    }
+
+    // Value: protects=VoiceOver reads imminent and expired countdowns naturally without awkward "resets in now";
+    //   fails_when=spokenMeter prepends "in" to "now", "ended", or "reset"; why_new=countdown copy fix;
+    //   seam=none; no_claim=live VoiceOver synthesizer
+    func testSpokenMeterFormatsNowEndedAndResetCleanlyWithoutAwkwardPrepositions() {
+        // Arrange & Act
+        let creditNow = QuotaCardView.spokenMeter(label: "API credit", usedPercent: 50, value: "$10.00 left",
+                                                  countdown: "now", kind: .credit, mode: .used)
+        let allowanceNow = QuotaCardView.spokenMeter(label: "Weekly", usedPercent: 50, value: "50% used",
+                                                     countdown: "now", kind: .allowance, mode: .used)
+        let creditEnded = QuotaCardView.spokenMeter(label: "API credit", usedPercent: 50, value: "$10.00 left",
+                                                    countdown: "ended", kind: .credit, mode: .used)
+        let allowanceReset = QuotaCardView.spokenMeter(label: "Weekly", usedPercent: 50, value: "50% used",
+                                                       countdown: "reset", kind: .allowance, mode: .used)
+
+        // Assert
+        XCTAssertEqual(creditNow, "API credit, $10.00 left, 50% used, ends now")
+        XCTAssertEqual(allowanceNow, "Weekly, 50% used, resets now")
+        XCTAssertEqual(creditEnded, "API credit, $10.00 left, 50% used, ended")
+        XCTAssertEqual(allowanceReset, "Weekly, 50% used, reset")
     }
 }
