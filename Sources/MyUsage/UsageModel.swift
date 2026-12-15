@@ -391,9 +391,13 @@ struct UsageReadDiagnostic {
         return load(.scheduled)
     }
 
-    /// One catch-up read after the Mac wakes, when the last read is older than the schedule's interval.
+    /// One catch-up read after the Mac wakes, when the last read is older than the schedule's interval or when the
+    /// system clock moved backwards.
     @discardableResult func didWake() -> Task<Void, Never>? {
-        if let lastReadEnded, now().timeIntervalSince(lastReadEnded) < Self.refreshInterval { return nil }
+        if let lastReadEnded {
+            let elapsed = now().timeIntervalSince(lastReadEnded)
+            if elapsed >= 0 && elapsed < Self.refreshInterval { return nil }
+        }
         return scheduledRead()
     }
 
@@ -721,6 +725,8 @@ struct UsageReadDiagnostic {
         let running = task
         cancelRead()
         endWait()
+        lagRetry?.cancel()
+        lagRetry = nil
         busy = true
         runningTrigger = .remove
         let owner = generation
@@ -768,6 +774,10 @@ struct UsageReadDiagnostic {
         hiddenForOtherAccount = false
         cacheFailure = nil
         retryAfter = nil
+        lagRetry?.cancel()
+        lagRetry = nil
+        recordDateLagged = false
+        lastReadEnded = nil
         checkAgainAfterRead = false
         readAfterRenewalCheck = nil
         sessionStatus = SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)

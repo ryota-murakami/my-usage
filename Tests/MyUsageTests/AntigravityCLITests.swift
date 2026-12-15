@@ -400,7 +400,7 @@ final class AntigravityCLITests: XCTestCase {
         let cli = makeCLI(executable: script)
 
         // Case 1: Disconnect when profile dir was deleted externally.
-        let d1 = UserDefaults(suiteName: "io.laststance.MyUsage.tests.cli.\(UUID().uuidString)")!
+        let d1 = isolatedDefaults()
         let q1 = AntigravityQuota(defaults: d1, cli: cli)
         _ = await q1.connectInteractive(now: Date(), prompt: { _ in }, pastedCode: AsyncStream { $0.yield("c1"); $0.finish() })
         let id1 = try XCTUnwrap(AntigravityProfile.load(from: d1)?.id)
@@ -409,7 +409,7 @@ final class AntigravityCLITests: XCTestCase {
         let disconnected = await q1.remove("antigravity")
 
         // Case 2: Re-sign-in when profile dir was deleted externally.
-        let d2 = UserDefaults(suiteName: "io.laststance.MyUsage.tests.cli.\(UUID().uuidString)")!
+        let d2 = isolatedDefaults()
         let q2 = AntigravityQuota(defaults: d2, cli: cli)
         _ = await q2.connectInteractive(now: Date(), prompt: { _ in }, pastedCode: AsyncStream { $0.yield("c2"); $0.finish() })
         let id2 = try XCTUnwrap(AntigravityProfile.load(from: d2)?.id)
@@ -426,23 +426,25 @@ final class AntigravityCLITests: XCTestCase {
     }
 
     // Value: protects=a hung agy invocation terminates on timeout and task cancellation kills the child process
-    //   instead of leaving zombie/orphan processes running; fails_when=a hung CLI blocks indefinitely or survives
-    //   Cancel; why_new=subprocess lifecycle safety (#59); seam=fake agy script; no_claim=real agy hangs
+    //   instead of leaving zombie/orphan processes running; fails_when=a hung CLI blocks indefinitely, survives
+    //   Cancel, or leaks a child sleep process; why_new=subprocess lifecycle safety (#59, #75);
+    //   seam=fake agy script; no_claim=real agy hangs
     func testTimeoutAndTaskCancellationTerminateHungSubprocess() async throws {
         // Arrange
         let pidFile = sandboxRoot.appending(path: "hung.pid")
         let hungScript = try makeScript("""
-        echo $$ > "\(pidFile.path)"
-        sleep 30
+        printf '%d\\n' "$$" > "\(pidFile.path).tmp" && mv "\(pidFile.path).tmp" "\(pidFile.path)"
+        exec sleep 30
         """)
         let profile = UUID()
-        let timeoutCLI = makeCLI(executable: hungScript, usageTimeout: .milliseconds(250))
+        let timeoutCLI = makeCLI(executable: hungScript, usageTimeout: .milliseconds(800))
         try timeoutCLI.create(profile: profile)
 
         // Act 1: Timeout kills child and returns .timedOut.
         var timeoutError: Error?
         do { _ = try await timeoutCLI.usage(profile: profile) } catch { timeoutError = error }
-        let timedOutPID = try Int32(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))!
+        let timedOutPID = try await waitForPID(in: pidFile)
+        let timedOutReaped = await waitForProcessReap(timedOutPID)
 
         // Act 2: Task cancellation kills child and returns .cancelled.
         try? FileManager.default.removeItem(at: pidFile)
@@ -450,20 +452,72 @@ final class AntigravityCLITests: XCTestCase {
         let task = Task<Void, Error> {
             _ = try await cancelCLI.usage(profile: profile)
         }
-        let waitDeadline = ContinuousClock.now + .seconds(2)
-        while !FileManager.default.fileExists(atPath: pidFile.path), ContinuousClock.now < waitDeadline {
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        let cancelledPID = try Int32(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))!
+        let cancelledPID = try await waitForPID(in: pidFile)
         task.cancel()
         var cancelError: Error?
         do { try await task.value } catch { cancelError = error }
+        let cancelledReaped = await waitForProcessReap(cancelledPID)
 
         // Assert
         XCTAssertEqual(timeoutError as? AntigravityCLIError, .timedOut)
         XCTAssertEqual(cancelError as? AntigravityCLIError, .cancelled)
-        XCTAssertEqual(kill(timedOutPID, 0), -1)
-        XCTAssertEqual(kill(cancelledPID, 0), -1)
+        XCTAssertTrue(timedOutReaped, "Expected timed-out subprocess \(timedOutPID) to be reaped (ESRCH)")
+        XCTAssertTrue(cancelledReaped, "Expected cancelled subprocess \(cancelledPID) to be reaped (ESRCH)")
+    }
+
+    // Value: protects=removing one Antigravity profile stops its hung child without deadlocking or blocking another
+    //   profile's CLI invocation; fails_when=stop() holds registry lock across waitid or double-signals a claimed PID;
+    //   why_new=lock-free AntigravityProcessRegistry teardown; seam=fake agy scripts; no_claim=real agy binary
+    func testRemovingHungProfileStopsChildAndAllowsConcurrentProfileUsage() async throws {
+        // Arrange
+        let pidFile = sandboxRoot.appending(path: "profile-a.pid")
+        let hungScript = try makeScript("""
+        printf '%d\\n' "$$" > "\(pidFile.path).tmp" && mv "\(pidFile.path).tmp" "\(pidFile.path)"
+        exec sleep 30
+        """, named: "hung-agy.sh")
+        let fastScript = try makeScript("echo '\(Self.sampleUsageJSON)'", named: "fast-agy.sh")
+        let profileA = UUID()
+        let profileB = UUID()
+        let cliA = makeCLI(executable: hungScript, usageTimeout: .seconds(10))
+        let cliB = makeCLI(executable: fastScript, usageTimeout: .seconds(5))
+        try cliA.create(profile: profileA)
+        try cliB.create(profile: profileB)
+
+        // Act: start hung child in profileA, remove profileA (killing it), and concurrently run fast usage in profileB.
+        let hungTask = Task<Void, Error> { _ = try await cliA.usage(profile: profileA) }
+        let pidA = try await waitForPID(in: pidFile)
+        try cliA.remove(profile: profileA)
+        let usageB = try await cliB.usage(profile: profileB)
+        _ = try? await hungTask.value
+        let reaped = await waitForProcessReap(pidA)
+
+        // Assert
+        XCTAssertTrue(reaped, "Expected removed profile subprocess \(pidA) to be reaped")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cliA.home(profileA).path))
+        XCTAssertNotNil(AntigravityUsage.groups(from: usageB))
+    }
+
+    private func waitForPID(in file: URL, timeout: Duration = .seconds(2)) async throws -> Int32 {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if let text = try? String(contentsOf: file, encoding: .utf8),
+               let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+               pid > 0 {
+                return pid
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let raw = try String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        return try XCTUnwrap(Int32(raw), "Expected numeric PID in \(file.path), got \(raw)")
+    }
+
+    private func waitForProcessReap(_ pid: Int32, timeout: Duration = .seconds(2)) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if kill(pid, 0) == -1 && errno == ESRCH { return true }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return kill(pid, 0) == -1 && errno == ESRCH
     }
 }
 

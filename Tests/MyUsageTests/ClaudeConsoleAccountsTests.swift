@@ -1449,6 +1449,92 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         }
         XCTAssertEqual(storedHeaders, ["sessionKey=fake-session-shared-3", "sessionKey=fake-session-shared-3"])
     }
+
+    // Value: protects=Claude Console silent recovery does not cache recoveryIdle when Chrome reports hadPartialFailure,
+    //   so subsequent scheduled refreshes keep checking once access to the unreadable profile recovers; fails_when=
+    //   recoveryIdle suppresses reads while another Chrome profile failed to read; why_new=partial-profile recovery fix;
+    //   seam=ScriptedSiteCookieStore; no_claim=real Chrome SQLite lock
+    func testSilentRecoveryDoesNotCacheRecoveryIdleWhenChromeScanReportsPartialFailure() async throws {
+        // Arrange: one stored account whose cookie expires; Chrome scan returns a non-matching session with hadPartialFailure=true.
+        let listA = json(#"[{"uuid": "\#(orgA)", "name": "Org A", "capabilities": ["api"]}]"#)
+        let scripted = transport([
+            "\(cookieA) /api/organizations": listA,
+            "\(cookieA) /api/organizations/\(orgA)/prepaid/credits": credits(),
+            "\(cookieA) /api/bootstrap": bootstrap("fake-a@example.invalid")
+        ])
+        let fakes = make(sessions: [session("a")], transport: scripted)
+        _ = await fakes.accounts.connect(now: fakes.clock.now)
+        fakes.cookies.setStamp("unchanged-stamp")
+        fakes.cookies.setPartialFailure(true)
+        fakes.cookies.hold([session("other")])
+        scripted.answer { request in
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+            let path = request.url?.path ?? ""
+            if cookie == "sessionKey=fake-session-other", path == "/api/organizations" {
+                return HTTPReply(status: 200, body: Data("[]".utf8))
+            }
+            return HTTPReply(status: 401)
+        }
+
+        // Act: two consecutive scheduled refreshes with the SAME stamp; the second must still scan Chrome.
+        _ = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
+        let readsAfterFirst = fakes.cookies.readCount
+        _ = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
+        let readsAfterSecond = fakes.cookies.readCount
+
+        // Assert
+        XCTAssertEqual(readsAfterFirst, 2)
+        XCTAssertEqual(readsAfterSecond, 3)
+    }
+
+    // Value: protects=accounts holding the same sessionKey value with slightly drifted expiry timestamps stay grouped
+    //   in one sequential signInGroup so Set-Cookie rotation never races across orgs; fails_when=SiteCookieSession
+    //   equality splits shared logins on expiry drift; why_new=cookie-value grouping fix; seam=HookedSiteTransport;
+    //   no_claim=real Anthropic API
+    func testAccountsSharingSameCookieValueWithDriftedExpiryRefreshSequentiallyInOneGroup() async throws {
+        // Arrange: orgA and orgB share cookie value "shared" with 10-minute expiry drift.
+        let listAB = json(#"[{"uuid": "\#(orgA)", "name": "Org A", "capabilities": ["api"]}, {"uuid": "\#(orgB)", "name": "Org B", "capabilities": ["api"]}]"#)
+        let scripted = transport([
+            "\(cookieA) /api/organizations": listAB,
+            "\(cookieA) /api/organizations/\(orgA)/prepaid/credits": credits(),
+            "\(cookieA) /api/organizations/\(orgB)/prepaid/credits": credits(),
+            "\(cookieA) /api/bootstrap": bootstrap("fake-shared@example.invalid")
+        ])
+        let fakes = make(sessions: [session("a")], transport: scripted)
+        _ = await fakes.accounts.connect(now: fakes.clock.now)
+
+        let sessionA = SiteCookieSession(cookies: [
+            SiteCookie(name: "sessionKey", value: "fake-session-shared", expires: fakes.clock.now.addingTimeInterval(10_000))
+        ])
+        let sessionB = SiteCookieSession(cookies: [
+            SiteCookie(name: "sessionKey", value: "fake-session-shared", expires: fakes.clock.now.addingTimeInterval(10_600))
+        ])
+        try fakes.secrets.save(try JSONEncoder().encode(sessionA), account: ClaudeConsoleAccounts.secretName(orgA), label: "Fake")
+        try fakes.secrets.save(try JSONEncoder().encode(sessionB), account: ClaudeConsoleAccounts.secretName(orgB), label: "Fake")
+
+        let renewedUntil = fakes.clock.now.addingTimeInterval(30 * 86_400)
+        let creditsBody = Data(#"{"amount": 0, "promo_tranches": [{"name": "API credit (Fake)", "granted_amount_minor_units": 20000, "remaining_amount_minor_units": 15000, "expires_at": "2099-01-01T00:00:00Z"}]}"#.utf8)
+        scripted.answer { request in
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+            let path = request.url?.path ?? ""
+            if cookie == "sessionKey=fake-session-shared", path == "/api/organizations/\(self.orgA)/prepaid/credits" {
+                return HTTPReply(status: 200,
+                                 cookies: [ReplyCookie(name: "sessionKey", value: "fake-session-rotated", expires: renewedUntil)],
+                                 body: creditsBody)
+            }
+            if cookie == "sessionKey=fake-session-rotated", path == "/api/organizations/\(self.orgB)/prepaid/credits" {
+                return HTTPReply(status: 200, body: creditsBody)
+            }
+            return HTTPReply(status: 401)
+        }
+
+        // Act
+        let outcome = await fakes.accounts.refresh(.refresh, now: fakes.clock.now)
+
+        // Assert: orgB used the cookie rotated by orgA because both were placed in the same sequential group.
+        XCTAssertEqual(outcome.snapshot.problems, [:])
+        XCTAssertEqual(leftOnEachCard(outcome.snapshot.cards), ["$150.00 left", "$150.00 left"])
+    }
 }
 
 /// A gate that scripted requests wait at until the test opens it, so that a test can hold one account's read on

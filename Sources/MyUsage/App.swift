@@ -131,15 +131,17 @@ import SwiftUI
         // Antigravity runs Google's official agy CLI inside an isolated profile folder under Application Support;
         // a development run disables it so `swift run` never invokes agy or touches installed profiles.
         let antigravityCLI: AntigravityCLIRunner = installed ? AntigravityCLI() : DisabledAntigravityCLI()
+        let antigravitySource = AntigravityQuota(defaults: defaults, cli: antigravityCLI)
         if installed {
-            // Run filesystem cleanup off the main actor so startup stays responsive even on slow volumes.
+            // Run filesystem cleanup off the main actor: Antigravity recovery runs serialized on its actor so
+            // UserDefaults never races; isolated Chrome pruning keeps a 60s grace window for launching windows.
             Task.detached(priority: .utility) {
-                AntigravityQuota.recoverInterruptedSignIns(defaults: defaults, cli: antigravityCLI)
-                IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 0)
+                await antigravitySource.recoverInterruptedSignIns()
+                IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 60)
             }
         }
         let antigravity = ProviderModel(
-            source: AntigravityQuota(defaults: defaults, cli: antigravityCLI),
+            source: antigravitySource,
             text: AntigravityUsage.text)
         let vercel = ProviderModel(
             source: VercelSession(defaults: defaults, secrets: secrets,
@@ -272,6 +274,7 @@ import SwiftUI
     func popoverDidClose(_ notification: Notification) {
         stopWatchingClicksOutside()
         model.didClose()
+        hub.didClose()
     }
 
     /// Starts closing the popover on any click outside MyUsage. Called by ``popoverDidShow(_:)``.
@@ -491,7 +494,17 @@ enum MenuBarIcon {
             let endedCards = snapshot.cards.filter { snapshot.problems[$0.id] == .signInEnded }
             // Whole-provider sections (such as Antigravity model groups) name the service once rather than per card.
             if !wholeProvider, snapshot.cards.count > 1 {
-                ended += endedCards.map { "\(name) (\($0.title))" }
+                ended += endedCards.map { card in
+                    let title = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let subtitle = card.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let label: String
+                    if !subtitle.isEmpty {
+                        label = title.isEmpty ? subtitle : "\(title) · \(subtitle)"
+                    } else {
+                        label = title
+                    }
+                    return label.isEmpty ? name : "\(name) (\(label))"
+                }
             } else if !endedCards.isEmpty {
                 ended.append(name)
             }

@@ -567,4 +567,90 @@ final class VercelUsageTests: XCTestCase {
         XCTAssertTrue(captions[2].contains("Vercel token"))
         XCTAssertTrue(captions[3].contains("more billing rows"))
     }
+
+    // Value: protects=20,000-row FOCUS summarization with memoized LA hour buckets finishes quickly and preserves
+    //   exact America/Los_Angeles calendar day boundaries including DST shifts; fails_when=O(N) calendar churn returns
+    //   or hour-bucket caching drifts across DST; why_new=Vercel refresh CPU optimization; seam=none; no_claim=network
+    func testSummarize20000RowsRunsFastAndMatchesPacificCalendarDayBoundaries() throws {
+        // Arrange: 20,000 rows spanning November 2026 DST fall-back (Nov 1 02:00 PDT -> 01:00 PST).
+        let dstStart = try XCTUnwrap(Quota.timestamp("2026-10-31T07:00:00Z")) // Oct 31 00:00 PDT
+        let dstEnd = try XCTUnwrap(Quota.timestamp("2026-11-30T08:00:00Z"))   // Nov 30 00:00 PST
+        let preFallBack = try XCTUnwrap(Quota.timestamp("2026-11-01T07:30:00Z")) // Nov 1 00:30 PDT -> 2026-11-01
+        let postFallBack = try XCTUnwrap(Quota.timestamp("2026-11-02T07:30:00Z")) // Nov 1 23:30 PST -> 2026-11-01
+        let nextDay = try XCTUnwrap(Quota.timestamp("2026-11-02T08:30:00Z"))     // Nov 2 00:30 PST -> 2026-11-02
+        var charges: [VercelUsage.FocusCharge] = []
+        charges.reserveCapacity(20_000)
+        for index in 0..<20_000 {
+            let timestamp: Date
+            switch index % 3 {
+            case 0: timestamp = preFallBack
+            case 1: timestamp = postFallBack
+            default: timestamp = nextDay
+            }
+            charges.append(.init(
+                billedCost: 0, effectiveCost: 0.001, chargeCategory: "Usage",
+                serviceProviderName: "Vercel", publisherName: "Vercel", serviceCategory: nil,
+                xServiceCategory: nil, serviceName: "Fluid Active CPU", skuID: nil, chargeDescription: nil,
+                chargePeriodStart: timestamp, billingCurrency: "USD"
+            ))
+        }
+
+        // Act
+        let began = ContinuousClock.now
+        let summary = VercelUsage.summarize(charges, periodStart: dstStart, periodEnd: dstEnd, now: dstEnd)
+        let elapsed = began.duration(to: .now)
+
+        // Assert: both pre- and post-DST timestamps land on 2026-11-01, nextDay on 2026-11-02, in well under 1s.
+        XCTAssertLessThan(elapsed, .seconds(1))
+        XCTAssertEqual(summary.proDailyByService["2026-11-01"]?["Fluid Active CPU"] ?? 0, 13.334, accuracy: 0.002)
+        XCTAssertEqual(summary.proDailyByService["2026-11-02"]?["Fluid Active CPU"] ?? 0, 6.666, accuracy: 0.002)
+    }
+
+    // Value: protects=every plotted bar color has a unique non-colliding palette assignment, a zero-net tail stays
+    //   in the legend when plotted on any day, and readout shows all 4 segments with real "Other" sorted by spend and
+    //   the tail bucket last; fails_when=palette collides, zero-net tail drops, or 4th readout row is truncated;
+    //   why_new=SpendChart palette, isTail metadata, and readout ordering; seam=none; no_claim=SwiftUI drawing
+    @MainActor func testSpendChartAssignsUniqueColorsKeepsZeroNetTailInLegendAndOrdersAllFourReadoutSegments() throws {
+        // Arrange: 5 services where top 3 include a real service named "Other" plus two tail services whose charges
+        // on day1 (+$2.00) and refund on day2 (-$2.00) net to $0.00 overall.
+        let team = VercelUsage.TeamInfo(
+            id: "team_laststance", slug: "laststance", name: "Laststance", plan: "pro",
+            periodStart: periodStart, periodEnd: periodEnd, includedCreditUSD: 20.0
+        )
+        let day1 = try XCTUnwrap(Quota.timestamp("2026-12-01T16:00:00Z"))
+        let day2 = try XCTUnwrap(Quota.timestamp("2026-12-02T16:00:00Z"))
+        let charges: [VercelUsage.FocusCharge] = [
+            .init(billedCost: 0, effectiveCost: 6.0, chargeCategory: "Usage", serviceProviderName: "Vercel",
+                  publisherName: "Vercel", serviceCategory: nil, xServiceCategory: nil,
+                  serviceName: "Other", skuID: nil, chargeDescription: nil, chargePeriodStart: day1, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 5.0, chargeCategory: "Usage", serviceProviderName: "Vercel",
+                  publisherName: "Vercel", serviceCategory: nil, xServiceCategory: nil,
+                  serviceName: "Fluid Active CPU", skuID: nil, chargeDescription: nil, chargePeriodStart: day1, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 4.0, chargeCategory: "Usage", serviceProviderName: "Vercel",
+                  publisherName: "Vercel", serviceCategory: nil, xServiceCategory: nil,
+                  serviceName: "Deployment Storage", skuID: nil, chargeDescription: nil, chargePeriodStart: day1, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 2.0, chargeCategory: "Usage", serviceProviderName: "Vercel",
+                  publisherName: "Vercel", serviceCategory: nil, xServiceCategory: nil,
+                  serviceName: "Edge Requests", skuID: nil, chargeDescription: nil, chargePeriodStart: day1, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: -2.0, chargeCategory: "Usage", serviceProviderName: "Vercel",
+                  publisherName: "Vercel", serviceCategory: nil, xServiceCategory: nil,
+                  serviceName: "Edge Requests", skuID: nil, chargeDescription: nil, chargePeriodStart: day2, billingCurrency: "USD")
+        ]
+        let summary = VercelUsage.summarize(charges, periodStart: periodStart, periodEnd: periodEnd, now: now)
+
+        // Act
+        let cards = VercelUsage.cards(team: team, summary: summary, aiCredits: nil, installedIntegrations: [], now: now)
+        guard case .spendChart(let chart) = cards[0].lines.last else {
+            return XCTFail("Expected Pro spend chart")
+        }
+        let dec1 = try XCTUnwrap(chart.days.first { $0.date == "2026-12-01" })
+        let ordered = SpendBarLineChartView.orderedReadoutSegments(for: dec1)
+
+        // Assert: all 4 legend colors are distinct, zero-net tail stays in legend, and readout includes all 4 with tail last.
+        XCTAssertEqual(chart.legend.map(\.label), ["Other", "Fluid Active CPU", "Deployment Storage", "Other services"])
+        XCTAssertEqual(Set(chart.legend.map(\.color)).count, 4)
+        XCTAssertEqual(chart.legend.last?.seriesID, "tail:__other__")
+        XCTAssertEqual(ordered.map(\.label), ["Other", "Fluid Active CPU", "Deployment Storage", "Other services"])
+        XCTAssertEqual(ordered.last?.isTail, true)
+    }
 }

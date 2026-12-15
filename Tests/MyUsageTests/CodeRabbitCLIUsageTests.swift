@@ -107,7 +107,7 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
             .amount(label: "Period spend", value: "$12.50"),
             .amount(label: "Spending cap", value: "$50.00"),
             .amount(label: "Period reviews", value: "42"),
-            .amount(label: "Period resets", value: Quota.countdown(to: resetsAt, now: now))
+            .amount(label: "Period resets", value: Quota.countdown(to: resetsAt, now: now), ends: resetsAt)
         ])
     }
 
@@ -232,7 +232,7 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
         let authFailScript = try writeScript("coderabbit-unauth", mode: 0o755, body: "echo 'Error: Not logged in. Run coderabbit auth login' >&2; exit 1")
         let pidFile = sandbox.appendingPathComponent("hung.pid")
         let hungScript = try writeScript("coderabbit-hung", mode: 0o755, body: """
-        echo $$ > "\(pidFile.path)"
+        printf '%d\\n' "$$" > "\(pidFile.path).tmp" && mv "\(pidFile.path).tmp" "\(pidFile.path)"
         exec sleep 30
         """)
 
@@ -248,11 +248,12 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
 
         var timeoutError: Error?
         do {
-            _ = try await CodeRabbitCLI(executable: hungScript, usageTimeout: .milliseconds(500)).usage(in: workDir)
+            _ = try await CodeRabbitCLI(executable: hungScript, usageTimeout: .milliseconds(800)).usage(in: workDir)
         } catch {
             timeoutError = error
         }
-        let hungPID = try Int32(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))!
+        let hungPID = try await waitForPID(in: pidFile)
+        let reaped = await waitForProcessReap(hungPID)
 
         // Assert
         XCTAssertTrue(okText.contains(#""args":"usage --agent""#))
@@ -260,7 +261,30 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
         XCTAssertEqual(writableError as? CodeRabbitCLIError, .cliMissing)
         XCTAssertEqual(authError as? CodeRabbitCLIError, .signInExpired)
         XCTAssertEqual(timeoutError as? CodeRabbitCLIError, .timedOut)
-        XCTAssertEqual(kill(hungPID, 0), -1)
+        XCTAssertTrue(reaped, "Expected timed-out subprocess \(hungPID) to be reaped (ESRCH)")
+    }
+
+    private func waitForPID(in file: URL, timeout: Duration = .seconds(2)) async throws -> Int32 {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if let text = try? String(contentsOf: file, encoding: .utf8),
+               let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+               pid > 0 {
+                return pid
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let raw = try String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        return try XCTUnwrap(Int32(raw), "Expected numeric PID in \(file.path), got \(raw)")
+    }
+
+    private func waitForProcessReap(_ pid: Int32, timeout: Duration = .seconds(2)) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if kill(pid, 0) == -1 && errno == ESRCH { return true }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return kill(pid, 0) == -1 && errno == ESRCH
     }
 
     // MARK: CodeRabbitCLISession Persistence & Multi-Checkout Merge
@@ -328,6 +352,62 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
         XCTAssertEqual(expiredRefresh.snapshot.cards.count, 1)
         XCTAssertEqual(expiredRefresh.snapshot.problems["coderabbit_cli"], .signInEnded)
         XCTAssertEqual(removed.snapshot, ProviderSnapshot())
+    }
+
+    // Value: protects=CodeRabbitCLISession queries primary and secondary checkouts concurrently so two repos do not
+    //   double refresh latency; fails_when=secondary checkout waits for primary completion; why_new=async let
+    //   parallelization in queryCLI; seam=CodeRabbitCLIRunner; no_claim=live coderabbit binary
+    func testSessionQueriesPrimaryAndSecondaryCheckoutsConcurrently() async {
+        // Arrange: two-party barrier proves both checkout queries enter usage(in:) simultaneously.
+        actor Barrier {
+            private var arrived = 0
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+            func sync() async {
+                arrived += 1
+                if arrived >= 2 {
+                    let release = waiters
+                    waiters.removeAll()
+                    release.forEach { $0.resume() }
+                    return
+                }
+                await withCheckedContinuation { continuation in waiters.append(continuation) }
+            }
+        }
+        final class BarrierCLIRunner: CodeRabbitCLIRunner, @unchecked Sendable {
+            let dirs: [URL]
+            let replies: [URL: Data]
+            let barrier = Barrier()
+            init(dirs: [URL], replies: [URL: Data]) { self.dirs = dirs; self.replies = replies }
+            func checkouts() -> [URL] { dirs }
+            func usage(in directory: URL?) async throws -> Data {
+                await barrier.sync()
+                return replies[directory!]!
+            }
+        }
+        let dir1 = URL(fileURLWithPath: "/tmp/fake-org-concurrent", isDirectory: true)
+        let dir2 = URL(fileURLWithPath: "/tmp/fake-oss-concurrent", isDirectory: true)
+        let orgOut = Data("""
+        {"type":"status","phase":"usage","organization":"laststance",
+         "includedReviews":{"state":"available","repository":"laststance/web","limit":10,"remaining":9,"rollingWindowMs":3600000},
+         "billingPeriod":{"state":"available","usageBillingStatus":"active","user":"fake","reviewsCount":12,"spendCents":0}}
+        """.utf8)
+        let ossOut = Data("""
+        {"type":"status","phase":"usage","organization":"laststance",
+         "includedReviews":{"state":"available","repository":"fake/oss","limit":3,"remaining":3,"rollingWindowMs":3600000},
+         "billingPeriod":{"state":"available","usageBillingStatus":"active","user":"fake","reviewsCount":12,"spendCents":0}}
+        """.utf8)
+        let session = CodeRabbitCLISession(defaults: isolatedDefaults(), cli: BarrierCLIRunner(dirs: [dir1, dir2], replies: [dir1: orgOut, dir2: ossOut]))
+
+        // Act: would deadlock if queries were sequential.
+        let outcome = await session.connect(now: now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .connected)
+        let labels = outcome.snapshot.cards.first?.lines.compactMap { line -> String? in
+            if case .meter(let label, _, _, _, _, _) = line { return label }
+            return nil
+        }
+        XCTAssertEqual(labels, ["Included (laststance/web)", "Included (fake/oss)"])
     }
 }
 

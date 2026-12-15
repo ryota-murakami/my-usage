@@ -24,6 +24,8 @@ extension SpendSeriesColor {
 struct SpendBarLineChartView: View {
     let chart: SpendChart
     var dimmed: Bool = false
+    /// Incremented on every popover visit so stale hover selections always reset to the peak spend day.
+    var visitID: Int = 0
 
     @State private var selectedDate: String?
     @State private var lastHoverLocation = NSEvent.mouseLocation
@@ -77,6 +79,27 @@ struct SpendBarLineChartView: View {
             }
         }
         .accessibilityElement(children: .contain)
+        .onAppear {
+            selectedDate = nil
+            lastHoverLocation = NSEvent.mouseLocation
+        }
+        .onChange(of: visitID) {
+            selectedDate = nil
+            lastHoverLocation = NSEvent.mouseLocation
+        }
+        .onDisappear {
+            selectedDate = nil
+            lastHoverLocation = NSEvent.mouseLocation
+        }
+    }
+
+    /// Resolves neutral system gray for the folded tail bucket (`Other`) so it never collides with primary series colors.
+    private func displayColor(for segment: SpendSegment) -> Color {
+        segment.isTail == true ? Color(nsColor: .systemGray) : segment.color.color
+    }
+
+    private func displayColor(for item: SpendLegendItem) -> Color {
+        item.seriesID == "tail:__other__" ? Color(nsColor: .systemGray) : item.color.color
     }
 
     /// Bar + trend line plot with auto-scaled dollar Y-axis ticks and keyboard/hover day selection.
@@ -89,7 +112,7 @@ struct SpendBarLineChartView: View {
         let lineTint = chart.lineColor.color
 
         return GeometryReader { geometry in
-            let left: CGFloat = 34
+            let left: CGFloat = 38
             let topInset: CGFloat = 4
             let plotHeight = max(1, geometry.size.height - 16 - topInset)
             let plotWidth = max(1, geometry.size.width - left)
@@ -103,6 +126,8 @@ struct SpendBarLineChartView: View {
                     Text(verbatim: SpendChart.axisLabel(tick, currency: chart.currency))
                         .font(.system(size: 9))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize()
                         .foregroundStyle(.secondary)
                         .frame(width: left - 5, alignment: .trailing)
                         .position(x: (left - 5) / 2, y: y)
@@ -177,6 +202,24 @@ struct SpendBarLineChartView: View {
                             .accessibilityHidden(true)
                     }
                 }
+                // Plot-level hover prevents per-column `.ended` exits from undoing a visit reset.
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                let screenPoint = NSEvent.mouseLocation
+                switch phase {
+                case .active(let point):
+                    // Preserve the peak-spend default if the popover opens under a stationary pointer.
+                    guard screenPoint != lastHoverLocation else { return }
+                    lastHoverLocation = screenPoint
+                    guard point.x >= left, column > 0 else { return }
+                    let index = Int(floor((point.x - left) / column))
+                    if buckets.indices.contains(index) {
+                        selectedDate = buckets[index].date
+                    }
+                case .ended:
+                    lastHoverLocation = screenPoint
+                }
             }
             .focusable().focused($graphFocused)
             .accessibilityElement(children: .contain)
@@ -219,7 +262,7 @@ struct SpendBarLineChartView: View {
                             let share = barTotal > 0 ? segment.amount / barTotal : 0
                             // Allocate strictly proportional heights so stacked slices never exceed `totalHeight`.
                             Rectangle()
-                                .fill(segment.color.color.opacity(selected ? 0.95 : 0.72))
+                                .fill(displayColor(for: segment).opacity(selected ? 0.95 : 0.72))
                                 .frame(height: totalHeight * CGFloat(share))
                         }
                     }
@@ -243,13 +286,6 @@ struct SpendBarLineChartView: View {
         }
         .frame(width: width)
         .contentShape(Rectangle())
-        .onContinuousHover { phase in
-            let location = NSEvent.mouseLocation
-            // Preserve the peak-spend default if the popover opens under a stationary pointer.
-            guard case .active = phase, location != lastHoverLocation else { return }
-            lastHoverLocation = location
-            selectedDate = day.date
-        }
         .onTapGesture { selectedDate = day.date; graphFocused = true }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(dateName(day.date, includeYear: true)), \(SpendChart.formatMoney(day.total, currency: chart.currency))")
@@ -258,29 +294,38 @@ struct SpendBarLineChartView: View {
     }
 
     private var legendRow: some View {
-        // Keep each swatch, vendor name, and total tightly grouped so amounts never drift toward the next column.
-        LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 120), spacing: 12, alignment: .leading)],
-            alignment: .leading,
-            spacing: 4
-        ) {
+        // Flow items at natural width so multi-word Vercel Pro names fit without rigid half-width truncation.
+        SpendLegendFlowLayout(horizontalSpacing: 12, verticalSpacing: 4) {
             ForEach(chart.legend) { item in
+                let money = SpendChart.formatMoney(item.total, currency: chart.currency)
                 HStack(spacing: 4) {
                     Circle()
-                        .fill(item.color.color)
+                        .fill(displayColor(for: item))
                         .frame(width: 6.5, height: 6.5)
                     Text(item.label)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    Text(SpendChart.formatMoney(item.total, currency: chart.currency))
+                    Text(money)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .fixedSize()
-                    Spacer(minLength: 0)
                 }
                 .font(.system(size: 10))
+                .help("\(item.label) · \(money)")
                 .accessibilityElement(children: .combine)
             }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Orders a day's spend breakdown by absolute magnitude descending while keeping the folded tail bucket last.
+    static func orderedReadoutSegments(for day: SpendDay) -> [SpendSegment] {
+        day.segments.sorted { lhs, rhs in
+            let lhsTail = lhs.isTail == true
+            let rhsTail = rhs.isTail == true
+            if lhsTail != rhsTail { return !lhsTail }
+            if abs(lhs.amount) != abs(rhs.amount) { return abs(lhs.amount) > abs(rhs.amount) }
+            return lhs.label < rhs.label
         }
     }
 
@@ -288,13 +333,14 @@ struct SpendBarLineChartView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text("\(dateName(day.date)) · \(SpendChart.formatMoney(day.total, currency: chart.currency))")
                 .fontWeight(.semibold)
-            if !day.segments.isEmpty {
-                let parts = day.segments.prefix(3).map {
+            let ordered = Self.orderedReadoutSegments(for: day)
+            if !ordered.isEmpty {
+                let parts = ordered.map {
                     "\($0.label) \(SpendChart.formatMoney($0.amount, currency: chart.currency))"
                 }
                 Text(parts.joined(separator: " · "))
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .font(.system(size: 10.5))
@@ -329,5 +375,60 @@ struct SpendBarLineChartView: View {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .gmt
         return "\(calendar.component(.day, from: date))"
+    }
+}
+
+/// Natural-width horizontal wrapping layout for spend chart legend items.
+private struct SpendLegendFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 12
+    var verticalSpacing: CGFloat = 4
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        let sizes = subviews.map { $0.sizeThatFits(ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)) }
+        var rowWidth: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+        var totalHeight: CGFloat = 0
+
+        for size in sizes {
+            let itemWidth = min(size.width, maxWidth)
+            if rowWidth > 0, rowWidth + horizontalSpacing + itemWidth > maxWidth {
+                totalWidth = max(totalWidth, rowWidth)
+                totalHeight += rowHeight + verticalSpacing
+                rowWidth = itemWidth
+                rowHeight = size.height
+            } else {
+                rowWidth = rowWidth > 0 ? rowWidth + horizontalSpacing + itemWidth : itemWidth
+                rowHeight = max(rowHeight, size.height)
+            }
+        }
+        totalWidth = max(totalWidth, rowWidth)
+        totalHeight += rowHeight
+        return CGSize(width: proposal.width ?? totalWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            let itemWidth = min(size.width, maxWidth)
+            if x > bounds.minX, x + itemWidth > bounds.maxX + 0.5 {
+                x = bounds.minX
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: x, y: y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: itemWidth, height: size.height)
+            )
+            x += itemWidth + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }

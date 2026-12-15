@@ -331,6 +331,11 @@ actor AntigravityQuota: QuotaSource {
         saveRetiredProfiles(remaining, to: defaults)
     }
 
+    /// Runs startup recovery on the actor so directory pruning and preference writes serialize with sign-in and disconnect.
+    func recoverInterruptedSignIns() {
+        Self.recoverInterruptedSignIns(defaults: defaults, cli: cli)
+    }
+
     func snapshot() async -> ProviderSnapshot { current() }
 
     /// Non-interactive fallback: immediately returns the current snapshot without touching disk or launching `agy`.

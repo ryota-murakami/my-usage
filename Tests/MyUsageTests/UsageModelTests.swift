@@ -2089,4 +2089,59 @@ private final class DiagnosticLog {
         XCTAssertEqual(model.action, .openCodeRabbit)
         XCTAssertTrue(model.offersChromeDataSettings)
     }
+
+    // Value: protects=waking after a backward system clock jump triggers a catch-up read instead of suppressing wake
+    //   reads until the old timestamp is passed; fails_when=elapsed < 0 skips didWake; why_new=backward clock guard;
+    //   seam=TestClock; no_claim=NSWorkspace.didWakeNotification
+    func testWakingAfterABackwardClockStepTriggersACatchUpRead() async throws {
+        // Arrange
+        let clock = TestClock(Date(timeIntervalSince1970: 20_000))
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), clock: clock)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act: system clock jumps back 2 hours before wake.
+        clock.now = Date(timeIntervalSince1970: 20_000 - 2 * 3_600)
+        let wake = model.didWake()
+        try await waitUntil { session.pendingCount == 1 }
+
+        // Assert
+        XCTAssertNotNil(wake)
+        XCTAssertEqual(session.triggers, [.refresh, .scheduled])
+        session.complete(ready(10))
+        await wake?.value
+    }
+
+    // Value: protects=Disconnect cancels any scheduled 60s lagRetry task and clears recordDateLagged so a reconnect
+    //   starts clean instead of inheriting stale lag state; fails_when=lagRetry fires after Disconnect or a single
+    //   current_record_date immediately shows formatChanged after reconnect; why_new=disconnect cleanup fix;
+    //   seam=ControlledPause; no_claim=real Keychain
+    func testDisconnectCancelsPendingLagRetryAndResetsRecordDateLaggedState() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let pause = ControlledPause()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), pause: pause)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.formatChanged(rule: UsageState.recordDateRule))
+        await first.value
+        try await waitUntil { pause.pendingCount == 1 }
+
+        // Act: disconnect while lagRetry is sleeping; disconnect cancels the pending pause cleanly.
+        await model.disconnect().value
+        try await waitUntil { pause.pendingCount == 0 }
+        try await settle()
+        let reEnroll = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.formatChanged(rule: UsageState.recordDateRule),
+                         status: SessionStatus(enrolled: true, owner: "github:1001", signedInUntil: nil))
+        await reEnroll.value
+
+        // Assert: first current_record_date after reconnect is treated as unavailable (not immediate formatChanged).
+        XCTAssertEqual(model.state, .unavailable(status: UsageState.recordDateRule))
+        XCTAssertEqual(session.triggers, [.refresh, .signIn])
+    }
 }

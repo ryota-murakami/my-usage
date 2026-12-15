@@ -157,9 +157,16 @@ MyUsage reads CodeRabbit, CodeRabbit CLI, Claude Console, Muse, and Vercel when 
 
 - **Refill rate** shows CodeRabbit's reported hourly rate. The bar shows progress through the current rate band, for example "45 out of 50 reviews used". In the highest band there is no threshold, so the card reads "84 reviews used in the past 7 days" and shows "Highest band · no threshold" in place of the bar. After a week without reviews it looks back 30 days for your organization's `0-*` base band (defaulting to `10 reviews/hour`, `0 out of 50 reviews used`) and notes "No review activity in the last 7 days" beneath the bar. When the chart counts reviews but CodeRabbit names no band, it reads "Refill rate unavailable" instead.
 - **Daily activity** opens on the day with the most events across all three outcomes. The latest date wins a tie. Hover or click a bar, or focus the chart and use the arrow keys, to inspect another day. Open the date range to read its exact endpoints and time zone. Every calendar day across the declared window that CodeRabbit's history leaves out (including leading, interior, and trailing zero-review days) is drawn as a day with 0 reviews.
-- The title **Daily activity** folds the chart away, so that all three sections fit on a smaller screen, and unfolds it again. MyUsage remembers the choice.
+- The title **Daily activity** folds the chart away, so that all sections fit on a smaller screen, and unfolds it again. MyUsage remembers the choice.
 - A reading older than the last read is dimmed and labelled "Last saved reading", or "Last reading from this session" when it could not be saved. A reading restored at launch looks the same until the first read of the run verifies it. The chart's labels and its date range keep full strength.
-- **Open Personal Usage ↗** opens the official page in Google Chrome. **Open Claude Console ↗** and **Open Muse ↗** do the same for the other two sections once they hold a sign-in. **Show Links to Each Service** in the **…** menu hides or shows all three.
+- **Open Personal Usage ↗** opens the official page in Google Chrome. **Open Claude Console ↗** and **Open Muse ↗** open their pages in Google Chrome, while **Open Vercel Usage ↗** and **Install CodeRabbit CLI ↗** / **Install Antigravity CLI ↗** open in your default browser. **Show Links to Each Service** in the **…** menu hides or shows section links.
+
+### The CodeRabbit CLI section
+
+- Shows one card for your `coderabbit` CLI session, independent of GitHub PR CodeRabbit Personal Usage.
+- **Included (`<owner>/<repo>`)** rows show each discovered repository's rolling hourly review allowance and reset countdown (or `1h window` while full and unused).
+- **Period spend**, **Spending cap** (shown as a gauge when user-scoped and active), **Period reviews**, and a live **Period resets** countdown summarize your billing-period CLI usage, followed by any available prepaid or legacy CLI credits.
+- **Disconnect CodeRabbit CLI** in the **…** menu clears the connection and saved card without touching `~/.coderabbit/auth.json`.
 
 ### The Claude Console section
 
@@ -209,10 +216,10 @@ Every read writes one line per account to the unified log. Read the last ten min
 
 The full path matters in zsh, where `log` alone is a command of the shell itself.
 
-A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.12.3`.
+A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.12.4`.
 
 - `provider` is `coderabbit`, `coderabbit_cli`, `claude_console`, `muse`, `antigravity` or `vercel`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
-- `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove`, `waiting` and `renew`. `sign_in` is a press of one of the three buttons. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`. `renew` is a look for the new sign-in of **Renew Sign-In…**; a look that finds no session in Chrome ending later than the stored one writes no line, and neither does one that cannot read Chrome, unless that needs your permission.
+- `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove`, `waiting` and `renew`. `sign_in` is a press of a section's connect or add-account button. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`. `renew` is a look for the new sign-in of **Renew Sign-In…**; a look that finds no session in Chrome ending later than the stored one writes no line, and neither does one that cannot read Chrome, unless that needs your permission.
 - `outcome` is one of the log codes below. The Console and Muse write `ready`, `no_sign_in`, `sign_in_expired`, `permission_needed`, `chrome_data_blocked`, `format_changed`, `unavailable`, `offline` and `unexpected`.
 
 A reply of CodeRabbit that is more than a plain answer writes a line of its own, such as `provider=coderabbit reply=session.getUser status=401 code=UNAUTHORIZED cookie=kept`. It tells which request ended a sign-in, and whether CodeRabbit had just sent a new cookie (`renewed`, `renewed_without_end` or `cleared`) or new tokens (`rotated=true`). `message` is there only when the error's message is a code itself. The line holds codes and numbers only.

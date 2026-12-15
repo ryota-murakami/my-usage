@@ -81,6 +81,7 @@ final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
     private var isolatedAnswers: [URL: Result<[SiteCookieSession], ChromeStoreError>] = [:]
     private var isolatedStamps: [URL: String] = [:]
     private var isolatedCalls: [(URL, Bool)] = []
+    private var partialFailure = false
 
     init(_ sessions: [SiteCookieSession] = [], supportsIsolatedSignIn: Bool = false) {
         answer = .success(sessions)
@@ -101,6 +102,7 @@ final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
     func enableIsolatedSignIn(_ enabled: Bool = true) { lock.withLock { isolatedEnabled = enabled } }
     func hold(_ sessions: [SiteCookieSession]) { lock.withLock { answer = .success(sessions) } }
     func fail(_ error: ChromeStoreError) { lock.withLock { answer = .failure(error) } }
+    func setPartialFailure(_ failed: Bool) { lock.withLock { partialFailure = failed } }
     func holdIsolated(_ sessions: [SiteCookieSession], in directory: URL) {
         lock.withLock { isolatedAnswers[directory.standardizedFileURL] = .success(sessions) }
     }
@@ -118,6 +120,15 @@ final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
             return self.answer
         }
         return try answer.get()
+    }
+
+    func sessionsWithStatus(host: String, required: String?, only: Set<String>?,
+                            interactive: Bool, now: Date) throws -> SiteCookieScan {
+        let (answer, partial) = lock.withLock { () -> (Result<[SiteCookieSession], ChromeStoreError>, Bool) in
+            calls.append(interactive)
+            return (self.answer, self.partialFailure)
+        }
+        return SiteCookieScan(sessions: try answer.get(), hadPartialFailure: partial)
     }
 
     func sessions(in directory: URL, host: String, required: String?, only: Set<String>?,
@@ -204,6 +215,8 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
     private var stored: ProviderSnapshot
     private var refreshWaiters: [CheckedContinuation<ProviderOutcome, Never>] = []
     private var connectWaiters: [CheckedContinuation<ProviderOutcome, Never>] = []
+    private var snapshotWaiters: [CheckedContinuation<ProviderSnapshot, Never>] = []
+    private var holdNextSnapshot = false
     private var interactivePrompts: [@Sendable (URL) async -> Void] = []
     private var interactiveCodes: [String] = []
     private var submittedTokens: [String] = []
@@ -250,11 +263,30 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
     }
     var pendingRefreshes: Int { lock.withLock { refreshWaiters.count } }
     var pendingConnects: Int { lock.withLock { connectWaiters.count } }
+    var pendingSnapshots: Int { lock.withLock { snapshotWaiters.count } }
+
+    func pauseNextSnapshot() { lock.withLock { holdNextSnapshot = true } }
+
+    func finishSnapshot() {
+        let entry = lock.withLock { () -> (CheckedContinuation<ProviderSnapshot, Never>, ProviderSnapshot)? in
+            guard !snapshotWaiters.isEmpty else { return nil }
+            return (snapshotWaiters.removeFirst(), stored)
+        }
+        entry?.0.resume(returning: entry!.1)
+    }
 
     func snapshot() async -> ProviderSnapshot {
-        lock.withLock {
+        let immediate: ProviderSnapshot? = lock.withLock {
             log.append("snapshot")
+            if holdNextSnapshot {
+                holdNextSnapshot = false
+                return nil
+            }
             return stored
+        }
+        if let immediate { return immediate }
+        return await withCheckedContinuation { continuation in
+            lock.withLock { snapshotWaiters.append(continuation) }
         }
     }
 

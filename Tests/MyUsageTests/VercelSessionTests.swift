@@ -487,4 +487,55 @@ final class VercelSessionTests: XCTestCase {
         XCTAssertEqual(model.cards.map(\.id), ["vercel:pro"])
         XCTAssertEqual(source.receivedTokens, ["fake-invalid-token", "fake-valid-token"])
     }
+
+    // Value: protects=Vercel billing refresh runs /v1/billing/charges and /v1/credits concurrently and skips
+    //   /v1/integrations/configurations whenever Marketplace already has spend; fails_when=sequential waterfall returns
+    //   or unnecessary integrations call runs on every refresh; why_new=Vercel latency optimization; seam=HTTPTransport;
+    //   no_claim=live Vercel API latency
+    func testRefreshRunsChargesAndAICreditsConcurrentlyAndSkipsIntegrationsWhenMarketplaceHasSpend() async {
+        // Arrange: barrier proves /v1/billing/charges and /v1/credits are both in flight simultaneously.
+        actor OverlapBarrier {
+            private var arrived: Set<String> = []
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+            func arrive(_ path: String) async {
+                arrived.insert(path)
+                if arrived.count >= 2 {
+                    let release = waiters
+                    waiters.removeAll()
+                    release.forEach { $0.resume() }
+                    return
+                }
+                await withCheckedContinuation { continuation in waiters.append(continuation) }
+            }
+        }
+        let barrier = OverlapBarrier()
+        let teamBody = teamJSON
+        let chargesWithMarketplace = Data("""
+        {"BilledCost": 2.50, "EffectiveCost": 2.50, "ChargeCategory": "Usage", "ServiceProviderName": "Neon", "PublisherName": "Neon", "ServiceCategory": "Databases", "ServiceName": "Neon Compute", "ChargePeriodStart": "2026-12-01T16:00:00Z", "BillingCurrency": "USD"}
+        """.utf8)
+        let creditsBody = Data(#"{"balance": "4.20", "total_used": "0.80"}"#.utf8)
+        let base = ScriptedSiteTransport { request in
+            switch request.url?.path {
+            case "/v2/teams", "/v2/teams/team_laststance_fake": return HTTPReply(status: 200, body: teamBody)
+            case "/v1/billing/charges": return HTTPReply(status: 200, body: chargesWithMarketplace)
+            case "/v1/credits": return HTTPReply(status: 200, body: creditsBody)
+            default: return HTTPReply(status: 200, body: Data("[]".utf8))
+            }
+        }
+        let hooked = HookedSiteTransport(base)
+        hooked.beforeAnswering { request in
+            guard let path = request.url?.path, path == "/v1/billing/charges" || path == "/v1/credits" else { return }
+            await barrier.arrive(path)
+        }
+        let (session, _, _) = makeSession(transport: hooked)
+
+        // Act: if charges and credits were sequential, arriving at the 2-party barrier would deadlock.
+        let outcome = await session.connect(token: "fake-concurrent-token", now: moment)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .connected)
+        XCTAssertTrue(base.paths.contains("/v1/billing/charges"))
+        XCTAssertTrue(base.paths.contains("/v1/credits"))
+        XCTAssertFalse(base.paths.contains("/v1/integrations/configurations"))
+    }
 }

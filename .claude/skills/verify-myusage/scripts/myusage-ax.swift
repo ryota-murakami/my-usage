@@ -238,8 +238,10 @@ case "texts":
 
 case "press":
     guard let name = argument else { fail("press needs a name", 64) }
-    // Sign In to … and Open … open a page in the owner's Chrome.
-    if name.hasPrefix("Sign In to") || name.hasPrefix("Open ") { fail("\"\(name)\" opens the owner's Chrome: never press it", 14) }
+    // Sign In to …, Open …, and Install … open a page in the owner's browser.
+    if name.hasPrefix("Sign In to") || name.hasPrefix("Open ") || name.hasPrefix("Install ") {
+        fail("\"\(name)\" opens the owner's browser: never press it", 14)
+    }
     let root = popoverRoot()
     var target: AXUIElement?
     walk(root) { element, _ in

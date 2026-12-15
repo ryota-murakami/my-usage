@@ -28,14 +28,86 @@ protocol CodeRabbitCLIRunner: Sendable {
 }
 
 /// Thread-safe registry of active `coderabbit` child processes so app termination stops every subprocess cleanly.
+///
+/// Tracks teardown state per process with a `DispatchGroup` so blocking `waitid` never holds the registry lock,
+/// concurrent `stopAll()` and `defer` callers claim teardown once without racing on the same PID, and launches
+/// attempted while `stopAll()` is draining are rejected.
 private final class CodeRabbitCLIProcessRegistry: @unchecked Sendable {
-    private let lock = NSLock()
-    private var processes: [ObjectIdentifier: Process] = [:]
+    private struct Entry {
+        let process: Process
+        let stopped = DispatchGroup()
+        var stopping = false
+    }
 
-    func withLock<T>(_ body: (inout [ObjectIdentifier: Process]) throws -> T) rethrows -> T {
+    private let lock = NSLock()
+    private var entries: [ObjectIdentifier: Entry] = [:]
+    private var shutdownCount = 0
+
+    func start(_ process: Process) throws -> ObjectIdentifier {
         lock.lock()
         defer { lock.unlock() }
-        return try body(&processes)
+        if shutdownCount > 0 { throw CodeRabbitCLIError.cancelled }
+        do { try process.run() } catch { throw CodeRabbitCLIError.cliMissing }
+        let key = ObjectIdentifier(process)
+        entries[key] = Entry(process: process)
+        return key
+    }
+
+    func finish(_ key: ObjectIdentifier, stop: (Process) -> Void) {
+        let claimed: (process: Process?, group: DispatchGroup?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard var entry = entries[key] else { return (nil, nil) }
+            if entry.stopping { return (nil, entry.stopped) }
+            entry.stopping = true
+            entry.stopped.enter()
+            entries[key] = entry
+            return (entry.process, entry.stopped)
+        }()
+        guard let group = claimed.group else { return }
+        if let process = claimed.process {
+            stop(process)
+            lock.lock()
+            entries[key] = nil
+            lock.unlock()
+            group.leave()
+        } else {
+            group.wait()
+        }
+    }
+
+    func stopAll(stop: (Process) -> Void) {
+        var claimed: [(key: ObjectIdentifier, process: Process, group: DispatchGroup)] = []
+        var inFlight: [DispatchGroup] = []
+        lock.lock()
+        shutdownCount += 1
+        for (key, var entry) in entries {
+            if entry.stopping {
+                inFlight.append(entry.stopped)
+            } else {
+                entry.stopping = true
+                entry.stopped.enter()
+                entries[key] = entry
+                claimed.append((key, entry.process, entry.stopped))
+            }
+        }
+        lock.unlock()
+        defer {
+            lock.lock()
+            shutdownCount -= 1
+            lock.unlock()
+        }
+
+        for (key, process, group) in claimed {
+            stop(process)
+            lock.lock()
+            entries[key] = nil
+            lock.unlock()
+            group.leave()
+        }
+        for group in inFlight {
+            group.wait()
+        }
     }
 }
 
@@ -95,10 +167,7 @@ struct CodeRabbitCLI: CodeRabbitCLIRunner {
 
     /// Terminates every running `coderabbit` subprocess spawned by MyUsage. Called on normal app quit.
     static func stopAll() {
-        registry.withLock { running in
-            for process in running.values { stop(process) }
-            running.removeAll()
-        }
+        registry.stopAll(stop: stop)
     }
 
     func checkouts() -> [URL] {
@@ -251,17 +320,8 @@ struct CodeRabbitCLI: CodeRabbitCLIRunner {
             guard fcntl(handle.fileDescriptor, F_SETFL, O_NONBLOCK) == 0 else { throw CodeRabbitCLIError.failed }
         }
 
-        let key = ObjectIdentifier(process)
-        try Self.registry.withLock { running in
-            do { try process.run() } catch { throw CodeRabbitCLIError.cliMissing }
-            running[key] = process
-        }
-        defer {
-            Self.registry.withLock { running in
-                Self.stop(process)
-                running[key] = nil
-            }
-        }
+        let key = try Self.registry.start(process)
+        defer { Self.registry.finish(key, stop: Self.stop) }
 
         let deadline = ContinuousClock.now + usageTimeout
         var stdout = Data(), stderr = Data()
@@ -644,7 +704,7 @@ enum CodeRabbitCLIUsage {
                 }
                 lines.append(.amount(label: "Period reviews", value: "\(billing.reviewsCount)"))
                 if let resetsAt = billing.resetsAt {
-                    lines.append(.amount(label: "Period resets", value: Quota.countdown(to: resetsAt, now: now)))
+                    lines.append(.amount(label: "Period resets", value: Quota.countdown(to: resetsAt, now: now), ends: resetsAt))
                 }
             }
         }
@@ -770,15 +830,16 @@ actor CodeRabbitCLISession: QuotaSource {
     private func queryCLI(now: Date) async -> QueryResult {
         let directories = cli.checkouts()
         let firstDirectory = directories.first
-        let primaryAttempt = await runSingleQuery(in: firstDirectory, defaultTimestamp: now)
-        switch primaryAttempt {
+        let secondDirectory = directories.count >= 2 ? directories[1] : nil
+        // Run primary and secondary distinct-owner checkout queries concurrently so two repos don't double latency.
+        async let primaryAttempt = runSingleQuery(in: firstDirectory, defaultTimestamp: now)
+        async let secondaryAttempt = runOptionalSecondaryQuery(in: secondDirectory, defaultTimestamp: now)
+        switch await primaryAttempt {
         case .cancelled:
             return .cancelled
         case .reading(var reading):
-            if directories.count >= 2 {
-                guard await mergeSecondaryIncluded(from: directories[1], defaultTimestamp: now, into: &reading) else {
-                    return .cancelled
-                }
+            if let secondary = await secondaryAttempt {
+                guard mergeSecondary(secondary, into: &reading) else { return .cancelled }
             }
             return .card(CodeRabbitCLIUsage.card(from: reading, now: clock?() ?? now))
         case .problem(let primaryProblem):
@@ -796,18 +857,19 @@ actor CodeRabbitCLISession: QuotaSource {
             case .cancelled:
                 return .cancelled
             case .reading(var fallbackReading):
-                if directories.count >= 2 {
-                    guard await mergeSecondaryIncluded(
-                        from: directories[1], defaultTimestamp: now, into: &fallbackReading
-                    ) else {
-                        return .cancelled
-                    }
+                if let secondary = await secondaryAttempt {
+                    guard mergeSecondary(secondary, into: &fallbackReading) else { return .cancelled }
                 }
                 return .card(CodeRabbitCLIUsage.card(from: fallbackReading, now: clock?() ?? now))
             case .problem(let fallbackProblem):
                 return .problem(fallbackProblem)
             }
         }
+    }
+
+    private func runOptionalSecondaryQuery(in directory: URL?, defaultTimestamp: Date) async -> SingleQueryOutcome? {
+        guard let directory else { return nil }
+        return await runSingleQuery(in: directory, defaultTimestamp: defaultTimestamp)
     }
 
     private enum SingleQueryOutcome {
@@ -854,25 +916,25 @@ actor CodeRabbitCLISession: QuotaSource {
         }
     }
 
-    /// Best-effort second query when another distinct-owner git checkout exists so both organization and
-    /// personal/OSS repository CLI allowances appear side by side; returns `false` only when cancelled.
-    private func mergeSecondaryIncluded(
-        from directory: URL, defaultTimestamp: Date, into reading: inout CodeRabbitCLIUsage.Reading
-    ) async -> Bool {
+    /// Merges best-effort second-checkout `includedReviews` windows into `reading`; returns `false` only when cancelled.
+    private func mergeSecondary(
+        _ outcome: SingleQueryOutcome, into reading: inout CodeRabbitCLIUsage.Reading
+    ) -> Bool {
         if Task.isCancelled { return false }
-        if let secondaryData = try? await cli.usage(in: directory),
-           !Task.isCancelled,
-           case .reading(let secondReading) = CodeRabbitCLIUsage.parse(secondaryData) {
-            let stampedAt = clock?() ?? defaultTimestamp
+        switch outcome {
+        case .cancelled:
+            return false
+        case .problem:
+            return true
+        case .reading(let secondReading):
             let seenRepos = Set(reading.included.compactMap { $0.repository?.lowercased() })
-            for var extra in secondReading.included {
+            for extra in secondReading.included {
                 if let repo = extra.repository?.lowercased(), seenRepos.contains(repo) { continue }
                 if extra.repository == nil, !reading.included.isEmpty { continue }
-                extra.capturedAt = stampedAt
                 reading.included.append(extra)
             }
+            return true
         }
-        return !Task.isCancelled
     }
 
     private func loadReading() -> StoredReading {

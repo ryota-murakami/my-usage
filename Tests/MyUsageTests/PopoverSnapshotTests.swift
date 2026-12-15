@@ -607,8 +607,66 @@ import XCTest
         try snapshot(quiet, hub: cliInviteHub, named: "61-coderabbit-cli-invitation-dark", in: folder,
                      dark: true, theme: .liquidGlass)
 
+        // v1.12.4 visual fixes: 4+ service Vercel Pro chart (full legend flow, distinct neutral-gray Other,
+        // currency allowance companion %) and CodeRabbit CLI .signInEnded responsive stacked action row.
+        let proFourStart = Date(timeIntervalSince1970: 1_795_593_600)
+        let proFourEnd = Date(timeIntervalSince1970: 1_798_185_600)
+        let proFourTeam = VercelUsage.TeamInfo(
+            id: "team_laststance_fake", slug: "laststance", name: "Laststance", plan: "pro",
+            periodStart: proFourStart, periodEnd: proFourEnd, includedCreditUSD: 20.0
+        )
+        let proD1 = Date(timeIntervalSince1970: 1_795_680_000)
+        let proD2 = Date(timeIntervalSince1970: 1_795_766_400)
+        let proD3 = Date(timeIntervalSince1970: 1_795_852_800)
+        let proFourCharges: [VercelUsage.FocusCharge] = [
+            .init(billedCost: 0, effectiveCost: 4.80, chargeCategory: "Usage", serviceProviderName: "Vercel",
+                  publisherName: "Vercel", serviceCategory: nil, xServiceCategory: nil,
+                  serviceName: "Fluid Active CPU", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: proD2, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 3.20, chargeCategory: "Usage", serviceProviderName: "Vercel",
+                  publisherName: "Vercel", serviceCategory: nil, xServiceCategory: nil,
+                  serviceName: "Fast Data Transfer", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: proD2, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 2.40, chargeCategory: "Usage", serviceProviderName: "Vercel",
+                  publisherName: "Vercel", serviceCategory: nil, xServiceCategory: nil,
+                  serviceName: "Deployment Storage", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: proD2, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 1.90, chargeCategory: "Usage", serviceProviderName: "Vercel",
+                  publisherName: "Vercel", serviceCategory: nil, xServiceCategory: nil,
+                  serviceName: "Edge Requests", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: proD2, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 1.10, chargeCategory: "Usage", serviceProviderName: "Vercel",
+                  publisherName: "Vercel", serviceCategory: nil, xServiceCategory: nil,
+                  serviceName: "Fluid Active CPU", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: proD1, billingCurrency: "USD"),
+            .init(billedCost: 0, effectiveCost: 0.90, chargeCategory: "Usage", serviceProviderName: "Vercel",
+                  publisherName: "Vercel", serviceCategory: nil, xServiceCategory: nil,
+                  serviceName: "Fast Data Transfer", skuID: nil, chargeDescription: nil,
+                  chargePeriodStart: proD3, billingCurrency: "USD")
+        ]
+        let proFourSummary = VercelUsage.summarize(proFourCharges, periodStart: proFourStart, periodEnd: proFourEnd, now: moment)
+        let proFourCards = VercelUsage.cards(team: proFourTeam, summary: proFourSummary,
+                                             aiCredits: VercelUsage.AIGatewayCredits(balance: 4.30, totalUsed: 0.70),
+                                             installedIntegrations: ["Neon", "Upstash"], now: moment)
+        let proFourHub = ProviderHub(models: [
+            await makeProvider(VercelUsage.text, ControlledSource(ProviderSnapshot(cards: proFourCards, problems: [:], connected: true)))
+        ])
+        proFourHub.visibleHeight = nil
+        try snapshot(ready, hub: proFourHub, named: "62-vercel-pro-four-series-used-dark", in: folder,
+                     dark: true, theme: .liquidGlass, gaugeMode: .used)
+        try snapshot(ready, hub: proFourHub, named: "63-vercel-pro-four-series-remaining-light", in: folder,
+                     theme: .liquidGlass, gaugeMode: .remaining)
+
+        let cliExpiredSource = ControlledSource(ProviderSnapshot(cards: [cliCard], problems: ["coderabbit_cli": .signInEnded], connected: true))
+        let cliExpiredHub = ProviderHub(models: [await makeProvider(CodeRabbitCLIUsage.text, cliExpiredSource)])
+        cliExpiredHub.visibleHeight = nil
+        try snapshot(quiet, hub: cliExpiredHub, named: "64-coderabbit-cli-signin-ended-liquid-glass-dark", in: folder,
+                     dark: true, theme: .liquidGlass)
+        try snapshot(quiet, hub: cliExpiredHub, named: "65-coderabbit-cli-signin-ended-classic-light", in: folder,
+                     theme: .classic)
+
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 61)
+        XCTAssertEqual(written.count, 65)
     }
 }

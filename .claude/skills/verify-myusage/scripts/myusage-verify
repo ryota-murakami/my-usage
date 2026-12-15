@@ -127,7 +127,7 @@ set_dev_state_aside() {
   mkdir -p "$keep"
   if defaults read "$DOMAIN" >/dev/null 2>&1; then
     defaults export "$DOMAIN" "$keep/dev-defaults.plist"
-    defaults delete "$DOMAIN"
+    defaults delete "$DOMAIN" >/dev/null 2>&1 || true
   fi
   local folder
   for folder in "io.laststance.MyUsage.dev" "MyUsage.dev"; do
@@ -322,21 +322,47 @@ installed() {
   esac
   case "$sub" in
     doctor)
-      "$AX" 0 trusted >/dev/null 2>&1 && say "✔ the terminal may use Accessibility" || say "✘ the terminal may not use Accessibility"
-      if [[ -n "$pid" ]]; then say "✔ the installed app runs, pid $pid"; else say "✘ the installed app is not running"; fi
-      say "  version $(defaults read "$INSTALLED_APP/Contents/Info.plist" CFBundleShortVersionString) ($(defaults read "$INSTALLED_APP/Contents/Info.plist" CFBundleVersion))"
-      say "  signature: $(codesign -dvv "$INSTALLED_APP" 2>&1 | sed -n 's/^Authority=\(Developer ID Application.*\)/\1/p' | head -1)"
-      local artifact
-      artifact="$(installed_artifact)"
-      # The Receipt names the build panda put there; another version in the bundle means something else replaced it.
-      if [[ -z "$artifact" ]]; then
-        say "✘ Pandabrew has no Receipt for it: install it with panda install myusage --force"
-      elif [[ "${artifact%%_*}" != "$(defaults read "$INSTALLED_APP/Contents/Info.plist" CFBundleShortVersionString)" ]]; then
-        say "✘ Pandabrew installed myusage $artifact, but the app in /Applications is another version"
+      local failed=0 version build_num sig artifact
+      if "$AX" 0 trusted >/dev/null 2>&1; then
+        say "✔ the terminal may use Accessibility"
       else
-        say "✔ Pandabrew installed it: myusage $artifact"
+        say "✘ the terminal may not use Accessibility"
+        failed=1
       fi
-      [[ -n "$pid" ]] && say "  popover window: $("$AX" "$pid" window)"
+      if [[ -n "$pid" ]]; then
+        say "✔ the installed app runs, pid $pid"
+      else
+        say "✘ the installed app is not running"
+        failed=1
+      fi
+      if [[ ! -d "$INSTALLED_APP" || ! -f "$INSTALLED_APP/Contents/Info.plist" ]]; then
+        say "✘ $INSTALLED_APP is missing: install it with panda install myusage --force"
+        failed=1
+      else
+        version="$(defaults read "$INSTALLED_APP/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || true)"
+        build_num="$(defaults read "$INSTALLED_APP/Contents/Info.plist" CFBundleVersion 2>/dev/null || true)"
+        say "  version ${version:-unknown} (${build_num:-unknown})"
+        sig="$(codesign -dvv "$INSTALLED_APP" 2>&1 | sed -n 's/^Authority=\(Developer ID Application.*\)/\1/p' | head -1)"
+        if [[ -n "$sig" ]]; then
+          say "✔ signature: $sig"
+        else
+          say "✘ missing Developer ID Application signature"
+          failed=1
+        fi
+        artifact="$(installed_artifact)"
+        # The Receipt names the build panda put there; another version in the bundle means something else replaced it.
+        if [[ -z "$artifact" ]]; then
+          say "✘ Pandabrew has no Receipt for it: install it with panda install myusage --force"
+          failed=1
+        elif [[ "${artifact%%_*}" != "$version" ]]; then
+          say "✘ Pandabrew installed myusage $artifact, but the app in /Applications is another version"
+          failed=1
+        else
+          say "✔ Pandabrew installed it: myusage $artifact"
+        fi
+      fi
+      [[ -n "$pid" ]] && say "  popover window: $("$AX" "$pid" window 2>/dev/null || echo unknown)"
+      return "$failed"
       ;;
     open|tree|texts|menu-list)
       [[ -n "$pid" ]] || die "the installed app is not running"

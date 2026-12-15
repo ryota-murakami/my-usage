@@ -52,16 +52,145 @@ protocol AntigravityCLIRunner: Sendable {
 
 /// Thread-safe registry of running `agy` child processes, keyed by canonical profile directory URL.
 ///
-/// Uses `NSLock` rather than macOS 15's `Synchronization.Mutex` so MyUsage stays compatible with macOS 14 and
-/// Swift 5.9 CI runners.
+/// Tracks per-process teardown with a `DispatchGroup` so blocking `waitid` runs outside the lock, entries remain
+/// visible until the child exits (preventing premature profile pruning), and launches in a directory being removed or
+/// during `stopAll()` are rejected cleanly.
 private final class AntigravityProcessRegistry: @unchecked Sendable {
-    private let lock = NSLock()
-    private var processes: [URL: [Process]] = [:]
+    private struct Entry {
+        let process: Process
+        let stopped = DispatchGroup()
+        var stopping = false
+    }
 
-    func withLock<T>(_ body: (inout [URL: [Process]]) throws -> T) rethrows -> T {
+    private let lock = NSLock()
+    private var entries: [URL: [ObjectIdentifier: Entry]] = [:]
+    private var removingDirectories: [URL: Int] = [:]
+    private var shutdownCount = 0
+
+    func start(_ process: Process, in directory: URL) throws -> ObjectIdentifier {
         lock.lock()
         defer { lock.unlock() }
-        return try body(&processes)
+        if shutdownCount > 0 || (removingDirectories[directory] ?? 0) > 0 {
+            throw AntigravityCLIError.cancelled
+        }
+        do {
+            try process.run()
+        } catch {
+            if !FileManager.default.fileExists(atPath: directory.path) {
+                throw AntigravityCLIError.signInExpired
+            }
+            throw AntigravityCLIError.cliMissing
+        }
+        let key = ObjectIdentifier(process)
+        entries[directory, default: [:]][key] = Entry(process: process)
+        return key
+    }
+
+    func finish(_ key: ObjectIdentifier, in directory: URL, stop: (Process) -> Void) {
+        let claimed: (process: Process?, group: DispatchGroup?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard var entry = entries[directory]?[key] else { return (nil, nil) }
+            if entry.stopping { return (nil, entry.stopped) }
+            entry.stopping = true
+            entry.stopped.enter()
+            entries[directory]?[key] = entry
+            return (entry.process, entry.stopped)
+        }()
+        guard let group = claimed.group else { return }
+        if let process = claimed.process {
+            stop(process)
+            removeEntry(key, from: directory)
+            group.leave()
+        } else {
+            group.wait()
+        }
+    }
+
+    func hasActiveProcesses(in directory: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !(entries[directory]?.isEmpty ?? true)
+    }
+
+    func withDirectoryRemoval<T>(_ directory: URL, stop: (Process) -> Void, body: () throws -> T) rethrows -> T {
+        var claimed: [(key: ObjectIdentifier, process: Process, group: DispatchGroup)] = []
+        var inFlight: [DispatchGroup] = []
+        lock.lock()
+        removingDirectories[directory, default: 0] += 1
+        if var bucket = entries[directory] {
+            for (key, var entry) in bucket {
+                if entry.stopping {
+                    inFlight.append(entry.stopped)
+                } else {
+                    entry.stopping = true
+                    entry.stopped.enter()
+                    bucket[key] = entry
+                    claimed.append((key, entry.process, entry.stopped))
+                }
+            }
+            entries[directory] = bucket
+        }
+        lock.unlock()
+        defer {
+            lock.lock()
+            let next = (removingDirectories[directory] ?? 1) - 1
+            removingDirectories[directory] = next > 0 ? next : nil
+            lock.unlock()
+        }
+
+        for (key, process, group) in claimed {
+            stop(process)
+            removeEntry(key, from: directory)
+            group.leave()
+        }
+        for group in inFlight {
+            group.wait()
+        }
+        return try body()
+    }
+
+    func stopAll(stop: (Process) -> Void) {
+        var claimed: [(directory: URL, key: ObjectIdentifier, process: Process, group: DispatchGroup)] = []
+        var inFlight: [DispatchGroup] = []
+        lock.lock()
+        shutdownCount += 1
+        for directory in Array(entries.keys) {
+            guard var bucket = entries[directory] else { continue }
+            for (key, var entry) in bucket {
+                if entry.stopping {
+                    inFlight.append(entry.stopped)
+                } else {
+                    entry.stopping = true
+                    entry.stopped.enter()
+                    bucket[key] = entry
+                    claimed.append((directory, key, entry.process, entry.stopped))
+                }
+            }
+            entries[directory] = bucket
+        }
+        lock.unlock()
+        defer {
+            lock.lock()
+            shutdownCount -= 1
+            lock.unlock()
+        }
+
+        for (directory, key, process, group) in claimed {
+            stop(process)
+            removeEntry(key, from: directory)
+            group.leave()
+        }
+        for group in inFlight {
+            group.wait()
+        }
+    }
+
+    private func removeEntry(_ key: ObjectIdentifier, from directory: URL) {
+        lock.lock()
+        entries[directory]?[key] = nil
+        if entries[directory]?.isEmpty == true { entries[directory] = nil }
+        lock.unlock()
     }
 }
 
@@ -163,12 +292,7 @@ struct AntigravityCLI: AntigravityCLIRunner {
 
     /// Terminates every active `agy` child process started by MyUsage. Called on normal app termination.
     static func stopAll() {
-        registry.withLock { running in
-            for list in running.values {
-                for process in list { stop(process) }
-            }
-            running.removeAll()
-        }
+        registry.stopAll(stop: stop)
     }
 
     // MARK: Profile directories
@@ -297,26 +421,25 @@ struct AntigravityCLI: AntigravityCLIRunner {
 
     func remove(profile: UUID) throws {
         let directory = home(profile)
-        // Stop active processes under the registry lock, then do disk removal outside the lock.
-        Self.registry.withLock { running in
-            for process in running.removeValue(forKey: directory) ?? [] { Self.stop(process) }
-        }
-        let fm = FileManager.default
-        // Confirm root existence via attributesOfItem (not fileExists, which returns false on EACCES).
-        do {
-            _ = try fm.attributesOfItem(atPath: root.path)
-        } catch let error where Self.isNotFoundError(error) {
-            return
-        } catch {
-            throw AntigravityCLIError.profileRemoveFailed
-        }
-        do {
-            try checkRoot()
-            try fm.removeItem(at: directory)
-        } catch let error where Self.isNotFoundError(error) {
-            return
-        } catch {
-            throw AntigravityCLIError.profileRemoveFailed
+        // Stop active processes and block concurrent launches in `directory` while deleting it outside the lock.
+        try Self.registry.withDirectoryRemoval(directory, stop: Self.stop) {
+            let fm = FileManager.default
+            // Confirm root existence via attributesOfItem (not fileExists, which returns false on EACCES).
+            do {
+                _ = try fm.attributesOfItem(atPath: root.path)
+            } catch let error where Self.isNotFoundError(error) {
+                return
+            } catch {
+                throw AntigravityCLIError.profileRemoveFailed
+            }
+            do {
+                try checkRoot()
+                try fm.removeItem(at: directory)
+            } catch let error where Self.isNotFoundError(error) {
+                return
+            } catch {
+                throw AntigravityCLIError.profileRemoveFailed
+            }
         }
     }
 
@@ -344,8 +467,7 @@ struct AntigravityCLI: AntigravityCLIRunner {
                     if (try? remove(profile: id)) == nil { remainingRetired.append(id) }
                 } else if hasPendingMarker, !Self.isPendingOwnerAlive(markerURL) {
                     // Only prune unreferenced directories explicitly marked pending whose owning process has exited.
-                    let inUseHere = Self.registry.withLock { $0[home(id)]?.isEmpty == false }
-                    if !inUseHere { try? remove(profile: id) }
+                    if !Self.registry.hasActiveProcesses(in: home(id)) { try? remove(profile: id) }
                 }
             }
             // Retry any retired IDs whose directories might still exist or need removal confirmation.
@@ -447,17 +569,8 @@ struct AntigravityCLI: AntigravityCLIRunner {
             guard fcntl(handle.fileDescriptor, F_SETFL, O_NONBLOCK) == 0 else { throw AntigravityCLIError.failed }
         }
 
-        try Self.registry.withLock { running in
-            do { try process.run() } catch { throw AntigravityCLIError.cliMissing }
-            running[directory, default: []].append(process)
-        }
-        defer {
-            Self.registry.withLock { running in
-                Self.stop(process)
-                running[directory]?.removeAll { $0 === process }
-                if running[directory]?.isEmpty == true { running[directory] = nil }
-            }
-        }
+        let key = try Self.registry.start(process, in: directory)
+        defer { Self.registry.finish(key, in: directory, stop: Self.stop) }
 
         let deadline = ContinuousClock.now + timeout
         var stdout = Data(), stderr = Data()
