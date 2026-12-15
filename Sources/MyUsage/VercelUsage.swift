@@ -653,6 +653,23 @@ enum VercelUsage {
 
     // MARK: Formatting & Chart Helpers
 
+    /// Returns `true` when the Marketplace card will display its empty-state copy and therefore needs installed vendor names.
+    static func needsInstalledMarketplaceVendors(for summary: BillingSummary) -> Bool {
+        let chart = buildSpendChart(
+            periodLabel: summary.periodLabel,
+            total: summary.marketplaceTotalCost,
+            currency: summary.currency,
+            allDays: summary.allDays,
+            dailyBySeries: summary.marketplaceDailyByVendor,
+            seriesTotals: summary.marketplaceVendorTotals,
+            palette: [.green, .teal, .orange, .indigo, .purple, .pink],
+            lineColor: .teal,
+            fixedVendorColors: true,
+            emptyMessage: "empty"
+        )
+        return chart.emptyMessage != nil
+    }
+
     private static func buildSpendChart(
         periodLabel: String,
         total: Double,
@@ -1158,12 +1175,8 @@ actor VercelSession: QuotaSource {
 
         let summary = VercelUsage.summarize(charges, periodStart: periodStart, periodEnd: periodEnd, now: now)
         // Only query installed Marketplace vendors when the Marketplace card will actually render its empty-state copy.
-        let marketplaceHasPlottedActivity = summary.marketplaceDailyByVendor.values.contains { day in
-            day.values.contains { abs($0) >= 0.0001 }
-        }
-        let needsInstalledVendors = abs(summary.marketplaceTotalCost) < 0.0001 && !marketplaceHasPlottedActivity
         let installedVendors: [String]
-        if needsInstalledVendors {
+        if VercelUsage.needsInstalledMarketplaceVendors(for: summary) {
             installedVendors = await fetchInstalledVendors(teamID: team.id, token: token, trigger: trigger, generation: started)
         } else {
             installedVendors = []
@@ -1186,7 +1199,7 @@ actor VercelSession: QuotaSource {
         }
         if reply.isBotChallenge { return AIGatewayCreditsResult(credits: nil, retryHold: nil, clearedHold: false) }
         switch reply.status {
-        case 200:
+        case 200..<300:
             return AIGatewayCreditsResult(
                 credits: try? VercelUsage.aiGatewayCredits(from: reply.body),
                 retryHold: nil,

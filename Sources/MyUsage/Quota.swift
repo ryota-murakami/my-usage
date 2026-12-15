@@ -334,19 +334,24 @@ enum Quota {
     /// falling back to `ISO8601DateFormatter`'s lenient rollover, while delegating timezone offsets and 4+ fractional
     /// digits to Foundation via `.fallback`.
     private static func parseFastUTCISO8601(_ text: String) -> FastTimestampResult {
-        let utf8 = Array(text.utf8)
+        let utf8 = text.utf8
         let count = utf8.count
         guard count >= 19 else { return .fallback }
-        guard utf8[4] == 0x2D, utf8[7] == 0x2D, utf8[10] == 0x54, utf8[13] == 0x3A, utf8[16] == 0x3A else {
+        let start = utf8.startIndex
+        func byte(at offset: Int) -> UInt8 {
+            utf8[utf8.index(start, offsetBy: offset)]
+        }
+        guard byte(at: 4) == 0x2D, byte(at: 7) == 0x2D, byte(at: 10) == 0x54,
+              byte(at: 13) == 0x3A, byte(at: 16) == 0x3A else {
             return .fallback
         }
 
-        func parseDigits(_ start: Int, _ length: Int) -> Int? {
+        func parseDigits(_ offset: Int, _ length: Int) -> Int? {
             var value = 0
-            for index in start..<(start + length) {
-                let byte = utf8[index]
-                guard byte >= 0x30, byte <= 0x39 else { return nil }
-                value = value * 10 + Int(byte - 0x30)
+            for index in offset..<(offset + length) {
+                let digit = byte(at: index)
+                guard digit >= 0x30, digit <= 0x39 else { return nil }
+                value = value * 10 + Int(digit - 0x30)
             }
             return value
         }
@@ -362,25 +367,32 @@ enum Quota {
 
         var index = 19
         var millis = 0
-        if index < count, utf8[index] == 0x2E { // '.'
+        var hasExtendedFraction = false
+        if index < count, byte(at: index) == 0x2E { // '.'
             index += 1
             var fracDigits = 0
             var scale = 100
-            while index < count, utf8[index] >= 0x30, utf8[index] <= 0x39 {
+            while index < count {
+                let digit = byte(at: index)
+                guard digit >= 0x30, digit <= 0x39 else { break }
                 fracDigits += 1
-                // Delegate 4+ fractional digits to Foundation so rounding stays identical.
-                guard fracDigits <= 3 else { return .fallback }
-                millis += Int(utf8[index] - 0x30) * scale
-                scale /= 10
+                if fracDigits <= 3 {
+                    millis += Int(digit - 0x30) * scale
+                    scale /= 10
+                } else {
+                    hasExtendedFraction = true
+                }
                 index += 1
             }
             guard fracDigits > 0 else { return .invalid }
         }
         if index < count {
             // Non-'Z' suffix (such as +09:00 or -07:00) delegates to ISO8601DateFormatter.
-            guard index == count - 1, utf8[index] == 0x5A else { return .fallback } // 'Z'
+            guard index == count - 1, byte(at: index) == 0x5A else { return .fallback } // 'Z'
         }
 
+        // Validate calendar and time ranges before delegating extended fractional precision to Foundation,
+        // so impossible dates like `2025-02-29T00:00:00.1234Z` are rejected instead of rolling over.
         guard year >= 1, (1...12).contains(month), day >= 1,
               (0...23).contains(hour), (0...59).contains(minute), (0...59).contains(second) else {
             return .invalid
@@ -393,6 +405,7 @@ enum Quota {
         default: maxDay = 31
         }
         guard day <= maxDay else { return .invalid }
+        if hasExtendedFraction { return .fallback }
 
         // Howard Hinnant's proleptic Gregorian days-since-1970-01-01 formula.
         let adjYear = month <= 2 ? year - 1 : year

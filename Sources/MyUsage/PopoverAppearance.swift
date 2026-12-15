@@ -642,11 +642,54 @@ struct ContextualSwapIcon: View {
     }
 }
 
+/// Coordinates AppKit's global `NSCursor` stack across all ``ReorderHandle`` instances so at most one cursor override
+/// is pushed at a time, dragging always wins over hovering, and handles never pop each other's cursors.
+@MainActor private final class ReorderCursorCoordinator {
+    enum CursorState: Equatable { case none, openHand, closedHand }
+
+    static let shared = ReorderCursorCoordinator()
+
+    private var hoveredHandles: Set<UUID> = []
+    private var draggingHandles: Set<UUID> = []
+    private var active: CursorState = .none
+
+    func setHovered(_ hovered: Bool, id: UUID) {
+        if hovered { hoveredHandles.insert(id) } else { hoveredHandles.remove(id) }
+        sync()
+    }
+
+    func setDragging(_ dragging: Bool, id: UUID) {
+        if dragging { draggingHandles.insert(id) } else { draggingHandles.remove(id) }
+        sync()
+    }
+
+    func unregister(id: UUID) {
+        hoveredHandles.remove(id)
+        draggingHandles.remove(id)
+        sync()
+    }
+
+    private func sync() {
+        let desired: CursorState
+        if !draggingHandles.isEmpty { desired = .closedHand }
+        else if !hoveredHandles.isEmpty { desired = .openHand }
+        else { desired = .none }
+        guard desired != active else { return }
+        if active != .none { NSCursor.pop() }
+        switch desired {
+        case .none: break
+        case .openHand: NSCursor.openHand.push()
+        case .closedHand: NSCursor.closedHand.push()
+        }
+        active = desired
+    }
+}
+
 /// Tactile 6-dot drag grip placed in each section header for OpenUsage-style vertical DnD reordering.
 ///
 /// Renders a crisp 2x3 dot grid (never confused with a menu icon), expands its hit area to `24x22` without
-/// colliding with adjacent buttons, updates the pointer cursor on hover/drag, and exposes VoiceOver Move Up /
-/// Move Down actions so keyboard and screen-reader users can reorder every section.
+/// colliding with adjacent buttons, coordinates the pointer cursor across handles on hover/drag, and exposes
+/// keyboard focus + Up/Down arrow keys and boundary-aware VoiceOver actions without changing view identity.
 struct ReorderHandle: View {
     let sectionName: String
     let canMoveUp: Bool
@@ -655,10 +698,8 @@ struct ReorderHandle: View {
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
 
-    private enum CursorState: Equatable { case none, openHand, closedHand }
-
+    @State private var handleID = UUID()
     @State private var hovered = false
-    @State private var activeCursor: CursorState = .none
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -689,14 +730,14 @@ struct ReorderHandle: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: dragging)
         .onHover { inside in
             hovered = inside
-            syncCursor()
+            ReorderCursorCoordinator.shared.setHovered(inside, id: handleID)
         }
         .onChange(of: dragging) {
-            syncCursor()
+            ReorderCursorCoordinator.shared.setDragging(dragging, id: handleID)
         }
         .onDisappear {
             hovered = false
-            setCursor(.none)
+            ReorderCursorCoordinator.shared.unregister(id: handleID)
         }
         .help("Drag to reorder \(sectionName)")
         .accessibilityElement(children: .ignore)
@@ -704,47 +745,9 @@ struct ReorderHandle: View {
         .accessibilityLabel("Reorder \(sectionName)")
         .accessibilityHint("Drag vertically or use the up and down arrow keys to reorder.")
         .accessibilityIdentifier("MyUsage.reorder.\(sectionName.lowercased().replacingOccurrences(of: " ", with: "_"))")
-        .modifier(BoundaryReorderActions(canMoveUp: canMoveUp, canMoveDown: canMoveDown,
-                                         onMoveUp: onMoveUp, onMoveDown: onMoveDown))
-    }
-
-    private func syncCursor() {
-        if dragging { setCursor(.closedHand) }
-        else if hovered { setCursor(.openHand) }
-        else { setCursor(.none) }
-    }
-
-    private func setCursor(_ desired: CursorState) {
-        guard desired != activeCursor else { return }
-        if activeCursor != .none { NSCursor.pop() }
-        switch desired {
-        case .none: break
-        case .openHand: NSCursor.openHand.push()
-        case .closedHand: NSCursor.closedHand.push()
-        }
-        activeCursor = desired
-    }
-}
-
-/// Registers Move Up / Move Down VoiceOver actions only when moving in that direction is valid.
-private struct BoundaryReorderActions: ViewModifier {
-    let canMoveUp: Bool
-    let canMoveDown: Bool
-    let onMoveUp: () -> Void
-    let onMoveDown: () -> Void
-
-    @ViewBuilder func body(content: Content) -> some View {
-        switch (canMoveUp, canMoveDown) {
-        case (true, true):
-            content
-                .accessibilityAction(named: "Move Up", onMoveUp)
-                .accessibilityAction(named: "Move Down", onMoveDown)
-        case (true, false):
-            content.accessibilityAction(named: "Move Up", onMoveUp)
-        case (false, true):
-            content.accessibilityAction(named: "Move Down", onMoveDown)
-        case (false, false):
-            content
+        .accessibilityActions {
+            if canMoveUp { Button("Move Up", action: onMoveUp) }
+            if canMoveDown { Button("Move Down", action: onMoveDown) }
         }
     }
 }

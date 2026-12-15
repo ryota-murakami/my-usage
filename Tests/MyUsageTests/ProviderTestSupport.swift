@@ -386,13 +386,18 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
         }
     }
 
-    /// Completes the oldest waiting refresh with this outcome.
-    func finishRefresh(_ outcome: ProviderOutcome) {
+    /// Completes the oldest waiting refresh with this outcome, optionally updating `stored` (defaults to `true`).
+    func finishRefresh(_ outcome: ProviderOutcome, updateStored: Bool = true) {
         let waiter = lock.withLock { () -> CheckedContinuation<ProviderOutcome, Never> in
-            stored = outcome.snapshot
+            if updateStored { stored = outcome.snapshot }
             return refreshWaiters.removeFirst()
         }
         waiter.resume(returning: outcome)
+    }
+
+    /// Replaces the authoritative snapshot returned by `snapshot()`.
+    func setStored(_ snapshot: ProviderSnapshot) {
+        lock.withLock { stored = snapshot }
     }
 
     /// Completes the oldest waiting press with this outcome.

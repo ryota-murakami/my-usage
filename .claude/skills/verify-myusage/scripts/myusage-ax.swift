@@ -238,8 +238,11 @@ case "texts":
 
 case "press":
     guard let name = argument else { fail("press needs a name", 64) }
+    let blockedBrowserAction: (String) -> Bool = { label in
+        label.hasPrefix("Sign In to") || label.hasPrefix("Open ") || label.hasPrefix("Install ")
+    }
     // Sign In to …, Open …, and Install … open a page in the owner's browser.
-    if name.hasPrefix("Sign In to") || name.hasPrefix("Open ") || name.hasPrefix("Install ") {
+    if blockedBrowserAction(name) {
         fail("\"\(name)\" opens the owner's browser: never press it", 14)
     }
     let root = popoverRoot()
@@ -250,6 +253,9 @@ case "press":
         }
     }
     guard let target else { fail("no pressable element named \"\(name)\" in the popover: run tree", 8) }
+    if let blocked = names(target).first(where: blockedBrowserAction) {
+        fail("\"\(blocked)\" opens the owner's browser: never press it", 14)
+    }
     if (attribute(target, kAXEnabledAttribute) as? Bool) == false { fail("\"\(name)\" is off", 9) }
     let before = popoverTexts(root)
     let result = AXUIElementPerformAction(target, kAXPressAction as CFString)

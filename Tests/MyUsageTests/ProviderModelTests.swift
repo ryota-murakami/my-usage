@@ -1643,25 +1643,31 @@ private final class DiagnosticSink {
         XCTAssertEqual(source.calls, ["snapshot", "refresh:popover"])
     }
 
-    // Value: protects=removing a Console or Muse account during an in-flight refresh keeps the removed card gone when
-    //   the older refresh completes; fails_when=stale progress or final snapshot resurrects the removed card;
-    //   why_new=remove-during-refresh race fix; seam=ControlledSource; no_claim=real Keychain
+    // Value: protects=removing a Console or Muse account during an in-flight refresh keeps the removed card gone while
+    //   still reconciling fresh updates for remaining accounts; fails_when=stale snapshot resurrects the removed card
+    //   or remaining accounts stay stuck on pre-refresh stale cards; why_new=remove-during-refresh race fix;
+    //   seam=ControlledSource; no_claim=real Keychain
     func testRemovingAccountDuringInFlightRefreshDoesNotResurrectRemovedCard() async throws {
-        // Arrange
-        let source = ControlledSource(connected(["a", "b"]))
+        // Arrange: "a" starts with a stale problem while "b" is healthy; refresh runs while user removes "b".
+        let staleA = ProviderSnapshot(cards: [card("a"), card("b")], problems: ["a": .offline], connected: true)
+        let source = ControlledSource(staleA)
         let model = makeModel(source)
         await model.restore().value
         let read = try XCTUnwrap(model.refresh())
         await settle { source.pendingRefreshes == 1 }
 
-        // Act: remove "b" while refresh is in flight, then complete the older refresh with a stale snapshot containing "b".
+        // Act: remove "b" while refresh is in flight; real disk snapshot now has fresh "a" only, while the in-flight
+        // outcome carries a pre-removal snapshot still naming "b".
         await model.remove("b").value
         XCTAssertEqual(model.cards.map(\.id), ["a"])
-        source.finishRefresh(ProviderOutcome(snapshot: connected(["a", "b"])))
+        XCTAssertEqual(model.problems["a"], .offline)
+        source.setStored(ProviderSnapshot(cards: [card("a")], problems: [:], connected: true))
+        source.finishRefresh(ProviderOutcome(snapshot: connected(["a", "b"])), updateStored: false)
         await read.value
 
-        // Assert: removed account "b" stays gone.
+        // Assert: removed account "b" stays gone AND remaining account "a" clears its stale problem from snapshot().
         XCTAssertEqual(model.cards.map(\.id), ["a"])
+        XCTAssertEqual(model.problems, [:])
     }
 
     // Value: protects=cancelling Vercel token sign-in or Antigravity interactive sign-in serializes with a subsequent

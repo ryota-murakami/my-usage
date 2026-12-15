@@ -307,7 +307,7 @@ snapshots() {
 installed() {
   TARGET=installed
   local sub="${1:?installed needs a command}"; shift
-  [[ -x "$AX" ]] || build
+  [[ -x "$AX" && ! "$AX_SOURCE" -nt "$AX" ]] || build
   local pid front_file
   pid="$(installed_pid || true)"
   front_file="$RUNS/installed-$(date +%Y%m%d)/front.bundle"
@@ -342,14 +342,14 @@ installed() {
         version="$(defaults read "$INSTALLED_APP/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || true)"
         build_num="$(defaults read "$INSTALLED_APP/Contents/Info.plist" CFBundleVersion 2>/dev/null || true)"
         say "  version ${version:-unknown} (${build_num:-unknown})"
-        sig="$(codesign -dvv "$INSTALLED_APP" 2>&1 | sed -n 's/^Authority=\(Developer ID Application.*\)/\1/p' | head -1)"
+        sig="$({ codesign -dvv "$INSTALLED_APP" 2>&1 || true; } | sed -n 's/^Authority=\(Developer ID Application.*\)/\1/p' | head -1 || true)"
         if [[ -n "$sig" ]]; then
           say "✔ signature: $sig"
         else
           say "✘ missing Developer ID Application signature"
           failed=1
         fi
-        artifact="$(installed_artifact)"
+        artifact="$(installed_artifact || true)"
         # The Receipt names the build panda put there; another version in the bundle means something else replaced it.
         if [[ -z "$artifact" ]]; then
           say "✘ Pandabrew has no Receipt for it: install it with panda install myusage --force"

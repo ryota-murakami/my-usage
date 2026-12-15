@@ -393,7 +393,7 @@ private struct SpendLegendFlowLayout: Layout {
 
         for size in sizes {
             let itemWidth = min(size.width, maxWidth)
-            if rowWidth > 0, rowWidth + horizontalSpacing + itemWidth > maxWidth {
+            if rowWidth > 0, rowWidth + horizontalSpacing + itemWidth > maxWidth + 0.5 {
                 totalWidth = max(totalWidth, rowWidth)
                 totalHeight += rowHeight + verticalSpacing
                 rowWidth = itemWidth
@@ -405,7 +405,8 @@ private struct SpendLegendFlowLayout: Layout {
         }
         totalWidth = max(totalWidth, rowWidth)
         totalHeight += rowHeight
-        return CGSize(width: proposal.width ?? totalWidth, height: totalHeight)
+        let resolvedWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? totalWidth
+        return CGSize(width: resolvedWidth, height: totalHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {

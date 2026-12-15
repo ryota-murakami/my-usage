@@ -327,9 +327,11 @@ enum ProviderOffer: Equatable {
     private let signInWaitLimit: TimeInterval
 
     private var task: Task<Void, Never>?
+    private var refreshGeneration = 0
     private var press: Task<Void, Never>?
     /// A cancelled token or interactive sign-in task still draining; awaited by subsequent connect/refresh/remove calls.
     private var cancellingPress: Task<Void, Never>?
+    private var cancellingPressGeneration = 0
     private var pressGeneration = 0
     private var activeWatchPress = false
     /// Whether the popover is currently open so a slow startup `restore()` can still run `willOpen()`'s refresh check.
@@ -696,10 +698,12 @@ enum ProviderOffer: Equatable {
     /// Retains a cancelled sign-in task until it finishes draining so subsequent refresh/connect/remove serialize behind it.
     private func trackCancellingPress(_ cancelled: Task<Void, Never>) {
         let previous = cancellingPress
+        cancellingPressGeneration += 1
+        let generation = cancellingPressGeneration
         let draining = Task { [weak self] in
             await previous?.value
             await cancelled.value
-            guard let self else { return }
+            guard let self, self.cancellingPressGeneration == generation else { return }
             self.cancellingPress = nil
         }
         cancellingPress = draining
@@ -890,6 +894,7 @@ enum ProviderOffer: Equatable {
             }
             cleanupIsolatedDirectory(directory)
         }
+        guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
         let launchResult = await openIsolatedInChrome(text.signInURL, directory)
         guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
         switch launchResult {
@@ -1059,10 +1064,12 @@ enum ProviderOffer: Equatable {
         let pendingRemoval = removal
         let drainingPress = cancellingPress
         let startedRemoval = removalGeneration
+        refreshGeneration += 1
+        let token = refreshGeneration
         busy = true
         let started = Task { [weak self, source] in
             defer {
-                if let self {
+                if let self, self.refreshGeneration == token {
                     self.task = nil
                     // A press that waited for this read keeps the section busy.
                     if self.press == nil { self.busy = false }
@@ -1077,10 +1084,19 @@ enum ProviderOffer: Equatable {
                 // Each account's card changes as soon as its own read has ended.
                 self.show(snapshot)
             }
-            guard !Task.isCancelled, self.removalGeneration == startedRemoval else { return }
-            self.show(outcome.snapshot)
+            guard !Task.isCancelled else { return }
+            if self.removalGeneration == startedRemoval {
+                self.show(outcome.snapshot)
+            } else if self.removal == nil {
+                // One account was removed during a multi-account refresh: reload the authoritative snapshot so
+                // remaining accounts still display their newly refreshed cards without resurrecting the removed one.
+                let currentRemoval = self.removalGeneration
+                let latest = await source.snapshot()
+                guard !Task.isCancelled, self.removalGeneration == currentRemoval else { return }
+                self.show(latest)
+            }
             self.log(outcome.events, trigger: trigger, since: begun)
-            self.lastReadEnded = self.now()
+            if self.connected { self.lastReadEnded = self.now() }
         }
         task = started
         return started
