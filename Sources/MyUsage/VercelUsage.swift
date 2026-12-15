@@ -1135,10 +1135,10 @@ actor VercelSession: QuotaSource {
         let chargesReq = VercelUsage.chargesRequest(
             teamID: team.id, from: periodStart, to: periodEnd, token: token, userAgent: userAgent
         )
-        let skipCredits = aiCreditsRetryAfter.map { clock() < $0 && trigger != .refresh && trigger != .signIn } ?? false
-        let creditsReq = VercelUsage.aiGatewayCreditsRequest(teamID: team.id, token: token, userAgent: userAgent)
         let transport = self.transport
         let clock = self.clock
+        let skipCredits = aiCreditsRetryAfter.map { clock() < $0 && trigger != .refresh && trigger != .signIn } ?? false
+        let creditsReq = VercelUsage.aiGatewayCreditsRequest(teamID: team.id, token: token, userAgent: userAgent)
 
         // Run the primary FOCUS stream and optional AI Gateway credits concurrently without mutating actor state
         // from the speculative child; apply supplemental backoff only if primary charges succeeds for this generation.
