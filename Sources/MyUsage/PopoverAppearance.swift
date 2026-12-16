@@ -718,7 +718,9 @@ struct ReorderHandle: View {
                 .fill(dragging ? Color.accentColor.opacity(0.14) : (hovered ? Color.popoverWell : Color.clear))
         )
         .contentShape(Rectangle())
+        // Suppress macOS's default blue focus ring on the drag grip while keeping keyboard reordering.
         .focusable()
+        .focusEffectDisabled()
         .onMoveCommand { direction in
             switch direction {
             case .up where canMoveUp: onMoveUp()
