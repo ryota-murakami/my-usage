@@ -220,7 +220,12 @@ import SwiftUI
         hub.willOpen()
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        if let window = popover.contentViewController?.view.window {
+            window.makeKey()
+            // Clear AppKit's automatic initial first responder so opening the popover neither draws a focus ring nor
+            // routes bare arrow keys to the first focusable control.
+            window.makeFirstResponder(nil)
+        }
     }
 
     /// Shows the popover of a launch with `--show` once the menu bar has placed the item.
@@ -265,6 +270,7 @@ import SwiftUI
     }
 
     func popoverDidShow(_ notification: Notification) {
+        popover.contentViewController?.view.window?.makeFirstResponder(nil)
         model.didShow()
         watchClicksOutside()
     }
