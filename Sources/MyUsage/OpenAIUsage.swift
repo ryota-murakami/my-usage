@@ -847,7 +847,8 @@ actor OpenAIAccounts: QuotaSource {
                 }
                 if let code = keep(organization, login.session, credits: reading, badgeFetch: badgeFetch,
                                    email: login.email, userID: login.userID) {
-                    return ended(.unexpected(code: code))
+                    let result: ConnectResult = .unexpected(code: code)
+                    return ProviderOutcome(snapshot: current(), events: events + [result.event], result: result)
                 }
             }
             if tokenUnchecked { unchecked += 1 }
@@ -861,7 +862,8 @@ actor OpenAIAccounts: QuotaSource {
             for entry in returning {
                 if let code = keep(entry.organization, entry.session, credits: entry.credits,
                                    badgeFetch: entry.badgeFetch, email: entry.email, userID: entry.userID) {
-                    return ended(.unexpected(code: code))
+                    let result: ConnectResult = .unexpected(code: code)
+                    return ProviderOutcome(snapshot: current(), events: events + [result.event], result: result)
                 }
             }
         }

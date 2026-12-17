@@ -269,17 +269,29 @@ final class OpenAIAccountsTests: XCTestCase {
             }
         }
         fx.secrets.failSaves(with: .locked)
-        let failedRenew = await fx.accounts.connect(now: moment)
+        fx.secrets.failLoads(with: .locked)
+        let failedRenewLocked = await fx.accounts.connect(now: moment)
+
+        // Act 3: if a failing save also lost the prior Keychain item, mark signInEnded while keeping prior metadata.
+        fx.secrets.failLoads(with: nil)
+        fx.secrets.drop("openai:org-roll1111")
+        fx.secrets.failSaves(with: .failed(code: "keychain:add:-25293"))
+        let failedRenewLost = await fx.accounts.connect(now: moment)
 
         // Assert
         XCTAssertEqual(failedAdd.result, .unexpected(code: "keychain:add:-25293"))
         XCTAssertEqual(failedAdd.snapshot.cards, [])
         XCTAssertFalse(failedAdd.snapshot.connected)
         XCTAssertEqual(initialAdd.result, .added(count: 1, overLimit: 0, unchecked: 0))
-        XCTAssertEqual(failedRenew.result, .unexpected(code: "keychain:locked"))
-        XCTAssertEqual(failedRenew.snapshot.cards.map(\.id), ["org-roll1111"])
-        XCTAssertEqual(failedRenew.snapshot.cards.first?.title, "original@example.invalid")
-        XCTAssertNil(failedRenew.snapshot.problems["org-roll1111"])
+        XCTAssertEqual(failedRenewLocked.result, .unexpected(code: "keychain:locked"))
+        XCTAssertEqual(failedRenewLocked.snapshot.cards.map(\.id), ["org-roll1111"])
+        XCTAssertEqual(failedRenewLocked.snapshot.cards.first?.title, "original@example.invalid")
+        XCTAssertNil(failedRenewLocked.snapshot.problems["org-roll1111"])
+        XCTAssertEqual(failedRenewLocked.events.count, 2)
+        XCTAssertEqual(failedRenewLocked.events.first?.detail, "error=keychain:locked")
+        XCTAssertEqual(failedRenewLost.result, .unexpected(code: "keychain:add:-25293"))
+        XCTAssertEqual(failedRenewLost.snapshot.cards.first?.title, "original@example.invalid")
+        XCTAssertEqual(failedRenewLost.snapshot.problems["org-roll1111"], .signInEnded)
     }
 
     // Value: protects=Add Account and connectIsolated surface unreadable Chrome Local Storage (hadPartialFailure)
