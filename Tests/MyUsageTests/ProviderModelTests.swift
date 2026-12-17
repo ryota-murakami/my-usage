@@ -1817,7 +1817,8 @@ private final class DiagnosticSink {
         cancelAfterOpenModel.cancelWaiting()
         await settle { !cancelAfterOpenModel.waitingForSignIn && !cancelAfterOpenCleanups.isEmpty }
 
-        // Arrange 8: Partial import (.added with unchecked > 0) leaves isolated Chrome open so unchecked orgs can retry.
+        // Arrange 8: Partial .added(unchecked: 1) and .renewed(unchecked: 1) both close isolated Chrome cleanly
+        // because finishWaiting ends the watch and leaves no unwatched orphan Chrome window in the Dock.
         let partialDir = URL(fileURLWithPath: "/tmp/isolated-partial-dir", isDirectory: true)
         var terminatedPartial = 0
         let partialSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
@@ -1840,6 +1841,29 @@ private final class DiagnosticSink {
         await settle { partialSource.pendingConnects == 1 }
         partialSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a", "org-b"]), result: .added(count: 1, overLimit: 0, unchecked: 1)))
         await settle { !partialModel.waitingForSignIn }
+
+        let partialRenewDir = URL(fileURLWithPath: "/tmp/isolated-partial-renew-dir", isDirectory: true)
+        var terminatedPartialRenew = 0
+        let partialRenewSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let partialRenewModel = ProviderModel(
+            source: partialRenewSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { partialRenewDir },
+            openIsolatedInChrome: { _, _, _ in .opened(handle) },
+            terminateIsolatedChrome: { _, _ in terminatedPartialRenew += 1 },
+            cleanupIsolatedDirectory: { _, _, _ in },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await partialRenewModel.restore().value
+        let partialRenewPress = partialRenewModel.connect()
+        await settle { partialRenewSource.pendingConnects == 1 }
+        partialRenewSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await partialRenewPress.value
+        await settle { partialRenewModel.waitingForSignIn }
+        partialRenewSource.setIsolatedStamp("stamp-partial-renew", in: partialRenewDir)
+        await settle { partialRenewSource.pendingConnects == 1 }
+        partialRenewSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 1)))
+        await settle { !partialRenewModel.waitingForSignIn }
 
         // Arrange 9: prepareIsolatedDirectory() throwing logs unexpected diagnostic and reopens popover.
         let prepSink = DiagnosticSink()
@@ -1868,7 +1892,8 @@ private final class DiagnosticSink {
         XCTAssertEqual(terminatedV11, 0)
         XCTAssertEqual(terminatedProblem, 0)
         XCTAssertEqual(terminatedCancelAfterOpen, 0)
-        XCTAssertEqual(terminatedPartial, 0, "Partial import with unchecked > 0 must leave isolated Chrome open.")
+        XCTAssertEqual(terminatedPartial, 1, "Captured .added settles the watch and closes isolated Chrome without stranding it.")
+        XCTAssertEqual(terminatedPartialRenew, 1, "Captured .renewed settles the watch and closes isolated Chrome without stranding it.")
         XCTAssertEqual(cancelAfterOpenCleanups.map(\.0), [cancelAfterOpenDir])
         XCTAssertEqual(cancelAfterOpenCleanups.map(\.1), [handle])
         XCTAssertEqual(cancelAfterOpenCleanups.map(\.2), [true])

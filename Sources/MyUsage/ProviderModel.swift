@@ -892,6 +892,10 @@ enum ProviderOffer: Equatable {
     private func finishWaiting(settling result: ConnectResult?) {
         waitingForSignIn = false
         signInWatch = nil
+        // Clear isolated ownership immediately so a Cancel call between here and `watchIsolatedSignIn`'s defer cannot
+        // invoke a second `cleanupIsolatedDirectory` with `owningProcess: nil`.
+        activeIsolatedDirectory = nil
+        activeIsolatedProcess = nil
         settle(result)
         reopening = true
         onShowRequested?()
@@ -1028,13 +1032,13 @@ enum ProviderOffer: Equatable {
                 if case .unexpected = outcome.result { return false }
                 return true
             }
-            // Close ONLY the verified isolated Chrome instance after a complete sign-in capture (no unchecked orgs)
-            // so no duplicate Chrome stays open in the Dock while partial imports retain Chrome for retry.
-            if case .added(_, _, 0) = outcome.result {
+            // Close ONLY the verified isolated Chrome instance after a sign-in is captured (`.added` or `.renewed`)
+            // because `finishWaiting` ends the watch immediately and leaves no retry handle for an open window.
+            if case .added = outcome.result {
                 let process = self.activeIsolatedProcess
                 self.activeIsolatedProcess = nil
                 self.terminateIsolatedChrome(process, directory)
-            } else if case .renewed(_, 0) = outcome.result {
+            } else if case .renewed = outcome.result {
                 let process = self.activeIsolatedProcess
                 self.activeIsolatedProcess = nil
                 self.terminateIsolatedChrome(process, directory)

@@ -1921,10 +1921,10 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
     func testBootstrapABAGuardsKeychainAndFullHealthyAccountLimitSkipsIsolatedLaunch() async throws {
         // Arrange 1: orgA stored with email == nil (bootstrap initially failed) and short expiry; during refresh's
         // /api/bootstrap, remove orgA and re-add orgA with the SAME sessionKey value but a 60-day expiry while the
-        // stale bootstrap reply carries a 1-day Set-Cookie.
+        // stale bootstrap reply carries a 48-hour Set-Cookie (>= 24h delta so SiteCookieSession.renewed triggers!).
         let clock = ManualClock()
         let shortExpiry = clock.now.addingTimeInterval(3_600)
-        let staleBootstrapExpiry = clock.now.addingTimeInterval(86_400)
+        let staleBootstrapExpiry = clock.now.addingTimeInterval(48 * 3_600)
         let readdLongExpiry = clock.now.addingTimeInterval(60 * 86_400)
         let shortSession = SiteCookieSession(cookies: [SiteCookie(name: "sessionKey", value: "fake-session-a", expires: shortExpiry)])
         let longSession = SiteCookieSession(cookies: [SiteCookie(name: "sessionKey", value: "fake-session-a", expires: readdLongExpiry)])
@@ -1945,7 +1945,7 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         )
         _ = await accounts.connect(now: clock.now)
 
-        // Now make /api/bootstrap return 200 with a stale 1-day Set-Cookie while hook removes & re-adds orgA with 60-day expiry.
+        // Now make /api/bootstrap return 200 with a stale 48h Set-Cookie while hook removes & re-adds orgA with 60-day expiry.
         routeMap["\(cookieA) /api/bootstrap"] = HTTPReply(
             status: 200,
             cookies: [ReplyCookie(name: "sessionKey", value: "fake-session-a", expires: staleBootstrapExpiry)],
@@ -1967,34 +1967,178 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         let storedAfterBootstrap = try XCTUnwrap(secrets.load(ClaudeConsoleAccounts.secretName(orgA)))
         let decodedAfterBootstrap = try JSONDecoder().decode(SiteCookieSession.self, from: storedAfterBootstrap)
 
-        // Arrange 2: Fill all ProviderLimits.accounts (8) healthy accounts, then press Add Account again.
+        // Arrange 2: /api/bootstrap 429 must NOT throttle subsequent scheduled /prepaid/credits refreshes.
+        var bootstrap429Routes: [String: HTTPReply] = [
+            "\(cookieA) /api/organizations": listA,
+            "\(cookieA) /api/organizations/\(orgA)/prepaid/credits": credits(left: 13_000),
+            "\(cookieA) /api/bootstrap": HTTPReply(status: 429, headers: ["Retry-After": "600"], body: Data("{}".utf8))
+        ]
+        let bootstrap429Transport = transport(bootstrap429Routes)
+        let bootstrap429Accounts = ClaudeConsoleAccounts(
+            defaults: isolatedDefaults(), secrets: CountingSecretStore(),
+            cookies: ScriptedSiteCookieStore([session("a")]),
+            transport: bootstrap429Transport, userAgent: "MyUsage/9.9.9", clock: { clock.now }
+        )
+        _ = await bootstrap429Accounts.connect(now: clock.now)
+        _ = await bootstrap429Accounts.refresh(.refresh, now: clock.now)
+        bootstrap429Routes["\(cookieA) /api/organizations/\(orgA)/prepaid/credits"] = credits(left: 12_500)
+        bootstrap429Transport.answer(routeHandler(bootstrap429Routes))
+        let scheduledAfterBootstrap429 = await bootstrap429Accounts.refresh(.scheduled, now: clock.now)
+
+        // Arrange 3: Fill all ProviderLimits.accounts (8) healthy accounts, then press Add Account:
+        // (a) with existing main-Chrome session -> no isolated launch;
+        // (b) with empty main Chrome -> .overLimit(count: 0), no isolated launch, no .noSignIn;
+        // (c) after remove org8 + connectIsolated org9 (8 healthy + org8 in removedSinceLastPress) -> .overLimit(count: 1).
         let fullOrgIDs = (1...ProviderLimits.accounts).map { index in
             String(format: "00000000-0000-4000-8000-%012d", index)
         }
+        let org9 = "00000000-0000-4000-8000-000000000009"
         let fullListJSON = "[" + fullOrgIDs.enumerated().map { idx, id in
             #"{"uuid":"\#(id)","name":"Org \#(idx + 1)","capabilities":["api"]}"#
         }.joined(separator: ",") + "]"
+        let org9ListJSON = #"[{"uuid":"\#(org9)","name":"Org 9","capabilities":["api"]}]"#
         var fullRoutes: [String: HTTPReply] = [
             "\(cookieA) /api/organizations": json(fullListJSON),
-            "\(cookieA) /api/bootstrap": bootstrap("fake-full@example.invalid")
+            "\(cookieA) /api/bootstrap": bootstrap("fake-full@example.invalid"),
+            "\(cookieB) /api/organizations": json(org9ListJSON),
+            "\(cookieB) /api/organizations/\(org9)/prepaid/credits": credits(left: 11_000),
+            "\(cookieB) /api/bootstrap": bootstrap("fake-org9@example.invalid")
         ]
         for id in fullOrgIDs {
             fullRoutes["\(cookieA) /api/organizations/\(id)/prepaid/credits"] = credits(left: 10_000)
         }
+        let isoDir = URL(fileURLWithPath: "/tmp/myusage-full-limit-iso", isDirectory: true)
         let fullCookies = ScriptedSiteCookieStore([session("a")], supportsIsolatedSignIn: true)
+        fullCookies.holdIsolated([session("b")], in: isoDir)
         let fullAccounts = ClaudeConsoleAccounts(
             defaults: isolatedDefaults(), secrets: CountingSecretStore(), cookies: fullCookies,
             transport: transport(fullRoutes), userAgent: "MyUsage/9.9.9", clock: { clock.now }
         )
         _ = await fullAccounts.connect(now: clock.now)
 
-        // Act 2: Press Add Account with all 8 slots filled and healthy -> must NOT launch isolated Chrome.
         let fullSecondPress = await fullAccounts.connect(now: clock.now)
+        fullCookies.hold([])
+        let fullEmptyChromePress = await fullAccounts.connect(now: clock.now)
+
+        _ = await fullAccounts.remove(fullOrgIDs[7])
+        _ = await fullAccounts.connectIsolated(in: isoDir, now: clock.now)
+        fullCookies.hold([session("a")])
+        let fullReturningPress = await fullAccounts.connect(now: clock.now)
 
         // Assert
         XCTAssertEqual(decodedAfterBootstrap.cookies.first?.expires, readdLongExpiry, "Stale /api/bootstrap Set-Cookie must not shorten re-added account's expiry.")
+        XCTAssertEqual(scheduledAfterBootstrap429.snapshot.problems, [:])
+        XCTAssertEqual(leftOnEachCard(scheduledAfterBootstrap429.snapshot.cards), ["$125.00 left"])
         XCTAssertEqual(fullSecondPress.snapshot.cards.count, ProviderLimits.accounts)
         XCTAssertFalse(fullSecondPress.launchIsolatedSignIn, "Must not launch isolated Chrome when all 8 slots are already stored and healthy.")
+        XCTAssertEqual(fullEmptyChromePress.result, .overLimit(count: 0))
+        XCTAssertFalse(fullEmptyChromePress.launchIsolatedSignIn)
+        XCTAssertEqual(fullReturningPress.result, .overLimit(count: 1))
+        XCTAssertFalse(fullReturningPress.launchIsolatedSignIn)
+    }
+
+    // Value: protects=locking Keychain mid-request still retains a rotated Set-Cookie for the originating account,
+    //   stale pre-rotation responses cannot clobber a newer pending cookie, externally renewed Keychain credentials
+    //   are never overwritten on retry, and deterministic chrome:unsupported_encryption caches recoveryIdle;
+    //   fails_when=mid-request Keychain lock drops a rotated session or retry overwrites another instance's credential;
+    //   why_new=Pass 2 cross-model review fixes (#85); seam=HookedSiteTransport; no_claim=real Keychain timing
+    func testLockedKeychainMidRequestRetainsRotationRespectsExternalRenewalAndCachesV11Idle() async throws {
+        // Arrange 1: Lock BOTH load and updateSilently mid-request while server rotates session("a") -> session("mid-lock-rotated").
+        let clock = ManualClock()
+        let renewedUntil = clock.now.addingTimeInterval(30 * 86_400)
+        var routes1 = routes(cookieA, orgA, email: "fake-a@example.invalid", left: 10_000)
+        let scripted1 = transport(routes1)
+        let hooked1 = HookedSiteTransport(scripted1)
+        let secrets1 = CountingSecretStore()
+        let accounts1 = ClaudeConsoleAccounts(
+            defaults: isolatedDefaults(), secrets: secrets1,
+            cookies: ScriptedSiteCookieStore([session("a")]),
+            transport: hooked1, userAgent: "MyUsage/9.9.9", clock: { clock.now }
+        )
+        _ = await accounts1.connect(now: clock.now)
+
+        let rotatedHeader = "sessionKey=fake-session-mid-lock-rotated"
+        routes1["\(cookieA) /api/organizations/\(orgA)/prepaid/credits"] = HTTPReply(
+            status: 200,
+            cookies: [ReplyCookie(name: "sessionKey", value: "fake-session-mid-lock-rotated", expires: renewedUntil)],
+            body: credits(left: 14_000).body
+        )
+        routes1["\(rotatedHeader) /api/organizations/\(orgA)/prepaid/credits"] = credits(left: 13_500)
+        scripted1.answer(routeHandler(routes1))
+        hooked1.beforeAnswering { [secrets1] _ in
+            secrets1.failLoads(with: .locked)
+            secrets1.failSilentUpdates(with: .locked)
+        }
+
+        // Act 1: Mid-request lock -> card succeeds; unlock & revoke old cookie -> next refresh uses & persists rotated cookie.
+        let midLockOutcome = await accounts1.refresh(.refresh, now: clock.now)
+        hooked1.beforeAnswering(nil)
+        secrets1.failLoads(with: nil)
+        secrets1.failSilentUpdates(with: nil)
+        routes1["\(cookieA) /api/organizations/\(orgA)/prepaid/credits"] = endedSession()
+        scripted1.answer(routeHandler(routes1))
+        let afterUnlockOutcome = await accounts1.refresh(.scheduled, now: clock.now)
+        let persistedData1 = try XCTUnwrap(secrets1.load(ClaudeConsoleAccounts.secretName(orgA)))
+        let persistedHeader1 = try JSONDecoder().decode(SiteCookieSession.self, from: persistedData1).header(now: clock.now)
+
+        // Arrange 2: External instance updates Keychain while a pending rotation is waiting -> retry MUST NOT overwrite it.
+        let externalHeader = "sessionKey=fake-session-external-new"
+        var routes2 = routes(cookieA, orgA, email: "fake-a@example.invalid", left: 10_000)
+        routes2["\(externalHeader) /api/organizations/\(orgA)/prepaid/credits"] = credits(left: 18_000)
+        let scripted2 = transport(routes2)
+        let secrets2 = CountingSecretStore()
+        let accounts2 = ClaudeConsoleAccounts(
+            defaults: isolatedDefaults(), secrets: secrets2,
+            cookies: ScriptedSiteCookieStore([session("a")]),
+            transport: scripted2, userAgent: "MyUsage/9.9.9", clock: { clock.now }
+        )
+        _ = await accounts2.connect(now: clock.now)
+        routes2["\(cookieA) /api/organizations/\(orgA)/prepaid/credits"] = HTTPReply(
+            status: 200,
+            cookies: [ReplyCookie(name: "sessionKey", value: "fake-session-pending-old", expires: renewedUntil)],
+            body: credits(left: 11_000).body
+        )
+        scripted2.answer(routeHandler(routes2))
+        secrets2.failSilentUpdates(with: .locked)
+        _ = await accounts2.refresh(.refresh, now: clock.now)
+        // Another instance writes `external-new` directly to Keychain before unlock.
+        secrets2.failSilentUpdates(with: nil)
+        try secrets2.save(try JSONEncoder().encode(session("external-new")),
+                          account: ClaudeConsoleAccounts.secretName(orgA), label: "External")
+        let externalOutcome = await accounts2.refresh(.scheduled, now: clock.now)
+        let persistedData2 = try XCTUnwrap(secrets2.load(ClaudeConsoleAccounts.secretName(orgA)))
+        let persistedHeader2 = try JSONDecoder().decode(SiteCookieSession.self, from: persistedData2).header(now: clock.now)
+
+        // Arrange 3: Deterministic chrome:unsupported_encryption caches recoveryIdle while stamp is unchanged.
+        var routes3 = routes(cookieA, orgA, email: "fake-a@example.invalid", left: 10_000)
+        let scripted3 = transport(routes3)
+        let cookies3 = ScriptedSiteCookieStore([session("a")])
+        let accounts3 = ClaudeConsoleAccounts(
+            defaults: isolatedDefaults(), secrets: CountingSecretStore(), cookies: cookies3,
+            transport: scripted3, userAgent: "MyUsage/9.9.9", clock: { clock.now }
+        )
+        _ = await accounts3.connect(now: clock.now)
+        routes3["\(cookieA) /api/organizations/\(orgA)/prepaid/credits"] = endedSession()
+        scripted3.answer(routeHandler(routes3))
+        cookies3.setStamp("v11-stamp")
+        cookies3.fail(.unreadable(code: ChromeCookieReader.unsupportedEncryptionCode))
+        _ = await accounts3.refresh(.scheduled, now: clock.now)
+        let readsAfterFirstV11 = cookies3.readCount
+        _ = await accounts3.refresh(.scheduled, now: clock.now)
+        let readsAfterSecondV11 = cookies3.readCount
+        _ = await accounts3.refresh(.refresh, now: clock.now)
+        let readsAfterManualV11 = cookies3.readCount
+
+        // Assert
+        XCTAssertEqual(midLockOutcome.snapshot.problems, [:])
+        XCTAssertEqual(afterUnlockOutcome.snapshot.problems, [:])
+        XCTAssertEqual(leftOnEachCard(afterUnlockOutcome.snapshot.cards), ["$135.00 left"])
+        XCTAssertEqual(persistedHeader1, rotatedHeader)
+        XCTAssertEqual(externalOutcome.snapshot.problems, [:])
+        XCTAssertEqual(leftOnEachCard(externalOutcome.snapshot.cards), ["$180.00 left"])
+        XCTAssertEqual(persistedHeader2, externalHeader, "Pending retry must never overwrite a newer credential written externally.")
+        XCTAssertEqual(readsAfterSecondV11, readsAfterFirstV11, "Deterministic v11 must cache recoveryIdle while stamp is unchanged.")
+        XCTAssertEqual(readsAfterManualV11, readsAfterFirstV11 + 1, "Manual Refresh still re-scans Chrome.")
     }
 }
 

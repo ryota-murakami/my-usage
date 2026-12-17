@@ -676,7 +676,11 @@ final class SiteAccessTests: XCTestCase {
         // then release lock and poll until background removal deletes it. Also verify a live owningProcess prevents
         // deletion even without SingletonLock.
         let processProtectedDir = root.appendingPathComponent("process-protected", isDirectory: true)
+        let recycledPIDDir = root.appendingPathComponent("recycled-pid", isDirectory: true)
+        let quitProtectedDir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: processProtectedDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: recycledPIDDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: quitProtectedDir, withIntermediateDirectories: true)
         let selfPID = ProcessInfo.processInfo.processIdentifier
         let selfStart = try XCTUnwrap(IsolatedChromeSignIn.processStartTime(for: selfPID))
         let selfHandle = IsolatedChromeProcess(
@@ -684,8 +688,25 @@ final class SiteAccessTests: XCTestCase {
             startTimeSeconds: selfStart.seconds,
             startTimeMicroseconds: selfStart.microseconds
         )
+        let mismatchedStartHandle = IsolatedChromeProcess(
+            processIdentifier: selfPID,
+            startTimeSeconds: selfStart.seconds - 1,
+            startTimeMicroseconds: selfStart.microseconds
+        )
+        let zeroPIDHandle = IsolatedChromeProcess(
+            processIdentifier: 0,
+            startTimeSeconds: selfStart.seconds,
+            startTimeMicroseconds: selfStart.microseconds
+        )
         IsolatedChromeSignIn.removeDirectoryIfUnlocked(processProtectedDir, owningProcess: selfHandle)
         let survivedLiveProcess = fm.fileExists(atPath: processProtectedDir.path)
+        IsolatedChromeSignIn.removeDirectoryIfUnlocked(recycledPIDDir, owningProcess: mismatchedStartHandle)
+        let deletedWithRecycledPID = !fm.fileExists(atPath: recycledPIDDir.path)
+
+        IsolatedChromeSignIn.registerOwner(selfHandle, for: quitProtectedDir)
+        defer { IsolatedChromeSignIn.unregisterOwner(for: quitProtectedDir) }
+        IsolatedChromeSignIn.pruneStaleDirectories(in: root, maxAge: 0)
+        let survivedQuitPruneWithLiveOwner = fm.fileExists(atPath: quitProtectedDir.path)
 
         IsolatedChromeSignIn.removeDirectoryWhenUnlocked(
             delayedDir,
@@ -708,7 +729,11 @@ final class SiteAccessTests: XCTestCase {
         XCTAssertTrue(malformedLocked)
         XCTAssertNil(malformedPID)
         XCTAssertNil(zeroStartTime)
+        XCTAssertFalse(IsolatedChromeSignIn.isProcessAlive(zeroPIDHandle))
+        XCTAssertFalse(IsolatedChromeSignIn.isProcessAlive(mismatchedStartHandle))
         XCTAssertTrue(survivedLiveProcess, "Cleanup must not delete a directory while its owning Chrome process is still alive.")
+        XCTAssertTrue(deletedWithRecycledPID, "Mismatched startTime (recycled PID) must allow cleanup to delete unlocked dir.")
+        XCTAssertTrue(survivedQuitPruneWithLiveOwner, "App-quit pruneStaleDirectories(maxAge: 0) must not delete a booting profile owned by a live process.")
         XCTAssertTrue(survivedWhileLocked, "Cleanup must not delete a directory while SingletonLock is held.")
         XCTAssertTrue(lockedBeforeRelease)
         XCTAssertFalse(fm.fileExists(atPath: delayedDir.path))

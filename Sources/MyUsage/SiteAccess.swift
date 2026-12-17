@@ -303,6 +303,35 @@ enum IsolatedChromeSignIn {
         return app.terminate()
     }
 
+    private static let ownersLock = NSLock()
+    /// Live launched Chrome process handles keyed by standardized directory path so app-quit pruning cannot delete a
+    /// booting profile before Chrome writes `SingletonLock`.
+    private static var activeOwners: [String: IsolatedChromeProcess] = [:]
+
+    /// Records `process` as the live owner of `directory` until it exits.
+    static func registerOwner(_ process: IsolatedChromeProcess, for directory: URL) {
+        let key = directory.standardizedFileURL.path
+        ownersLock.withLock { activeOwners[key] = process }
+    }
+
+    /// Removes any tracked owner entry for `directory` (used by tests to clean up synthetic registrations).
+    static func unregisterOwner(for directory: URL) {
+        let key = directory.standardizedFileURL.path
+        ownersLock.withLock { _ = activeOwners.removeValue(forKey: key) }
+    }
+
+    /// Returns `true` when `directory` has a registered launched Chrome process that is still alive.
+    private static func hasLiveOwner(for directory: URL) -> Bool {
+        let key = directory.standardizedFileURL.path
+        let registered = ownersLock.withLock { activeOwners[key] }
+        guard let registered else { return false }
+        if isProcessAlive(registered) { return true }
+        ownersLock.withLock {
+            if activeOwners[key] == registered { activeOwners.removeValue(forKey: key) }
+        }
+        return false
+    }
+
     /// Returns `true` when `process` still refers to the same live OS process (matching kernel `p_starttime`).
     static func isProcessAlive(_ process: IsolatedChromeProcess) -> Bool {
         guard process.processIdentifier > 0,
@@ -314,13 +343,15 @@ enum IsolatedChromeSignIn {
     }
 
     /// Deletes `directory` (and any matching legacy cache mirror under ``defaultCacheRoot``) immediately if no live
-    /// Chrome process holds `SingletonLock` and `owningProcess` (when supplied) has exited.
+    /// Chrome process holds `SingletonLock` and neither `owningProcess` nor a registered owner is still alive.
     static func removeDirectoryIfUnlocked(_ directory: URL, owningProcess: IsolatedChromeProcess? = nil) {
         guard !isLocked(directory) else { return }
         if let owningProcess, isProcessAlive(owningProcess) { return }
+        guard !hasLiveOwner(for: directory) else { return }
         let fm = FileManager.default
         try? fm.removeItem(at: directory)
-        if directory.deletingLastPathComponent().standardizedFileURL == defaultRoot.standardizedFileURL {
+        if directory.deletingLastPathComponent().standardizedFileURL.path == defaultRoot.standardizedFileURL.path,
+           UUID(uuidString: directory.lastPathComponent) != nil {
             let cacheMirror = defaultCacheRoot.appendingPathComponent(directory.lastPathComponent, isDirectory: true)
             try? fm.removeItem(at: cacheMirror)
         }
@@ -370,19 +401,19 @@ enum IsolatedChromeSignIn {
         let activeUUID = active?.standardizedFileURL.lastPathComponent
         for directory in existingDirectories(in: root) {
             if let active, directory.standardizedFileURL == active.standardizedFileURL { continue }
-            guard !isLocked(directory) else { continue }
+            guard !isLocked(directory), !hasLiveOwner(for: directory) else { continue }
             let modified = (try? directory.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             guard now.timeIntervalSince(modified) >= maxAge else { continue }
             try? fm.removeItem(at: directory)
         }
-        let resolvedCacheRoot = cacheRoot ?? (root.standardizedFileURL == defaultRoot.standardizedFileURL ? defaultCacheRoot : nil)
+        let resolvedCacheRoot = cacheRoot ?? (root.standardizedFileURL.path == defaultRoot.standardizedFileURL.path ? defaultCacheRoot : nil)
         guard let resolvedCacheRoot else { return }
         for cacheDir in existingDirectories(in: resolvedCacheRoot) {
             let uuid = cacheDir.lastPathComponent
             if let activeUUID, uuid == activeUUID { continue }
-            // Never delete a cache folder if its matching user-data directory is still locked by a live Chrome instance.
+            // Never delete a cache folder if its matching user-data directory is still locked or owned by a live Chrome instance.
             let matchingDataDir = root.appendingPathComponent(uuid, isDirectory: true)
-            guard !isLocked(matchingDataDir) else { continue }
+            guard !isLocked(matchingDataDir), !hasLiveOwner(for: matchingDataDir) else { continue }
             let modified = (try? cacheDir.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             guard now.timeIntervalSince(modified) >= maxAge else { continue }
             try? fm.removeItem(at: cacheDir)
@@ -413,11 +444,13 @@ enum IsolatedChromeSignIn {
                     return
                 }
                 if let pid = app?.processIdentifier, pid > 0, let start = processStartTime(for: pid) {
-                    continuation.resume(returning: .opened(IsolatedChromeProcess(
+                    let process = IsolatedChromeProcess(
                         processIdentifier: pid,
                         startTimeSeconds: start.seconds,
                         startTimeMicroseconds: start.microseconds
-                    )))
+                    )
+                    registerOwner(process, for: userDataDirectory)
+                    continuation.resume(returning: .opened(process))
                 } else {
                     continuation.resume(returning: .opened(nil))
                 }
