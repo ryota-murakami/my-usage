@@ -906,6 +906,62 @@ final class ChromeLocalStorageTests: XCTestCase {
         // Control characters in accessToken are rejected before header interpolation.
         let badTokenValue = localStorageValueUTF8(accessToken: "tok\r\nX-Injected: 1")
         XCTAssertNil(ChromeLocalStorageReader.extractAccessToken(fromLocalStorageValue: badTokenValue))
+
+        // Complete final record with bad checksum MUST throw badChecksum (never drop a corrupted final Delete).
+        var corruptFinalWAL = Data()
+        appendLogRecord(buildWriteBatch(sequence: 1, ops: [
+            (true, keyUTF8, localStorageValueUTF8(accessToken: committedToken))
+        ]), to: &corruptFinalWAL)
+        let finalStart = corruptFinalWAL.count
+        appendLogRecord(buildWriteBatch(sequence: 2, ops: [(false, keyUTF8, Data())]), to: &corruptFinalWAL)
+        corruptFinalWAL[finalStart] ^= 0xFF
+        XCTAssertThrowsError(try ChromeLocalStorageReader.scanWALData(corruptFinalWAL, targets: [keyUTF8])) { error in
+            XCTAssertEqual(error as? ChromeLocalStorageReader.DecodeError, .badChecksum)
+        }
+    }
+
+    // Value: protects=0-byte MANIFEST, missing prevLogNumber WAL, and inaccessible isolated directories fail closed
+    //   (retrying/failing rather than accepting stale data or stalling isolated sign-in); fails_when=empty MANIFEST or
+    //   missing prevLog skips a Delete tombstone or unreadable isolated dir returns nil stamp; seam=none; no_claim=none
+    func testEmptyManifestMissingPrevLogAndBlockedIsolatedStampFailClosed() async throws {
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let staleToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 3600)
+        let table = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 1, valueType: 1), localStorageValueUTF8(accessToken: staleToken))],
+            compression: 0, corruptCRC: false
+        )])
+
+        // 1. 0-byte MANIFEST must fail profile read (never accept empty liveTableNumbers/logNumber=0).
+        let rootEmptyManifest = try makeTempRoot()
+        let dbEmptyManifest = try makeProfileLevelDB(root: rootEmptyManifest)
+        try Data().write(to: dbEmptyManifest.appendingPathComponent("MANIFEST-000001"))
+        try Data("MANIFEST-000001\n".utf8).write(to: dbEmptyManifest.appendingPathComponent("CURRENT"))
+        var obsoleteLog = Data()
+        appendLogRecord(buildWriteBatch(sequence: 1, ops: [(true, keyUTF8, localStorageValueUTF8(accessToken: staleToken))]), to: &obsoleteLog)
+        try obsoleteLog.write(to: dbEmptyManifest.appendingPathComponent("000001.log"))
+        let emptyManifestScan = try await ChromeLocalStorageReader(homes: [], extraDataFolders: { [rootEmptyManifest] })
+            .tokens(origin: origin, key: storageKey, now: now)
+        XCTAssertEqual(emptyManifestScan.tokens, [])
+        XCTAssertTrue(emptyManifestScan.hadPartialFailure)
+
+        // 2. Nonzero prevLogNumber missing from directory triggers retry and fails profile read instead of returning table token.
+        let rootMissingPrev = try makeTempRoot()
+        let dbMissingPrev = try makeProfileLevelDB(root: rootMissingPrev)
+        try table.write(to: dbMissingPrev.appendingPathComponent("000005.ldb"))
+        try writeManifest(in: dbMissingPrev, edits: [
+            buildVersionEdit(logNumber: 10, prevLogNumber: 8, newFiles: [(0, 5, UInt64(table.count))])
+        ])
+        let missingPrevScan = try await ChromeLocalStorageReader(homes: [], extraDataFolders: { [rootMissingPrev] })
+            .tokens(origin: origin, key: storageKey, now: now)
+        XCTAssertEqual(missingPrevScan.tokens, [])
+        XCTAssertTrue(missingPrevScan.hadPartialFailure)
+
+        // 3. Inaccessible isolated directory returns non-nil stamp ("blocked"/"unreadable") so watcher surfaces EPERM immediately.
+        let blockedDir = try makeTempRoot()
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: blockedDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blockedDir.path) }
+        let blockedStamp = ChromeLocalStorageReader(homes: []).stamp(in: blockedDir)
+        XCTAssertNotNil(blockedStamp)
     }
 
     // MARK: 5. Per-Profile Sequence Numbers, Tombstones, Redaction & JWT Filtering

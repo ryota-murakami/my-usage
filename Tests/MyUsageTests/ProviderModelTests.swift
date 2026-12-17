@@ -1537,6 +1537,60 @@ private final class DiagnosticSink {
         XCTAssertEqual(cleanedUp, [isolatedDir])
     }
 
+    // Value: protects=isolated Chrome watch leaves `seen` unlatched on a retryable partial read (.unexpected with
+    //   launchIsolatedSignIn == true) so the next poll retries the exact same stamp without stalling for 5 minutes;
+    //   fails_when=watchIsolatedSignIn latches `seen` before connectIsolated returns and never retries a settled stamp;
+    //   seam=ControlledSource; no_claim=NSWorkspace Chrome launch
+    func testIsolatedWatchRetriesSameStampAfterTransientPartialReadUntilSettled() async {
+        // Arrange
+        let source = ControlledSource(connected(["org-a"]))
+        let isolatedDir = URL(fileURLWithPath: "/tmp/isolated-retry-dir")
+        let model = ProviderModel(
+            source: source, text: OpenAIUsage.text, openInChrome: { _ in .notInstalled },
+            prepareIsolatedDirectory: { isolatedDir },
+            openIsolatedInChrome: { _, _ in .opened },
+            cleanupIsolatedDirectory: { _ in },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await model.restore().value
+
+        // Act 1: Press Add Account -> opens isolated Chrome watch.
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(
+            snapshot: connected(["org-a"]),
+            result: .renewed(count: 1, unchecked: 0),
+            launchIsolatedSignIn: true
+        ))
+        await press.value
+        await settle { model.waitingForSignIn }
+
+        // Act 2: Isolated stamp settles once -> first connectIsolated returns retryable partial read (launchIsolatedSignIn: true).
+        source.setIsolatedStamp("stamp-settled", in: isolatedDir)
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(
+            snapshot: connected(["org-a"]),
+            result: .unexpected(code: ChromeCookieReader.loadFailedCode),
+            launchIsolatedSignIn: true
+        ))
+
+        // Act 3: Without changing the stamp, watcher MUST poll connectIsolated a second time and finish on .added.
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(
+            snapshot: connected(["org-a", "org-b"]),
+            result: .added(count: 1, overLimit: 0, unchecked: 0)
+        ))
+        await settle { !model.waitingForSignIn }
+
+        // Assert
+        XCTAssertEqual(source.calls, [
+            "snapshot", "connect", "connectIsolated:isolated-retry-dir", "connectIsolated:isolated-retry-dir"
+        ])
+        XCTAssertEqual(model.cards.map(\.id), ["org-a", "org-b"])
+        XCTAssertEqual(model.notice, "Added 1 account.")
+    }
+
     // Value: protects=when CodeRabbit CLI is missing, Connect CodeRabbit CLI offers Install CodeRabbit CLI and opens
     //   docs.coderabbit.ai/cli/overview in the system default browser even when Google Chrome is absent;
     //   fails_when=cliMissing shows a generic unavailability error or requires Chrome; why_new=CodeRabbit CLI (#69);

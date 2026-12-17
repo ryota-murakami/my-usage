@@ -708,15 +708,41 @@ actor OpenAIAccounts: QuotaSource {
                 overLimit += 1
                 return nil
             }
-            // Write Keychain BEFORE mutating UserDefaults so a failed save never leaves a new card/identity paired
-            // with an unsaved credential or clobbers an existing healthy card on Keychain lock.
+            // Write Keychain BEFORE mutating UserDefaults so a failed save never pairs new metadata with an unsaved
+            // credential. If KeychainSecretStore.save deleted an existing item before add() failed, reflect the lost
+            // credential as signInEnded while keeping prior card/identity metadata intact.
             do {
                 try secrets.save(try JSONEncoder().encode(session), account: Self.secretName(organization.id),
                                  label: "MyUsage OpenAI session")
             } catch {
+                if existing {
+                    do {
+                        if try secrets.load(Self.secretName(organization.id)) == nil {
+                            update { accounts in
+                                if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
+                                    accounts[index].problem = .signInEnded
+                                }
+                            }
+                        }
+                    } catch {}
+                }
                 return storeErrorCode(error)
             }
-            let title = email ?? known?.email ?? organization.title ?? known?.name ?? OpenAIUsage.text.name
+            // Update (userID, email) atomically as an identity pair: if a different user reconnects a shared org
+            // with email only (no userID), never retain the previous user's userID alongside the new email.
+            let nextUserID: String?
+            let nextEmail: String?
+            if let userID {
+                nextUserID = userID
+                nextEmail = (known?.userID == userID) ? (email ?? known?.email) : email
+            } else if let email {
+                nextUserID = nil
+                nextEmail = email
+            } else {
+                nextUserID = known?.userID
+                nextEmail = known?.email
+            }
+            let title = nextEmail ?? organization.title ?? known?.name ?? OpenAIUsage.text.name
             let resolvedBadge: String?
             switch badgeFetch {
             case .loaded(let fresh): resolvedBadge = fresh
@@ -727,13 +753,13 @@ actor OpenAIAccounts: QuotaSource {
             update { accounts in
                 if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
                     accounts[index].name = organization.title ?? accounts[index].name
-                    accounts[index].email = email ?? accounts[index].email
-                    accounts[index].userID = userID ?? accounts[index].userID
+                    accounts[index].email = nextEmail
+                    accounts[index].userID = nextUserID
                     accounts[index].card = card
                     accounts[index].problem = nil
                 } else {
-                    accounts.append(StoredAccount(id: organization.id, name: organization.title, email: email,
-                                                  userID: userID, card: card, problem: nil))
+                    accounts.append(StoredAccount(id: organization.id, name: organization.title, email: nextEmail,
+                                                  userID: nextUserID, card: card, problem: nil))
                 }
             }
             bumpGeneration(for: organization.id)
@@ -984,7 +1010,9 @@ actor OpenAIAccounts: QuotaSource {
 
                 for chromeToken in uniqueTokens {
                     guard !remaining.isEmpty else { break }
-                    if trigger != .refresh, let until = loginRetryAfter, clock() < until {
+                    // Honor any fresh 429 Retry-After hit earlier in this same pass (even on manual refresh, which
+                    // already cleared any prior deadline once before the loop).
+                    if let until = loginRetryAfter, clock() < until {
                         hadTransientFailure = true
                         break
                     }
@@ -1083,17 +1111,23 @@ actor OpenAIAccounts: QuotaSource {
                                 }
                                 await progress(current())
                                 continue
-                            } catch let vaultError as VaultError {
-                                // Missing or non-updatable Keychain items require explicit Add Account reconnect;
-                                // record the diagnostic code without looping background login exchanges.
+                            } catch VaultError.failed(code: "keychain:missing") {
+                                // Missing Keychain item requires explicit Add Account reconnect; log once without
+                                // looping background login exchanges.
                                 if let position = list().firstIndex(where: { $0.id == organization.id }) {
                                     events.append(ProviderEvent(account: position + 1, code: .unexpected,
-                                                                detail: "error=\(storeErrorCode(vaultError))"))
+                                                                detail: "error=keychain:missing"))
                                 }
                                 continue
                             } catch {
+                                // Other Keychain/Security errors may be transient; log and avoid poisoning the
+                                // failed-token cache so scheduled recovery retries once Keychain recovers.
                                 hadTransientFailure = true
                                 tokenHadTransientFailure = true
+                                if let position = list().firstIndex(where: { $0.id == organization.id }) {
+                                    events.append(ProviderEvent(account: position + 1, code: .unexpected,
+                                                                detail: "error=\(storeErrorCode(error))"))
+                                }
                                 continue
                             }
 
@@ -1184,7 +1218,8 @@ actor OpenAIAccounts: QuotaSource {
         return RemovalOutcome(snapshot: current())
     }
 
-    /// Returns true only when `login` matches the OpenAI user identity who originally connected `target`.
+    /// Returns true only on a positive identity match (matching `userID`, or case-insensitive `email` when no
+    /// `userID` was stored). Accounts without either identifier require explicit Add Account reconnect.
     private static func loginMatchesIdentity(_ login: OpenAIUsage.LoginResult, target: StoredAccount) -> Bool {
         if let storedUserID = target.userID {
             return login.userID == storedUserID
@@ -1192,7 +1227,7 @@ actor OpenAIAccounts: QuotaSource {
         if let storedEmail = target.email {
             return login.email?.caseInsensitiveCompare(storedEmail) == .orderedSame
         }
-        return login.userID == nil
+        return false
     }
 
     /// Computes a SHA-256 hex digest of a Chrome `accessToken` so raw tokens are never retained in memory caches.

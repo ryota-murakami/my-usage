@@ -240,7 +240,7 @@ final class OpenAIAccountsTests: XCTestCase {
     //   preserves the previous card, email, and healthy status untouched for existing accounts; fails_when=a failed
     //   Keychain save leaves an orphan card, pairs new metadata with an unsaved credential, or marks a locked healthy
     //   account signInEnded; why_new=keep() Keychain-first commit ordering; seam=none; no_claim=real macOS Keychain ACLs
-    func testConnectRollsBackNewAccountAndMarksExistingEndedWhenSecretSaveFails() async {
+    func testConnectRollsBackNewAccountAndPreservesExistingOnSecretSaveFailure() async {
         // Arrange
         let token = OpenAIChromeToken(accessToken: "tok-save-fail", expiresAt: nil, profileName: "Default")
         let login = loginBody(sess: "sess-save-fail", email: "original@example.invalid", orgs: [("org-roll1111", "Rollback")])
@@ -400,6 +400,92 @@ final class OpenAIAccountsTests: XCTestCase {
         let missingRefresh = await fx.accounts.refresh(.refresh, now: moment)
         XCTAssertEqual(missingRefresh.snapshot.problems["org-shared1111"], .signInEnded)
         XCTAssertEqual(fx.transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count, loginsBeforeMissing)
+    }
+
+    // Value: protects=reconnecting a shared org as another user without userID clears the previous userID atomically,
+    //   manual refresh honors a fresh 429 Retry-After for remaining tokens in the same pass, and transient Keychain
+    //   update errors do not poison recoveryFailedTokens; fails_when=stale userID reverts credential to old user,
+    //   manual refresh keeps hammering 429 across profiles, or transient Keychain glitch permanently blocks recovery;
+    //   seam=none; no_claim=live OpenAI API responses
+    func testReconnectReplacesIdentityPairManualRefreshHonorsFresh429AndTransientKeychainErrorRetries() async throws {
+        // Arrange: Alice connects org-shared1111 with userID "user-alice", then Bob reconnects with email only (no userID).
+        let tokAlice = OpenAIChromeToken(accessToken: "tok-alice", expiresAt: nil, profileName: "Default")
+        let tokBob = OpenAIChromeToken(accessToken: "tok-bob", expiresAt: nil, profileName: "Profile 1")
+        let loginAlice = loginBody(sess: "sess-alice", email: "alice@example.invalid", userID: "user-alice",
+                                   orgs: [("org-shared1111", "SharedOrg")])
+        let loginBobNoID = loginBody(sess: "sess-bob-1", email: "bob@example.invalid", userID: nil,
+                                     orgs: [("org-shared1111", "SharedOrg")])
+        let loginBobFresh = loginBody(sess: "sess-bob-2", email: "bob@example.invalid", userID: nil,
+                                      orgs: [("org-shared1111", "SharedOrg")])
+        let credits = creditsBody(totalAvailable: 40.0, remaining: 40.0, granted: 100.0)
+        let fx = makeFixture(tokens: [tokAlice]) { req in
+            switch req.url?.path {
+            case "/v1/dashboard/onboarding/login": return HTTPReply(status: 200, body: loginAlice)
+            case "/v1/dashboard/billing/credit_grants": return HTTPReply(status: 200, body: credits)
+            default: return HTTPReply(status: 200, body: Data("{}".utf8))
+            }
+        }
+        _ = await fx.accounts.connect(now: moment)
+
+        fx.storage.hold([tokBob])
+        fx.transport.answer { req in
+            switch req.url?.path {
+            case "/v1/dashboard/onboarding/login": return HTTPReply(status: 200, body: loginBobNoID)
+            case "/v1/dashboard/billing/credit_grants": return HTTPReply(status: 200, body: credits)
+            default: return HTTPReply(status: 200, body: Data("{}".utf8))
+            }
+        }
+        _ = await fx.accounts.connect(now: moment)
+
+        // Act 1: Bob's session returns 401 while Chrome holds Alice's token -> Alice MUST NOT match (stale userID cleared).
+        fx.storage.hold([tokAlice])
+        fx.storage.setStamp("stamp-alice-only")
+        fx.transport.answer { req in
+            if req.url?.path == "/v1/dashboard/onboarding/login" { return HTTPReply(status: 200, body: loginAlice) }
+            return HTTPReply(status: 401)
+        }
+        let aliceBlocked = await fx.accounts.refresh(.scheduled, now: moment)
+        XCTAssertEqual(aliceBlocked.snapshot.problems["org-shared1111"], .signInEnded)
+
+        // Act 2: Manual refresh with 2 tokens where token #1 hits 429 -> token #2 MUST NOT be exchanged in the same pass.
+        fx.storage.hold([
+            OpenAIChromeToken(accessToken: "tok-first-429", expiresAt: moment.addingTimeInterval(7200), profileName: "Default"),
+            OpenAIChromeToken(accessToken: "tok-second-skipped", expiresAt: moment.addingTimeInterval(3600), profileName: "Profile 1")
+        ])
+        fx.storage.setStamp("stamp-429")
+        fx.transport.answer { req in
+            if req.url?.path == "/v1/dashboard/onboarding/login" {
+                return HTTPReply(status: 429, headers: ["Retry-After": "120"])
+            }
+            return HTTPReply(status: 401)
+        }
+        let loginsBeforeManual = fx.transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count
+        _ = await fx.accounts.refresh(.refresh, now: moment)
+        XCTAssertEqual(fx.transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count - loginsBeforeManual, 1)
+
+        // Act 3: Transient Keychain update failure does NOT poison recoveryFailedTokens for tokBob; next scheduled refresh recovers.
+        fx.clock.advance(180)
+        fx.storage.hold([tokBob])
+        fx.storage.setStamp("stamp-bob-retry")
+        fx.secrets.failSilentUpdates(with: .failed(code: "keychain:update:-25299"))
+        fx.transport.answer { req in
+            if req.url?.path == "/v1/dashboard/onboarding/login" { return HTTPReply(status: 200, body: loginBobFresh) }
+            if req.url?.path == "/v1/dashboard/billing/credit_grants" {
+                return req.value(forHTTPHeaderField: "Authorization") == "Bearer sess-bob-2"
+                    ? HTTPReply(status: 200, body: credits)
+                    : HTTPReply(status: 401)
+            }
+            return HTTPReply(status: 200, body: Data("{}".utf8))
+        }
+        let transientFail = await fx.accounts.refresh(.scheduled, now: fx.clock.now)
+        XCTAssertEqual(transientFail.snapshot.problems["org-shared1111"], .signInEnded)
+
+        fx.secrets.failSilentUpdates(with: nil)
+        let recovered = await fx.accounts.refresh(.scheduled, now: fx.clock.now)
+        XCTAssertNil(recovered.snapshot.problems["org-shared1111"])
+        let stored = try XCTUnwrap(try fx.secrets.load("openai:org-shared1111"))
+        let saved = try JSONDecoder().decode(OpenAIUsage.Session.self, from: stored)
+        XCTAssertEqual(saved.sensitiveID, "sess-bob-2")
     }
 
     // Value: protects=Add Account distinguishes expired Chrome JWTs (signInEnded), macOS Chrome folder blocks
