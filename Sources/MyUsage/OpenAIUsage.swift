@@ -724,7 +724,13 @@ actor OpenAIAccounts: QuotaSource {
                                 }
                             }
                         }
-                    } catch {}
+                    } catch let probeError {
+                        // Keychain remained locked or unreadable while checking whether the prior item survived;
+                        // keep the existing card intact and log the probe error alongside the save failure.
+                        let position = list().firstIndex(where: { $0.id == organization.id }).map { $0 + 1 }
+                        events.append(ProviderEvent(account: position, code: .unexpected,
+                                                    detail: "error=\(storeErrorCode(probeError))"))
+                    }
                 }
                 return storeErrorCode(error)
             }
