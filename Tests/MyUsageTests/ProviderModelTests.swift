@@ -1506,7 +1506,10 @@ private final class DiagnosticSink {
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
-        model.onShowRequested = { showRequests += 1 }
+        model.onShowRequested = {
+            showRequests += 1
+            model.willOpen()
+        }
         await model.restore().value
 
         // Act 1: Press Add Account -> source reports renewed + launchIsolatedSignIn = true.
@@ -1714,7 +1717,10 @@ private final class DiagnosticSink {
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
-        failModel.onShowRequested = { failShows += 1 }
+        failModel.onShowRequested = {
+            failShows += 1
+            failModel.willOpen()
+        }
         await failModel.restore().value
         let failPress = failModel.connect()
         await settle { failSource.pendingConnects == 1 }
@@ -1735,7 +1741,10 @@ private final class DiagnosticSink {
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
-        notInstalledModel.onShowRequested = { notInstalledShows += 1 }
+        notInstalledModel.onShowRequested = {
+            notInstalledShows += 1
+            notInstalledModel.willOpen()
+        }
         await notInstalledModel.restore().value
         let notInstalledPress = notInstalledModel.connect()
         await settle { notInstalledSource.pendingConnects == 1 }
@@ -1878,7 +1887,10 @@ private final class DiagnosticSink {
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { prepSink.entries.append($0) },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
-        prepModel.onShowRequested = { prepShows += 1 }
+        prepModel.onShowRequested = {
+            prepShows += 1
+            prepModel.willOpen()
+        }
         await prepModel.restore().value
         let prepPress = prepModel.connect()
         await settle { prepSource.pendingConnects == 1 }
@@ -1902,7 +1914,7 @@ private final class DiagnosticSink {
         XCTAssertEqual(prepSink.entries.map(\.outcome), [.unexpected])
         XCTAssertEqual(
             v11Model.notice,
-            "Chrome encrypted this sign-in with an unsupported format. Update MyUsage, or sign in using a separate Chrome profile (without signing out) and press Add Account."
+            "Chrome encrypted this sign-in with an unsupported format. Update MyUsage to reconnect."
         )
         XCTAssertEqual(failShows, 1)
         XCTAssertEqual(failModel.notice, "Couldn’t open Google Chrome.")

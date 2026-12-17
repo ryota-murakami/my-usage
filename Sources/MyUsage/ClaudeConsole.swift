@@ -40,7 +40,7 @@ enum ClaudeConsole {
         case .signInEnded:
             return "Sign-in ended (signing out on platform.claude.com ends that session). Press \(button) to sign in again in a separate Chrome window."
         case .unexpected(code: ChromeCookieReader.unsupportedEncryptionCode):
-            return "Chrome encrypted this sign-in with an unsupported format. Update MyUsage, or sign in using a separate Chrome profile (without signing out) and press \(button)."
+            return "Chrome encrypted this sign-in with an unsupported format. Update MyUsage to reconnect."
         default:
             return nil
         }
@@ -1305,26 +1305,60 @@ actor ClaudeConsoleAccounts: QuotaSource {
     }
 
     private func signInGroups(_ accounts: [StoredAccount]) -> [[StoredAccount]] {
-        var groups: [(session: SiteCookieSession?, accounts: [StoredAccount])] = []
+        var groups: [(sessions: [SiteCookieSession], accounts: [(account: StoredAccount, hasPending: Bool)])] = []
         for account in accounts {
-            let pendingSession: SiteCookieSession? = {
+            let storedSession = (try? secrets.load(Self.secretName(account.id))).flatMap { data in
+                try? JSONDecoder().decode(SiteCookieSession.self, from: data)
+            }
+            let activePending: PendingRotation? = {
                 guard let gen = storedGeneration(of: account.id),
                       let pending = pendingRotatedSessions[account.id],
                       pending.generation == gen else { return nil }
-                return pending.renewed
+                // Ignore stale pending entries when Keychain already holds an unrelated external credential.
+                if let storedSession,
+                   !Self.sameCookieValues(storedSession, pending.replacing),
+                   !Self.sameCookieValues(storedSession, pending.renewed) {
+                    return nil
+                }
+                return pending
             }()
-            let session = pendingSession ?? (try? secrets.load(Self.secretName(account.id))).flatMap { data in
-                try? JSONDecoder().decode(SiteCookieSession.self, from: data)
+            var keys: [SiteCookieSession] = []
+            if let activePending {
+                keys.append(activePending.replacing)
+                keys.append(activePending.renewed)
             }
-            if let session, let index = groups.firstIndex(where: { existing in
-                existing.session.map { Self.sameCookieValues($0, session) } == true
-            }) {
-                groups[index].accounts.append(account)
+            if let storedSession {
+                keys.append(storedSession)
+            }
+            let entry = (account: account, hasPending: activePending != nil)
+            guard !keys.isEmpty else {
+                groups.append(([], [entry]))
+                continue
+            }
+            // Merge every group whose sessions intersect `keys` so pending rotations and siblings stay serialized.
+            let matchingIndices = groups.indices.filter { index in
+                groups[index].sessions.contains { existing in
+                    keys.contains { Self.sameCookieValues(existing, $0) }
+                }
+            }
+            if let primary = matchingIndices.first {
+                groups[primary].sessions.append(contentsOf: keys)
+                groups[primary].accounts.append(entry)
+                for other in matchingIndices.dropFirst().reversed() {
+                    groups[primary].sessions.append(contentsOf: groups[other].sessions)
+                    groups[primary].accounts.append(contentsOf: groups[other].accounts)
+                    groups.remove(at: other)
+                }
             } else {
-                groups.append((session, [account]))
+                groups.append((keys, [entry]))
             }
         }
-        return groups.map(\.accounts)
+        // Run accounts carrying a pending rotation first in each chain so sibling orgs inherit the persisted cookie.
+        return groups.map { group in
+            let pendingFirst = group.accounts.filter(\.hasPending).map(\.account)
+            let others = group.accounts.filter { !$0.hasPending }.map(\.account)
+            return pendingFirst + others
+        }
     }
 
     // MARK: One account
@@ -1556,7 +1590,37 @@ actor ClaudeConsoleAccounts: QuotaSource {
                 // Sole predecessor rule: once a pending rotation exists for this generation, never fall back to
                 // stale Keychain bytes or allow an older pre-rotation reply to displace the newer pending cookie.
                 guard Self.sameCookieValues(pending.renewed, old) else { continue }
-                originOld = pending.replacing
+                // Verify the actual stored Keychain session before writing so an externally updated credential is
+                // never overwritten while retaining the renewal in memory if Keychain is still locked.
+                do {
+                    guard let stored = try secrets.load(name),
+                          let decoded = try? JSONDecoder().decode(SiteCookieSession.self, from: stored) else {
+                        pendingRotatedSessions.removeValue(forKey: account.id)
+                        continue
+                    }
+                    if Self.sameCookieValues(decoded, pending.replacing) {
+                        originOld = pending.replacing
+                    } else if Self.sameCookieValues(decoded, pending.renewed) {
+                        originOld = pending.renewed
+                    } else {
+                        pendingRotatedSessions.removeValue(forKey: account.id)
+                        continue
+                    }
+                } catch VaultError.locked {
+                    pendingRotatedSessions[account.id] = PendingRotation(
+                        generation: generation,
+                        replacing: pending.replacing,
+                        renewed: renewed
+                    )
+                    continue
+                } catch {
+                    pendingRotatedSessions[account.id] = PendingRotation(
+                        generation: generation,
+                        replacing: pending.replacing,
+                        renewed: renewed
+                    )
+                    continue
+                }
             } else {
                 do {
                     guard let stored = try secrets.load(name),

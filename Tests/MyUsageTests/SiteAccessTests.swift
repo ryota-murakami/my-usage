@@ -678,9 +678,11 @@ final class SiteAccessTests: XCTestCase {
         let processProtectedDir = root.appendingPathComponent("process-protected", isDirectory: true)
         let recycledPIDDir = root.appendingPathComponent("recycled-pid", isDirectory: true)
         let quitProtectedDir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let unownedStaleDir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: processProtectedDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: recycledPIDDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: quitProtectedDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: unownedStaleDir, withIntermediateDirectories: true)
         let selfPID = ProcessInfo.processInfo.processIdentifier
         let selfStart = try XCTUnwrap(IsolatedChromeSignIn.processStartTime(for: selfPID))
         let selfHandle = IsolatedChromeProcess(
@@ -707,6 +709,7 @@ final class SiteAccessTests: XCTestCase {
         defer { IsolatedChromeSignIn.unregisterOwner(for: quitProtectedDir) }
         IsolatedChromeSignIn.pruneStaleDirectories(in: root, maxAge: 0)
         let survivedQuitPruneWithLiveOwner = fm.fileExists(atPath: quitProtectedDir.path)
+        let prunedUnownedSiblingInSameRun = !fm.fileExists(atPath: unownedStaleDir.path)
 
         IsolatedChromeSignIn.removeDirectoryWhenUnlocked(
             delayedDir,
@@ -734,6 +737,7 @@ final class SiteAccessTests: XCTestCase {
         XCTAssertTrue(survivedLiveProcess, "Cleanup must not delete a directory while its owning Chrome process is still alive.")
         XCTAssertTrue(deletedWithRecycledPID, "Mismatched startTime (recycled PID) must allow cleanup to delete unlocked dir.")
         XCTAssertTrue(survivedQuitPruneWithLiveOwner, "App-quit pruneStaleDirectories(maxAge: 0) must not delete a booting profile owned by a live process.")
+        XCTAssertTrue(prunedUnownedSiblingInSameRun, "App-quit pruneStaleDirectories(maxAge: 0) must remove an unowned stale sibling in the same run.")
         XCTAssertTrue(survivedWhileLocked, "Cleanup must not delete a directory while SingletonLock is held.")
         XCTAssertTrue(lockedBeforeRelease)
         XCTAssertFalse(fm.fileExists(atPath: delayedDir.path))

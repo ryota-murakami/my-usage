@@ -254,7 +254,7 @@ enum IsolatedChromeSignIn {
         return pid
     }
 
-    /// Reads the kernel process start timestamp (`kinfo_proc.kp_proc.p_starttime`) for `pid` via `sysctl(KERN_PROC_PID)`.
+    /// Reads the kernel process start timestamp (`kinfo_proc.kp_proc.p_un.__p_starttime`) for `pid` via `sysctl(KERN_PROC_PID)`.
     static func processStartTime(for pid: pid_t) -> (seconds: Int, microseconds: Int32)? {
         guard pid > 0 else { return nil }
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
@@ -262,7 +262,7 @@ enum IsolatedChromeSignIn {
         var size = MemoryLayout<kinfo_proc>.size
         let status = sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0)
         guard status == 0, size == MemoryLayout<kinfo_proc>.size, info.kp_proc.p_pid == pid else { return nil }
-        let start = info.kp_proc.p_starttime
+        let start = info.kp_proc.p_un.__p_starttime
         return (Int(start.tv_sec), start.tv_usec)
     }
 

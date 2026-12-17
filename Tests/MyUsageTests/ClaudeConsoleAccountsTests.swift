@@ -1562,9 +1562,16 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         let load2 = await accounts.connectIsolated(in: isolatedDir, now: ManualClock().now)
         let load3 = await accounts.connectIsolated(in: isolatedDir, now: ManualClock().now)
 
-        // Act 3: Isolated dir fails with chrome:unsupported_encryption -> settles immediately on 1st read.
-        cookies.failIsolated(.unreadable(code: ChromeCookieReader.unsupportedEncryptionCode), in: isolatedDir)
-        let isoV11 = await accounts.connectIsolated(in: isolatedDir, now: ManualClock().now)
+        // Act 3: Fresh accounts instance with full retry budget — isolated chrome:unsupported_encryption settles on 1st read.
+        let freshV11Cookies = ScriptedSiteCookieStore([session("a")], supportsIsolatedSignIn: true)
+        let freshV11Accounts = ClaudeConsoleAccounts(
+            defaults: isolatedDefaults(), secrets: CountingSecretStore(), cookies: freshV11Cookies,
+            transport: transport(routes(cookieA, orgA, email: "fake-a@example.invalid")),
+            userAgent: "MyUsage/9.9.9", clock: { ManualClock().now }
+        )
+        _ = await freshV11Accounts.connect(now: ManualClock().now)
+        freshV11Cookies.failIsolated(.unreadable(code: ChromeCookieReader.unsupportedEncryptionCode), in: isolatedDir)
+        let isoV11 = await freshV11Accounts.connectIsolated(in: isolatedDir, now: ManualClock().now)
 
         // Act 4: With 0 stored accounts, main-Chrome chrome:unsupported_encryption does NOT launch isolated sign-in.
         let emptyCookies = ScriptedSiteCookieStore([], supportsIsolatedSignIn: true)
@@ -1896,8 +1903,8 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
 
         // Act 2
         let outcome2 = await accounts2.refresh(.refresh, now: clock.now)
-        let creditsRequestsForB2AfterHook = scripted2.requests.dropFirst(beforeCount).filter {
-            $0.value(forHTTPHeaderField: "Cookie") == cookieB2 && $0.url?.path == "/api/organizations/\(orgB)/prepaid/credits"
+        let creditsRequestsForOrgBAfterHook = scripted2.requests.dropFirst(beforeCount).filter {
+            $0.url?.path == "/api/organizations/\(orgB)/prepaid/credits"
         }
 
         // Assert 1: orgB survived orgA's removal using the rotated cookie.
@@ -1907,8 +1914,9 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         let storedB1 = try XCTUnwrap(secrets1.load(ClaudeConsoleAccounts.secretName(orgB)))
         XCTAssertEqual(try JSONDecoder().decode(SiteCookieSession.self, from: storedB1).header(now: clock.now), rotatedHeader)
 
-        // Assert 2: stale chained read for orgB did NOT re-query orgB with gen 2's cookieB2 (only the re-add connect did, once).
-        XCTAssertEqual(creditsRequestsForB2AfterHook.count, 1)
+        // Assert 2: stale chained read for orgB did NOT re-query orgB with either cookie (only the re-add connect did, once with cookieB2).
+        XCTAssertEqual(creditsRequestsForOrgBAfterHook.count, 1)
+        XCTAssertEqual(creditsRequestsForOrgBAfterHook.first?.value(forHTTPHeaderField: "Cookie"), cookieB2)
         XCTAssertEqual(outcome2.snapshot.problems, [:])
         XCTAssertEqual(leftOnEachCard(outcome2.snapshot.cards), ["$120.00 left", "$185.00 left"])
     }
@@ -2122,6 +2130,7 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         scripted3.answer(routeHandler(routes3))
         cookies3.setStamp("v11-stamp")
         cookies3.fail(.unreadable(code: ChromeCookieReader.unsupportedEncryptionCode))
+        let readsBeforeFirstV11 = cookies3.readCount
         _ = await accounts3.refresh(.scheduled, now: clock.now)
         let readsAfterFirstV11 = cookies3.readCount
         _ = await accounts3.refresh(.scheduled, now: clock.now)
@@ -2137,8 +2146,133 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(externalOutcome.snapshot.problems, [:])
         XCTAssertEqual(leftOnEachCard(externalOutcome.snapshot.cards), ["$180.00 left"])
         XCTAssertEqual(persistedHeader2, externalHeader, "Pending retry must never overwrite a newer credential written externally.")
+        XCTAssertEqual(readsAfterFirstV11, readsBeforeFirstV11 + 1, "First scheduled refresh must read Chrome before caching recoveryIdle.")
         XCTAssertEqual(readsAfterSecondV11, readsAfterFirstV11, "Deterministic v11 must cache recoveryIdle while stamp is unchanged.")
         XCTAssertEqual(readsAfterManualV11, readsAfterFirstV11 + 1, "Manual Refresh still re-scans Chrome.")
+    }
+
+    // Value: protects=pending rotation verification in keep() checks Keychain before writing a second rotation
+    //   (preserving an externally written credential T and retaining S2 if Keychain locks again), and signInGroups()
+    //   keeps sibling organizations sharing the predecessor on one serial chain with the pending owner running first;
+    //   fails_when=S1->S2 rotation overwrites external Keychain credential T or sibling B runs concurrently with stale S0;
+    //   why_new=CodeRabbit CLI review fixes (#86); seam=HookedSiteTransport; no_claim=real Keychain scheduling
+    func testPendingRotationVerifiesKeychainBeforeChainedWriteAndSerializesSiblingOrganizations() async throws {
+        // Arrange 1: Keychain holds S0, pending rotation holds S0->S1; next refresh fails retry, sends S1, and while
+        // in flight another instance writes T to Keychain. Server rotates S1->S2: keep() must NOT overwrite T.
+        let clock = ManualClock()
+        let renewedUntil = clock.now.addingTimeInterval(30 * 86_400)
+        let s1Header = "sessionKey=fake-session-s1"
+        let s2Header = "sessionKey=fake-session-s2"
+        let externalT = session("external-t")
+        let externalTHeader = "sessionKey=fake-session-external-t"
+        var routes1 = routes(cookieA, orgA, email: "fake-a@example.invalid", left: 10_000)
+        let scripted1 = transport(routes1)
+        let hooked1 = HookedSiteTransport(scripted1)
+        let secrets1 = CountingSecretStore()
+        let accounts1 = ClaudeConsoleAccounts(
+            defaults: isolatedDefaults(), secrets: secrets1,
+            cookies: ScriptedSiteCookieStore([session("a")]),
+            transport: hooked1, userAgent: "MyUsage/9.9.9", clock: { clock.now }
+        )
+        _ = await accounts1.connect(now: clock.now)
+
+        routes1["\(cookieA) /api/organizations/\(orgA)/prepaid/credits"] = HTTPReply(
+            status: 200,
+            cookies: [ReplyCookie(name: "sessionKey", value: "fake-session-s1", expires: renewedUntil)],
+            body: credits(left: 11_000).body
+        )
+        routes1["\(s1Header) /api/organizations/\(orgA)/prepaid/credits"] = HTTPReply(
+            status: 200,
+            cookies: [ReplyCookie(name: "sessionKey", value: "fake-session-s2", expires: renewedUntil)],
+            body: credits(left: 12_000).body
+        )
+        scripted1.answer(routeHandler(routes1))
+        secrets1.failSilentUpdates(with: .locked)
+        _ = await accounts1.refresh(.refresh, now: clock.now) // Leaves Keychain at S0 with pending S0->S1.
+
+        let encodedT = try JSONEncoder().encode(externalT)
+        hooked1.beforeAnswering { [secrets1, orgA] _ in
+            // Unlock Keychain and simulate another instance writing T while S1's request is in flight.
+            secrets1.failSilentUpdates(with: nil)
+            try? secrets1.save(encodedT, account: ClaudeConsoleAccounts.secretName(orgA), label: "External")
+        }
+
+        // Act 1
+        _ = await accounts1.refresh(.scheduled, now: clock.now)
+        let storedAfterS2 = try XCTUnwrap(secrets1.load(ClaudeConsoleAccounts.secretName(orgA)))
+        let storedHeaderAfterS2 = try JSONDecoder().decode(SiteCookieSession.self, from: storedAfterS2).header(now: clock.now)
+
+        // Arrange 2: orgB is listed BEFORE orgA, both share S0. Keychain locks mid-request while orgA rotates S0->S1
+        // so only orgA carries pending S0->S1 (orgB stays at S0). Next refresh must run orgA before orgB on one
+        // serial chain, persisting S1 to orgB so orgB never sends stale S0.
+        let sharedTwoOrgs = json("""
+        [
+          { "uuid": "\(orgB)", "name": "Org B", "capabilities": ["api"] },
+          { "uuid": "\(orgA)", "name": "Org A", "capabilities": ["api"] }
+        ]
+        """)
+        var routes2: [String: HTTPReply] = [
+            "\(cookieA) /api/organizations": sharedTwoOrgs,
+            "\(cookieA) /api/organizations/\(orgB)/prepaid/credits": credits(left: 20_000),
+            "\(cookieA) /api/organizations/\(orgA)/prepaid/credits": credits(left: 10_000),
+            "\(cookieA) /api/bootstrap": bootstrap("fake-shared@example.invalid")
+        ]
+        let scripted2 = transport(routes2)
+        let hooked2 = HookedSiteTransport(scripted2)
+        let secrets2 = CountingSecretStore()
+        let accounts2 = ClaudeConsoleAccounts(
+            defaults: isolatedDefaults(), secrets: secrets2,
+            cookies: ScriptedSiteCookieStore([session("a")]),
+            transport: hooked2, userAgent: "MyUsage/9.9.9", clock: { clock.now }
+        )
+        _ = await accounts2.connect(now: clock.now)
+
+        // First refresh: orgB succeeds with S0; when orgA runs, lock Keychain mid-request while orgA rotates S0->S1.
+        routes2["\(cookieA) /api/organizations/\(orgA)/prepaid/credits"] = HTTPReply(
+            status: 200,
+            cookies: [ReplyCookie(name: "sessionKey", value: "fake-session-s1", expires: renewedUntil)],
+            body: credits(left: 10_500).body
+        )
+        routes2["\(s1Header) /api/organizations/\(orgA)/prepaid/credits"] = credits(left: 11_000)
+        routes2["\(s1Header) /api/organizations/\(orgB)/prepaid/credits"] = credits(left: 19_000)
+        scripted2.answer(routeHandler(routes2))
+        hooked2.beforeAnswering { [secrets2, orgA] request in
+            if request.url?.path == "/api/organizations/\(orgA)/prepaid/credits" {
+                secrets2.failLoads(with: .locked)
+                secrets2.failSilentUpdates(with: .locked)
+            }
+        }
+        _ = await accounts2.refresh(.refresh, now: clock.now)
+
+        // Unlock Keychain and revoke S0 on the server: if orgB ran before orgA, orgB would send S0 and fail.
+        hooked2.beforeAnswering(nil)
+        secrets2.failLoads(with: nil)
+        secrets2.failSilentUpdates(with: nil)
+        routes2["\(cookieA) /api/organizations/\(orgA)/prepaid/credits"] = endedSession()
+        routes2["\(cookieA) /api/organizations/\(orgB)/prepaid/credits"] = endedSession()
+        scripted2.answer(routeHandler(routes2))
+        let beforeSecondRefresh = scripted2.requests.count
+
+        // Act 2
+        let serialOutcome = await accounts2.refresh(.scheduled, now: clock.now)
+        let secondRefreshRequests = Array(scripted2.requests.dropFirst(beforeSecondRefresh))
+        let storedOrgB = try XCTUnwrap(secrets2.load(ClaudeConsoleAccounts.secretName(orgB)))
+        let storedOrgBHeader = try JSONDecoder().decode(SiteCookieSession.self, from: storedOrgB).header(now: clock.now)
+
+        // Assert
+        XCTAssertEqual(storedHeaderAfterS2, externalTHeader, "Pending S1->S2 rotation must not overwrite external Keychain credential T.")
+        XCTAssertNotEqual(storedHeaderAfterS2, s2Header)
+        XCTAssertEqual(serialOutcome.snapshot.problems, [:])
+        XCTAssertEqual(leftOnEachCard(serialOutcome.snapshot.cards), ["$190.00 left", "$110.00 left"])
+        XCTAssertEqual(storedOrgBHeader, s1Header)
+        XCTAssertEqual(
+            secondRefreshRequests.map { "\($0.value(forHTTPHeaderField: "Cookie") ?? "") \($0.url?.path ?? "")" },
+            [
+                "\(s1Header) /api/organizations/\(orgA)/prepaid/credits",
+                "\(s1Header) /api/organizations/\(orgB)/prepaid/credits"
+            ],
+            "Pending rotation owner orgA must run before sibling orgB on the same chain so orgB never sends stale S0."
+        )
     }
 }
 
