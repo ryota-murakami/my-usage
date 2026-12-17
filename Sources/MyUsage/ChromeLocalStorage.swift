@@ -205,11 +205,8 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
                 expiredCount += 1
                 continue
             }
-            let token = OpenAIChromeToken(
-                accessToken: accessToken,
-                expiresAt: expDate,
-                profileName: profileFolder.lastPathComponent
-            )
+            let token = OpenAIChromeToken(accessToken: accessToken, expiresAt: expDate,
+                                          profileName: profileFolder.lastPathComponent)
             found.append((index, token))
         }
 

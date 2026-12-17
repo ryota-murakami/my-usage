@@ -495,8 +495,8 @@ actor OpenAIAccounts: QuotaSource {
         recoveryIdle = nil
         let tokens: [OpenAIChromeToken]
         do {
-            tokens = try await localStorage.tokens(in: directory, origin: OpenAIUsage.origin,
-                                                   key: OpenAIUsage.storageKey, now: now)
+            tokens = try await localStorage.tokens(in: directory, origin: OpenAIUsage.origin, key: OpenAIUsage.storageKey,
+                                                   now: now)
         } catch ChromeStoreError.permissionNeeded {
             return ended(.permissionNeeded)
         } catch ChromeStoreError.dataBlocked {
@@ -630,9 +630,8 @@ actor OpenAIAccounts: QuotaSource {
                 guard orgBudget > 0 else { tokenUnchecked = true; break }
                 let orgLimit = min(Self.pressRequestLimit, orgBudget)
 
-                let (creditsOutcome, badgeFetch) = await fetchBilling(
-                    session: login.session, organization: organization.id, limit: orgLimit, account: nil
-                )
+                let (creditsOutcome, badgeFetch) = await fetchBilling(session: login.session, organization: organization.id,
+                                                                      limit: orgLimit, account: nil)
                 let badge: String?
                 if case .loaded(let value) = badgeFetch { badge = value } else { badge = nil }
                 let reading: OpenAIUsage.Credits
@@ -857,12 +856,9 @@ actor OpenAIAccounts: QuotaSource {
                         let orgBudget = deadline.timeIntervalSince(clock())
                         guard orgBudget > 0 else { hadTransientFailure = true; break }
 
-                        let (creditsOutcome, badgeFetch) = await fetchBilling(
-                            session: login.session,
-                            organization: organization.id,
-                            limit: min(Self.pressRequestLimit, orgBudget),
-                            account: organization.id
-                        )
+                        let (creditsOutcome, badgeFetch) = await fetchBilling(session: login.session, organization: organization.id,
+                                                                              limit: min(Self.pressRequestLimit, orgBudget),
+                                                                              account: organization.id)
                         let reading: OpenAIUsage.Credits
                         switch creditsOutcome {
                         case .rejected:
@@ -1039,12 +1035,8 @@ actor OpenAIAccounts: QuotaSource {
     ///
     /// Cancels the best-effort `subscription` task immediately when `credit_grants` fails (e.g. `401`) so a slow
     /// subscription endpoint never delays error handling or silent recovery.
-    private func fetchBilling(
-        session: OpenAIUsage.Session,
-        organization: String,
-        limit: TimeInterval,
-        account: String?
-    ) async -> (credits: Fetch, badge: BadgeFetch) {
+    private func fetchBilling(session: OpenAIUsage.Session, organization: String, limit: TimeInterval,
+                              account: String?) async -> (credits: Fetch, badge: BadgeFetch) {
         let creditsReq = OpenAIUsage.creditGrantsRequest(session: session, organization: organization, userAgent: userAgent)
         let subscriptionReq = OpenAIUsage.subscriptionRequest(session: session, organization: organization, userAgent: userAgent)
         let subscriptionTask = Task { await self.send(subscriptionReq, limit: limit, account: nil) }
