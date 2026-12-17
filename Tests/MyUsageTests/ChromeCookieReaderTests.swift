@@ -814,16 +814,26 @@ final class ChromeCookieReaderTests: XCTestCase {
         try mixedChrome.setCookie(profile: "Profile 1", hostKey: "app.coderabbit.ai", name: "cr-session",
                                   value: "fake-v10-wrong-key", expires: inThreeDays, encryptedWith: "fake-other-password",
                                   encryptionPrefix: "v10")
+        // Arrange 3: Valid v10 beside v11 -> returns valid v10 session without failing.
+        let validBesideV11Chrome = try makeFakeChrome(password: password)
+        try validBesideV11Chrome.setCookie(profile: "Default", hostKey: "app.coderabbit.ai", name: "cr-session",
+                                           value: "fake-v11-session", expires: inThreeDays, encryptedWith: password,
+                                           encryptionPrefix: "v11")
+        try validBesideV11Chrome.setCookie(profile: "Profile 1", hostKey: "app.coderabbit.ai", name: "cr-session",
+                                           value: "fake-v10-valid", expires: inThreeDays, encryptedWith: password,
+                                           encryptionPrefix: "v10")
 
         // Act
         var v11Error: Error?
         do { _ = try await codeRabbitStore(v11Chrome).sessions(interactive: false, now: now) } catch { v11Error = error }
         var mixedError: Error?
         do { _ = try await codeRabbitStore(mixedChrome).sessions(interactive: false, now: now) } catch { mixedError = error }
+        let validSessions = try await codeRabbitStore(validBesideV11Chrome).sessions(interactive: false, now: now)
 
         // Assert
         XCTAssertEqual(v11Error as? ChromeStoreError, .unreadable(code: "chrome:unsupported_encryption"))
         XCTAssertEqual(mixedError as? ChromeStoreError, .unreadable(code: "chrome:decrypt"))
+        XCTAssertEqual(validSessions, [SessionCredential(value: "fake-v10-valid", expires: inThreeDays)])
     }
 
     // MARK: Helpers

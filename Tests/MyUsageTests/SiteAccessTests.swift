@@ -635,4 +635,64 @@ final class SiteAccessTests: XCTestCase {
         XCTAssertEqual(partialScan.sessions.map { $0.header(now: now) }, ["sessionKey=fake-v10-good"])
         XCTAssertTrue(partialScan.hadPartialFailure)
     }
+
+    // Value: protects=IsolatedChromeSignIn.removeDirectoryWhenUnlocked removes unlocked dirs immediately on zero delay,
+    //   waits for a live SingletonLock to release before background removal, malformed SingletonLock fails closed,
+    //   processStartTime rejects non-positive PIDs, and OpenAIAccounts keeps default Chrome cookie protection;
+    //   fails_when=cleanup deletes a live locked dir, leaks after lock clears, or OpenAI opts into legacy v10 flag;
+    //   why_new=Step 7 coverage gap (#85); seam=none; no_claim=real Chrome SingletonLock creation timing
+    func testIsolatedChromeRemoveDirectoryWhenUnlockedAndMalformedLockHandling() async throws {
+        // Arrange
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("myusage-cleanup-\(UUID().uuidString)", isDirectory: true)
+        let immediateDir = root.appendingPathComponent("immediate", isDirectory: true)
+        let delayedDir = root.appendingPathComponent("delayed", isDirectory: true)
+        let malformedDir = root.appendingPathComponent("malformed", isDirectory: true)
+        try fm.createDirectory(at: immediateDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: delayedDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: malformedDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let liveLock = delayedDir.appendingPathComponent("SingletonLock")
+        try fm.createSymbolicLink(atPath: liveLock.path, withDestinationPath: "localhost-\(getpid())")
+        let malformedLock = malformedDir.appendingPathComponent("SingletonLock")
+        try fm.createSymbolicLink(atPath: malformedLock.path, withDestinationPath: "no-pid-here")
+
+        let openAI = OpenAIAccounts(
+            defaults: isolatedDefaults(),
+            secrets: CountingSecretStore(),
+            localStorage: EmptyOpenAILocalStorageStore(),
+            transport: ScriptedSiteTransport { _ in HTTPReply(status: 200, body: Data()) },
+            userAgent: "MyUsage/9.9.9"
+        )
+
+        // Act 1: Immediate deletion removes unlocked dir synchronously; malformed lock fails closed.
+        IsolatedChromeSignIn.removeDirectoryWhenUnlocked(immediateDir, initialDelay: .zero)
+        let malformedLocked = IsolatedChromeSignIn.isLocked(malformedDir)
+        let malformedPID = IsolatedChromeSignIn.singletonLockPID(in: malformedDir)
+        let zeroStartTime = IsolatedChromeSignIn.processStartTime(for: 0)
+
+        // Act 2: Start delayed removal while live lock is held, confirm dir still exists, then release lock and poll.
+        IsolatedChromeSignIn.removeDirectoryWhenUnlocked(
+            delayedDir,
+            initialDelay: .milliseconds(20),
+            pollInterval: .milliseconds(20),
+            maxAttempts: 100
+        )
+        let lockedBeforeRelease = IsolatedChromeSignIn.isLocked(delayedDir)
+        try fm.removeItem(at: liveLock)
+        let deadline = Date().addingTimeInterval(2.0)
+        while fm.fileExists(atPath: delayedDir.path), Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+
+        // Assert
+        XCTAssertFalse(fm.fileExists(atPath: immediateDir.path))
+        XCTAssertTrue(malformedLocked)
+        XCTAssertNil(malformedPID)
+        XCTAssertNil(zeroStartTime)
+        XCTAssertTrue(lockedBeforeRelease)
+        XCTAssertFalse(fm.fileExists(atPath: delayedDir.path))
+        XCTAssertFalse(openAI.needsLegacyCookieEncryptionForIsolatedSignIn)
+    }
 }

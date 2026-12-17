@@ -1566,6 +1566,15 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         cookies.failIsolated(.unreadable(code: ChromeCookieReader.unsupportedEncryptionCode), in: isolatedDir)
         let isoV11 = await accounts.connectIsolated(in: isolatedDir, now: ManualClock().now)
 
+        // Act 4: With 0 stored accounts, main-Chrome chrome:unsupported_encryption does NOT launch isolated sign-in.
+        let emptyCookies = ScriptedSiteCookieStore([], supportsIsolatedSignIn: true)
+        emptyCookies.fail(.unreadable(code: ChromeCookieReader.unsupportedEncryptionCode))
+        let emptyAccounts = ClaudeConsoleAccounts(
+            defaults: isolatedDefaults(), secrets: CountingSecretStore(), cookies: emptyCookies,
+            transport: transport([:]), userAgent: "MyUsage/9.9.9", clock: { ManualClock().now }
+        )
+        let emptyV11 = await emptyAccounts.connect(now: ManualClock().now)
+
         // Assert
         XCTAssertTrue(accounts.needsLegacyCookieEncryptionForIsolatedSignIn)
         XCTAssertTrue(fallbackToIsolated.launchIsolatedSignIn)
@@ -1580,6 +1589,9 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertFalse(load3.launchIsolatedSignIn)
         XCTAssertEqual(isoV11.result, .unexpected(code: ChromeCookieReader.unsupportedEncryptionCode))
         XCTAssertFalse(isoV11.launchIsolatedSignIn)
+        XCTAssertEqual(emptyV11.result, .unexpected(code: ChromeCookieReader.unsupportedEncryptionCode))
+        XCTAssertFalse(emptyV11.launchIsolatedSignIn)
+        XCTAssertEqual(emptyV11.events, [ProviderEvent(account: nil, code: .unexpected, detail: "error=chrome:unsupported_encryption")])
     }
 
     // Value: protects=Claude Console silent recovery uses updateSilently (never save), preserves a locked Keychain
@@ -1590,8 +1602,9 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
     func testSilentRecoveryAndCookieRotationUseUpdateSilentlyAndHandleLockedOrMissingKeychainCleanly() async throws {
         // Arrange 1: Locked Keychain during silent recovery -> preserves stored bytes and marks .keychainLocked.
         let cookieA2 = "sessionKey=fake-session-a2"
-        var all = routes(cookieA, orgA, email: "fake-a@example.invalid")
+        let baseRoutes = routes(cookieA, orgA, email: "fake-a@example.invalid")
             .merging(routes(cookieA2, orgA, email: "fake-a@example.invalid", left: 14_000)) { $1 }
+        var all = baseRoutes
         let scripted = transport(all)
         let fakes = make(sessions: [session("a")], transport: scripted)
         _ = await fakes.accounts.connect(now: fakes.clock.now)
@@ -1630,6 +1643,34 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         // Act 3
         let missingSecretOutcome = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
 
+        // Arrange 4: updateSilently throws keychain:missing during recovery -> logs unexpected error=keychain:missing,
+        // keeps signInEnded, and caches recoveryIdle so unchanged stamp skips next scheduled scan.
+        let missingUpdateTransport = transport(baseRoutes)
+        let missingUpdateFakes = make(sessions: [session("a")], transport: missingUpdateTransport)
+        _ = await missingUpdateFakes.accounts.connect(now: missingUpdateFakes.clock.now)
+        missingUpdateTransport.answer(routeHandler(all))
+        missingUpdateFakes.cookies.hold([session("a2")])
+        missingUpdateFakes.cookies.setStamp("stamp-missing")
+        missingUpdateFakes.secrets.failSilentUpdates(with: .failed(code: "keychain:missing"))
+        let missingUpdateFirst = await missingUpdateFakes.accounts.refresh(.scheduled, now: missingUpdateFakes.clock.now)
+        let readsAfterMissingUpdate = missingUpdateFakes.cookies.readCount
+        _ = await missingUpdateFakes.accounts.refresh(.scheduled, now: missingUpdateFakes.clock.now)
+        let readsAfterSecondMissingUpdate = missingUpdateFakes.cookies.readCount
+
+        // Arrange 5: updateSilently throws generic keychain:update:-25300 -> logs unexpected error, sets transient
+        // failure so unchanged stamp retries on the next scheduled refresh.
+        let genericUpdateTransport = transport(baseRoutes)
+        let genericUpdateFakes = make(sessions: [session("a")], transport: genericUpdateTransport)
+        _ = await genericUpdateFakes.accounts.connect(now: genericUpdateFakes.clock.now)
+        genericUpdateTransport.answer(routeHandler(all))
+        genericUpdateFakes.cookies.hold([session("a2")])
+        genericUpdateFakes.cookies.setStamp("stamp-generic")
+        genericUpdateFakes.secrets.failSilentUpdates(with: .failed(code: "keychain:update:-25300"))
+        let genericUpdateFirst = await genericUpdateFakes.accounts.refresh(.scheduled, now: genericUpdateFakes.clock.now)
+        let readsAfterGenericUpdate = genericUpdateFakes.cookies.readCount
+        _ = await genericUpdateFakes.accounts.refresh(.scheduled, now: genericUpdateFakes.clock.now)
+        let readsAfterSecondGenericUpdate = genericUpdateFakes.cookies.readCount
+
         // Assert
         XCTAssertEqual(fakes.secrets.saveCount, savesAfterConnect, "Background recovery/rotation must never call secrets.save.")
         XCTAssertGreaterThan(fakes.secrets.silentUpdateCount, 0)
@@ -1640,6 +1681,12 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(bytesAfterLockedRotation, originalBytes)
         XCTAssertEqual(missingSecretOutcome.snapshot.problems, [orgA: .signInEnded])
         XCTAssertEqual(fakes.cookies.readCount, readsBeforeMissing, "Missing Keychain item must skip silent Chrome recovery.")
+        XCTAssertEqual(missingUpdateFirst.snapshot.problems, [orgA: .signInEnded])
+        XCTAssertTrue(missingUpdateFirst.events.contains(ProviderEvent(account: 1, code: .unexpected, detail: "error=keychain:missing")))
+        XCTAssertEqual(readsAfterSecondMissingUpdate, readsAfterMissingUpdate, "Non-transient keychain:missing caches recoveryIdle.")
+        XCTAssertEqual(genericUpdateFirst.snapshot.problems, [orgA: .signInEnded])
+        XCTAssertTrue(genericUpdateFirst.events.contains(ProviderEvent(account: 1, code: .unexpected, detail: "error=keychain:update:-25300")))
+        XCTAssertEqual(readsAfterSecondGenericUpdate, readsAfterGenericUpdate + 1, "Transient Keychain update error must retry.")
     }
 
     // Value: protects=ABA remove-and-readd during an in-flight refresh or silent recovery blocks stale card writes,
