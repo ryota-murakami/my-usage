@@ -330,4 +330,81 @@ final class KeychainStoreTests: XCTestCase {
         XCTAssertEqual(keychain.operations, ["read", "update", "delete", "add"])
         XCTAssertEqual(try store.load("muse"), Data("fake-new".utf8))
     }
+
+    // MARK: Non-interactive silent update (background recovery)
+
+    // Value: protects=updateSilently updates an unlocked item owned by this build in place without prompting;
+    //   fails_when=updateSilently prompts macOS, deletes the item, or fails to replace the stored bytes;
+    //   no_claim=real macOS login keychain ACLs (FakeKeychain seam)
+    func testUpdateSilentlyReplacesExistingOwnedItemInPlaceWithoutPrompting() throws {
+        // Arrange
+        let keychain = FakeKeychain()
+        keychain.hold(Data("sess-fake-old".utf8), service: service, account: "openai:org-fake1234",
+                      label: "MyUsage OpenAI session")
+        let store = KeychainSecretStore(keychain: keychain)
+
+        // Act
+        try store.updateSilently(Data("sess-fake-new".utf8), account: "openai:org-fake1234",
+                                 label: "MyUsage OpenAI session")
+
+        // Assert
+        XCTAssertEqual(keychain.operations, ["update"])
+        XCTAssertEqual(keychain.item(service: service, account: "openai:org-fake1234"),
+                       FakeKeychain.Item(data: Data("sess-fake-new".utf8), label: "MyUsage OpenAI session",
+                                         created: 1, ownedByThisBuild: true))
+        XCTAssertEqual(keychain.callsThatCouldAsk, [])
+        XCTAssertEqual(keychain.prompts, 0)
+    }
+
+    // Value: protects=updateSilently throws VaultError.locked without deleting, re-adding, or prompting when an item
+    //   is locked or owned by another signature; fails_when=silent recovery deletes the locked Keychain item or shows
+    //   a macOS password prompt; no_claim=real macOS login keychain lock states (FakeKeychain seam)
+    func testUpdateSilentlyThrowsLockedWithoutDeletingOrPromptingForLockedItem() throws {
+        // Arrange
+        let keychain = FakeKeychain()
+        keychain.hold(Data("sess-fake-old".utf8), service: service, account: "openai:org-fake1234",
+                      label: "MyUsage OpenAI session", ownedByThisBuild: false)
+        let store = KeychainSecretStore(keychain: keychain)
+
+        // Act
+        var thrown: Error?
+        do {
+            try store.updateSilently(Data("sess-fake-new".utf8), account: "openai:org-fake1234",
+                                     label: "MyUsage OpenAI session")
+        } catch {
+            thrown = error
+        }
+
+        // Assert
+        XCTAssertEqual(thrown as? VaultError, .locked)
+        XCTAssertEqual(keychain.operations, ["update"])
+        XCTAssertEqual(keychain.prompts, 0)
+        XCTAssertEqual(keychain.callsThatCouldAsk, [])
+        XCTAssertEqual(keychain.item(service: service, account: "openai:org-fake1234")?.data,
+                       Data("sess-fake-old".utf8))
+    }
+
+    // Value: protects=updateSilently throws keychain:missing and never creates a new item when the account was
+    //   removed; fails_when=silent recovery creates an orphaned Keychain item for a removed account;
+    //   no_claim=real macOS login keychain (FakeKeychain seam)
+    func testUpdateSilentlyThrowsKeychainMissingWithoutCreatingItemWhenAbsent() {
+        // Arrange
+        let keychain = FakeKeychain()
+        let store = KeychainSecretStore(keychain: keychain)
+
+        // Act
+        var thrown: Error?
+        do {
+            try store.updateSilently(Data("sess-fake-new".utf8), account: "openai:org-removed",
+                                     label: "MyUsage OpenAI session")
+        } catch {
+            thrown = error
+        }
+
+        // Assert
+        XCTAssertEqual(thrown as? VaultError, .failed(code: "keychain:missing"))
+        XCTAssertEqual(keychain.operations, ["update"])
+        XCTAssertNil(keychain.item(service: service, account: "openai:org-removed"))
+        XCTAssertEqual(keychain.prompts, 0)
+    }
 }

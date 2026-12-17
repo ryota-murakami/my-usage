@@ -152,12 +152,16 @@ struct PopoverView: View {
                 // The icon in the menu bar carries a dot while a sign-in has ended (issue #3).
                 Toggle("Badge Icon When a Sign-In Ends", isOn: $appearance.badgesIcon)
                 // One item per stored account of the further providers, to forget it.
-                let removable = hub.models.flatMap { provider in provider.removals.map { (provider, $0) } }
+                let removable = hub.models.flatMap { provider in
+                    provider.removals.map { removal in
+                        (id: "\(provider.id):\(removal.id)", provider: provider, removal: removal)
+                    }
+                }
                 if !removable.isEmpty {
                     Divider()
-                    ForEach(removable, id: \.1.id) { provider, removal in
-                        Button(removal.title) { provider.remove(removal.id) }
-                            .disabled(!removal.enabled)
+                    ForEach(removable, id: \.id) { entry in
+                        Button(entry.removal.title) { entry.provider.remove(entry.removal.id) }
+                            .disabled(!entry.removal.enabled)
                     }
                 }
                 Divider()

@@ -405,6 +405,7 @@ extension ProviderAccent {
         case .green: return .green
         case .teal: return .teal
         case .orange: return .orange
+        case .mint: return .mint
         }
     }
 }

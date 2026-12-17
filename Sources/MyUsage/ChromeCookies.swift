@@ -181,9 +181,41 @@ struct ChromeCookieReader: Sendable {
     }
 
     /// The URLs in their order, each path once.
-    private static func unique(_ urls: [URL]) -> [URL] {
+    static func unique(_ urls: [URL]) -> [URL] {
         var seen = Set<String>()
         return urls.filter { seen.insert($0.path).inserted }
+    }
+
+    /// Lists Chrome profile folders (`Default`, `Profile *`, `user-*`) across `folders` in deterministic order
+    /// (`Default` first, then lexicographical name order within each root), recording whether any existing root
+    /// failed to enumerate.
+    ///
+    /// Shared by ``ChromeCookieReader`` and ``ChromeLocalStorageReader`` so both apply identical profile filtering
+    /// and missing-vs-unreadable error classification.
+    static func profileFolders(in folders: [URL]) -> (folders: [URL], hadUnreadableFolder: Bool) {
+        var found: [URL] = []
+        var hadUnreadableFolder = false
+        for folder in folders {
+            do {
+                let entries = try FileManager.default.contentsOfDirectory(
+                    at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+                let profileFolders = entries.filter { entry in
+                    guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return false }
+                    let name = entry.lastPathComponent
+                    return name == "Default" || name.hasPrefix("Profile ") || name.hasPrefix("user-")
+                }.sorted { lhs, rhs in
+                    let leftName = lhs.lastPathComponent
+                    let rightName = rhs.lastPathComponent
+                    if leftName == "Default", rightName != "Default" { return true }
+                    if rightName == "Default", leftName != "Default" { return false }
+                    return leftName < rightName
+                }
+                found.append(contentsOf: profileFolders)
+            } catch {
+                if !isMissing(error) { hadUnreadableFolder = true }
+            }
+        }
+        return (found, hadUnreadableFolder)
     }
 
     /// Every cookie database of every Chrome profile, found by SweetCookieKit's rules.
@@ -195,32 +227,16 @@ struct ChromeCookieReader: Sendable {
     /// profiles. The adapters call this before the prompt and again after it; ``ChromeCookieStore/stamp()`` too.
     /// Discovers Chrome profiles while recording whether any existing root folder failed to enumerate.
     private func discoverProfiles() -> (profiles: [ChromeProfile], hadUnreadableFolder: Bool) {
+        let discovered = Self.profileFolders(in: resolveFolders())
         var found: [ChromeProfile] = []
-        var hadUnreadableFolder = false
-        for folder in resolveFolders() {
-            do {
-                let entries = try FileManager.default.contentsOfDirectory(
-                    at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
-                let profileFolders = entries.filter { entry in
-                    guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return false }
-                    let name = entry.lastPathComponent
-                    return name == "Default" || name.hasPrefix("Profile ") || name.hasPrefix("user-")
-                }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-                for profile in profileFolders {
-                    let databases = [profile.appendingPathComponent("Network").appendingPathComponent("Cookies"),
-                                     profile.appendingPathComponent("Cookies")]
-                    for database in databases where FileManager.default.fileExists(atPath: database.path) {
-                        found.append(ChromeProfile(folder: profile, database: database))
-                    }
-                }
-            } catch {
-                let ns = error as NSError
-                let missing = ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoSuchFileError
-                    || ns.domain == NSPOSIXErrorDomain && ns.code == ENOENT
-                if !missing { hadUnreadableFolder = true }
+        for profile in discovered.folders {
+            let databases = [profile.appendingPathComponent("Network").appendingPathComponent("Cookies"),
+                             profile.appendingPathComponent("Cookies")]
+            for database in databases where FileManager.default.fileExists(atPath: database.path) {
+                found.append(ChromeProfile(folder: profile, database: database))
             }
         }
-        return (found, hadUnreadableFolder)
+        return (found, discovered.hadUnreadableFolder)
     }
 
     func profiles() -> [ChromeProfile] {

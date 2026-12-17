@@ -508,4 +508,31 @@ import XCTest
         // Assert
         XCTAssertFalse(appearance.badgesIcon)
     }
+
+    // Value: protects=an ended OpenAI account badges the menu bar icon and names OpenAI (with account label when
+    //   multiple OpenAI orgs exist); fails_when=OpenAI ended sign-ins are omitted from the menu bar dot/tooltip;
+    //   no_claim=AppKit menu bar drawing
+    func testEndedOpenAIAccountBadgesMenuBarIconAndNamesAccountInTooltip() {
+        // Arrange
+        let openAI = ProviderSnapshot(
+            cards: [
+                QuotaCard(id: "org-alpha1111", title: "owner@example.invalid", subtitle: "Personal · alph",
+                          badge: "Tier 4", lines: [], retrieved: Date(timeIntervalSince1970: 1_797_000_000)),
+                QuotaCard(id: "org-beta2222", title: "owner@example.invalid", subtitle: "Personal · beta",
+                          badge: "Tier 4", lines: [], retrieved: Date(timeIntervalSince1970: 1_797_000_000))
+            ],
+            problems: ["org-beta2222": .signInEnded],
+            connected: true
+        )
+
+        // Act
+        let look = MenuBarIcon.look(codeRabbit: .ready, providers: [(OpenAIUsage.text.name, openAI)],
+                                    badgesWhenASignInEnds: true)
+
+        // Assert
+        XCTAssertEqual(look, MenuBarIcon.Look(
+            badged: true,
+            toolTip: "MyUsage\nSign-in ended: OpenAI (owner@example.invalid · Personal · beta)"
+        ))
+    }
 }

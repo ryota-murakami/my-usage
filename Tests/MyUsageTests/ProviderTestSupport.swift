@@ -151,6 +151,7 @@ final class CountingSecretStore: SecretStore, @unchecked Sendable {
     private var items: [String: Data] = [:]
     private var counted = 0
     private var saveError: VaultError?
+    private var silentUpdateError: VaultError?
     private var loadError: VaultError?
     private var deleteError: VaultError?
 
@@ -164,6 +165,7 @@ final class CountingSecretStore: SecretStore, @unchecked Sendable {
     var allBytes: Data { lock.withLock { items.values.reduce(Data(), +) } }
 
     func failSaves(with error: VaultError?) { lock.withLock { saveError = error } }
+    func failSilentUpdates(with error: VaultError?) { lock.withLock { silentUpdateError = error } }
     func failLoads(with error: VaultError?) { lock.withLock { loadError = error } }
     /// Makes every delete fail and keep the item, as macOS does when the owner denies the change.
     func failDeletes(with error: VaultError?) { lock.withLock { deleteError = error } }
@@ -181,6 +183,16 @@ final class CountingSecretStore: SecretStore, @unchecked Sendable {
         try lock.withLock {
             counted += 1
             if let saveError { throw saveError }
+            items[account] = data
+        }
+    }
+
+    func updateSilently(_ data: Data, account: String, label: String) throws {
+        try lock.withLock {
+            counted += 1
+            if let silentUpdateError { throw silentUpdateError }
+            if let saveError { throw saveError }
+            guard items[account] != nil else { throw VaultError.failed(code: "keychain:missing") }
             items[account] = data
         }
     }

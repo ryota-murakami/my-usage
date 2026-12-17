@@ -8,6 +8,7 @@ MyUsage is a personal Apple Silicon menu bar app. Click its icon in the menu bar
 - **Muse**: how much of your weekly allowance is used, and the time until it resets.
 - **Antigravity**: for **Gemini Models**, **Gemini 4 Argon** (when reported), and **Claude and GPT models**, the share left of the weekly limit and of the five-hour limit, and the time until each resets, read through Google's official `agy` CLI (`>= 1.5.22`) in the same way as [OpenUsage](https://github.com/robinebers/openusage).
 - **Vercel**: for the **Laststance** team, Pro plan included credit and daily spend bar-line chart, **Vercel Marketplace** (Neon, Upstash, etc.) daily spend bar-line chart with no quota gauge, and **AI Gateway** free-tier / paid credit gauge with daily spend bar-line chart, read via Vercel's official FOCUS v1.3 Billing Charges API (`GET /v1/billing/charges`) and AI Gateway Credits API.
+- **OpenAI**: the API credit balance and active credit grants (such as ChatGPT subscription-linked promotional credits and purchased prepaid credits) of your OpenAI organizations, for every OpenAI account you add. Each grant shows what is left and the time until it ends, and the last row is the total balance.
 
 Drag any section's grip handle up or down to reorder sections in the popover, like [OpenUsage](https://github.com/robinebers/openusage). It works with Google Chrome closed, and it follows macOS Appearance unless you choose Light or Dark in the **…** menu. Up to version 1.3 it had another bundle identifier: install [1.5.0](https://github.com/ryota-murakami/my-usage/releases/tag/v1.5.0) over it first, which moves what it stored.
 
@@ -34,6 +35,7 @@ open /Applications/MyUsage.app --args --show
 | Muse | **Connect Muse** | `muse.ai` |
 | Antigravity | **Connect Antigravity** | Nothing in Chrome: install Google's official `agy` CLI (`>= 1.5.22`), sign in with Google in your browser, and paste the code or callback link |
 | Vercel | **Connect Vercel** | Nothing in Chrome: paste a Vercel API token scoped to the **Laststance** team |
+| OpenAI | **Add Account** | `platform.openai.com` for the first account; pressing **Add Account** when an account is already stored opens an isolated Chrome window so existing accounts stay signed in |
 
 At the first press of **Use Chrome Sign-In** (CodeRabbit), **Add Account** (Claude Console), or **Connect Muse**:
 
@@ -130,6 +132,14 @@ These are the requests the Console's own Billing page sends. Anthropic does not 
   - `https://ai-gateway.vercel.sh/v1/credits?teamId=…` (AI Gateway free-tier / paid credit balance and total used).
 - The `User-Agent` is `MyUsage/<version>`. Choosing **Disconnect Vercel** deletes the Keychain item before clearing preferences; if macOS refuses deletion, the card stays and says so.
 
+### For OpenAI
+
+- When you press **Add Account**, MyUsage reads `localStorage["oai-auth:onboard"]` directly from Chrome's unencrypted Local Storage LevelDB files (`~/Library/Application Support/Google/Chrome/<profile>/Local Storage/leveldb/`) without prompting for Chrome's "Chrome Safe Storage" Keychain password and without ever reading or rotating Chrome's `refreshToken`.
+- It exchanges the `accessToken` once via `POST https://api.openai.com/v1/dashboard/onboarding/login` (`{"app":"api"}`) for an independent `sess-...` session token and stores that session in the login Keychain under service `io.laststance.MyUsage`, account `openai:<organization id>`, labelled "MyUsage OpenAI session". Up to eight organizations can be connected.
+- Normal refreshes send read-only `GET` requests to `https://api.openai.com/v1/dashboard/billing/credit_grants` and `https://api.openai.com/v1/dashboard/billing/subscription` with `Authorization: Bearer sess-...` and `OpenAI-Organization: <org id>` (`User-Agent: MyUsage/<version>`), so refreshes work with Chrome closed.
+- Preferences (`openai-accounts-v1`) hold only organization metadata, email address, and the last cards — never `accessToken` or `sess-...`.
+- If a stored account's session ends, a refresh silently checks Chrome's Local Storage and updates the existing Keychain item non-interactively (never prompting macOS on a locked keychain, never adding unconnected organizations, and never reviving removed accounts). Accounts added solely through an isolated Chrome window have no persistent Chrome profile on disk after Chrome exits, so once expired you reconnect them by pressing **Add Account**.
+
 ### For CodeRabbit CLI
 
 - CodeRabbit CLI is read through the official `coderabbit` CLI (`coderabbit usage --agent`), in a section separate from GitHub PR CodeRabbit Personal Usage. MyUsage looks in no Chrome cookie store, no Keychain item, and never reads or modifies `~/.coderabbit/auth.json`.
@@ -151,7 +161,7 @@ While a sign-in has ended, the icon in the menu bar has a small dot in its top-r
 
 ## Read the popover
 
-MyUsage reads CodeRabbit, CodeRabbit CLI, Claude Console, Muse, and Vercel when you open the popover and a reading is older than a minute, when you press **Refresh**, and in the background every 30 minutes while the Mac is awake. Antigravity never polls on background timers or wake; it reads at sign-in, when you press **Refresh**, and when you open the popover after five minutes (or after a shown reset time passes). When the sections are taller than the screen they scroll, and the title and **Refresh** stay in place. Drag any section's grip handle vertically to reorder sections; your custom order is saved across launches and can be restored from **Reset Section Order** in the **…** menu.
+MyUsage reads CodeRabbit, CodeRabbit CLI, Claude Console, Muse, Vercel, and OpenAI when you open the popover and a reading is older than a minute, when you press **Refresh**, and in the background every 30 minutes while the Mac is awake. Antigravity never polls on background timers or wake; it reads at sign-in, when you press **Refresh**, and when you open the popover after five minutes (or after a shown reset time passes). When the sections are taller than the screen they scroll, and the title and **Refresh** stay in place. Drag any section's grip handle vertically to reorder sections; your custom order is saved across launches and can be restored from **Reset Section Order** in the **…** menu.
 
 ### The CodeRabbit section
 
@@ -159,7 +169,7 @@ MyUsage reads CodeRabbit, CodeRabbit CLI, Claude Console, Muse, and Vercel when 
 - **Daily activity** opens on the day with the most events across all three outcomes. The latest date wins a tie. Hover or click a bar, or focus the chart and use the arrow keys, to inspect another day. Open the date range to read its exact endpoints and time zone. Every calendar day across the declared window that CodeRabbit's history leaves out (including leading, interior, and trailing zero-review days) is drawn as a day with 0 reviews.
 - The title **Daily activity** folds the chart away, so that all sections fit on a smaller screen, and unfolds it again. MyUsage remembers the choice.
 - A reading older than the last read is dimmed and labelled "Last saved reading", or "Last reading from this session" when it could not be saved. A reading restored at launch looks the same until the first read of the run verifies it. The chart's labels and its date range keep full strength.
-- **Open Personal Usage ↗** opens the official page in Google Chrome. **Open Claude Console ↗** and **Open Muse ↗** open their pages in Google Chrome, while **Open Vercel Usage ↗** and **Install CodeRabbit CLI ↗** / **Install Antigravity CLI ↗** open in your default browser. **Show Links to Each Service** in the **…** menu hides or shows section links.
+- **Open Personal Usage ↗** opens the official page in Google Chrome. **Open Claude Console ↗**, **Open Muse ↗**, and **Open OpenAI Billing ↗** open their pages in Google Chrome, while **Open Vercel Usage ↗** and **Install CodeRabbit CLI ↗** / **Install Antigravity CLI ↗** open in your default browser. **Show Links to Each Service** in the **…** menu hides or shows section links.
 
 ### The CodeRabbit CLI section
 
@@ -198,10 +208,17 @@ MyUsage reads CodeRabbit, CodeRabbit CLI, Claude Console, Muse, and Vercel when 
   - **AI Gateway**: free-tier (`$5` free credit) or paid credit gauge, paired with a colored daily spend bar-line chart.
 - **Disconnect Vercel** in the **…** menu deletes the Keychain token and saved cards.
 
+### The OpenAI section
+
+- There is one card per OpenAI organization (up to eight). Its title is the e-mail address of the sign-in (or the organization's title when no address is reported), with a **Tier N** or plan badge from `subscription` when available. Duplicate titles show the organization title (or 4 characters after `org-`) on a subtitle line underneath.
+- Each active credit grant with remaining credit appears as a mint gauge (`ChatGPT credit`, `Purchased credit`, or `Promotional credit`) ordered soonest expiry first, up to six rows (extra grants fold into **More grants**). Countdowns turn orange in the last 72 hours while credit remains.
+- The last row is **Total balance** (or **Unpaid balance** when `total_available` is negative).
+- Choose **Remove OpenAI (…)** in the **…** menu to delete that organization's Keychain session and saved card.
+
 ### Cards that could not be refreshed, and the menu
 
 - A card that could not be refreshed stays, dimmed, with **Not refreshed** beside its title and, under the title, one sentence that says what to do and the date of its last reading, so that VoiceOver reads them before the amounts. One account's failure does not change another account's card.
-- The **…** menu sets the look first. **Theme** is **Liquid Glass** (each section on a translucent card, the default) or **Classic** (the flat look and background up to 1.4). **Appearance** is the same as macOS, Light or Dark. **Frosted Background** blurs what lies behind the popover, and **Background Opacity** sets how much of it shows, from 100 % to 40 %; both belong to Liquid Glass, which also keeps the Console's line on adding another account in the tooltip of **Add Account**. **Gauge** switches every quota bar and its percentage label across all sections between **Used** (fills up as quota is consumed, the default) and **Remaining** (drains down as quota is consumed), while keeping warning colours anchored to high usage. Each meter has a gauge as wide as its card, orange for CodeRabbit CLI, blue for the Console, violet for Muse, green for Antigravity and teal for Vercel. Allowance gauges turn orange from 70 % used (30 % left) and red from 90 % used (10 % left), and a credit's countdown turns orange in its last 72 hours.
+- The **…** menu sets the look first. **Theme** is **Liquid Glass** (each section on a translucent card, the default) or **Classic** (the flat look and background up to 1.4). **Appearance** is the same as macOS, Light or Dark. **Frosted Background** blurs what lies behind the popover, and **Background Opacity** sets how much of it shows, from 100 % to 40 %; both belong to Liquid Glass, which also keeps the Console's line on adding another account in the tooltip of **Add Account**. **Gauge** switches every quota bar and its percentage label across all sections between **Used** (fills up as quota is consumed, the default) and **Remaining** (drains down as quota is consumed), while keeping warning colours anchored to high usage. Each meter has a gauge as wide as its card, orange for CodeRabbit CLI, blue for the Console, violet for Muse, green for Antigravity, teal for Vercel, and mint for OpenAI. Allowance gauges turn orange from 70 % used (30 % left) and red from 90 % used (10 % left), and a credit's countdown turns orange in its last 72 hours.
 - CodeRabbit's items come first in the **…** menu: "CodeRabbit: signed in until …" with **Renew Sign-In…** under it while a sign-in is stored (see [The CodeRabbit sign-in lasts 72 hours](#the-coderabbit-sign-in-lasts-72-hours)), and **Disconnect CodeRabbit…** once MyUsage holds a sign-in (see [Another CodeRabbit account](#another-coderabbit-account)).
 - The **…** menu also has **Launch at Login**, **Menu Bar Icon**, **Badge Icon When a Sign-In Ends** (on at first), one **Remove …** item for each Console account, one **Disconnect Muse (…)** item for each Muse account and **Disconnect All Muse Accounts** while there are several, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. While a press of **Add Account** or **Connect Muse** runs, its section's items are off, because the press could store the account again. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
 - **Menu Bar Icon** picks the picture of the menu bar item, each shown beside its name: **Gauge Tracks** (four faint tracks with solid levels, the default), **Five Bars** (the app icon's five bars), **Three Bars** (three bold bars), **Pastel Color** (Five Bars in the app icon's blue, sage and apricot) or **Rabbit** (the `hare.fill` rabbit of earlier versions). The item changes at once and keeps the choice after a relaunch. Every picture carries the dot of an ended sign-in. Pastel Color is the only one macOS does not tint, so it keeps its colours on a light or dark menu bar and when pressed, and its dot follows the menu bar's look.
@@ -218,7 +235,7 @@ The full path matters in zsh, where `log` alone is a command of the shell itself
 
 A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.12.5`.
 
-- `provider` is `coderabbit`, `coderabbit_cli`, `claude_console`, `muse`, `antigravity` or `vercel`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
+- `provider` is `coderabbit`, `coderabbit_cli`, `claude_console`, `muse`, `antigravity`, `vercel`, or `openai`. A Console, Muse, or OpenAI line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
 - `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove`, `waiting` and `renew`. `sign_in` is a press of a section's connect or add-account button. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`. `renew` is a look for the new sign-in of **Renew Sign-In…**; a look that finds no session in Chrome ending later than the stored one writes no line, and neither does one that cannot read Chrome, unless that needs your permission.
 - `outcome` is one of the log codes below. The Console and Muse write `ready`, `no_sign_in`, `sign_in_expired`, `permission_needed`, `chrome_data_blocked`, `format_changed`, `unavailable`, `offline` and `unexpected`.
 
@@ -264,6 +281,9 @@ With `format_changed` the card reads "… changed its data. MyUsage needs an upd
 | `vercel_charges` | Vercel | Valid FOCUS v1.3 JSONL charge rows with finite costs and service names from `GET /v1/billing/charges`. |
 | `vercel_credits` | Vercel | Finite `balance` and `total_used` fields from `GET https://ai-gateway.vercel.sh/v1/credits`. |
 | `coderabbit_cli_response` | CodeRabbit CLI | A `status` (`phase: "usage"`) NDJSON payload from `coderabbit usage --agent` with valid counts. |
+| `openai_login` | OpenAI | A valid `sess-...` session token and organization list from `POST /v1/dashboard/onboarding/login`. |
+| `openai_credits` | OpenAI | A finite, in-bounds `total_available` balance and valid grant container from `GET /v1/dashboard/billing/credit_grants`. |
+| `openai_grant_amount` | OpenAI | Non-negative, finite, in-bounds `grant_amount` and `used_amount` values on an OpenAI credit grant. |
 
 With `unavailable` the log line adds `status=<HTTP status>`, or one of these names:
 
@@ -352,6 +372,7 @@ The tests use synthetic responses and fakes for Chrome, the Keychain and the net
 - Muse: open **Settings → General → Usage** in Muse and compare the plan, the used share and the reset date.
 - Antigravity: run `agy usage --json` in a terminal (or compare with OpenUsage) and compare each group's weekly and five-hour share left and reset time.
 - Vercel: run `vercel usage --scope laststance --format json` (or open **Usage** for Laststance on `vercel.com`) and compare the Pro included credit left, Marketplace vendor spend, and AI Gateway credits/spend.
+- OpenAI: open **Settings → Organization → Billing** at `platform.openai.com` and compare the API credit balance, each credit grant's remaining amount and expiration date, and the usage tier badge.
 
 To see the popover in every state without a sign-in, draw them to PNG files:
 

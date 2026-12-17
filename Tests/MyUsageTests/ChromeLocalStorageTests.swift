@@ -1,0 +1,812 @@
+import Foundation
+import XCTest
+@testable import MyUsage
+
+/// Verifies pure-Swift Chrome Local Storage LevelDB reading: `CURRENT`/`MANIFEST` snapshots, compaction retries,
+/// full-key multi-block `.ldb` seeks, hardened Snappy decompression, bounded `.log` WAL framing, per-profile
+/// tombstones, JWT expiry filtering, empty-store stamps, and macOS `EPERM` handling.
+final class ChromeLocalStorageTests: XCTestCase {
+    private let origin = "https://platform.openai.com"
+    private let storageKey = "oai-auth:onboard"
+    private let now = Date(timeIntervalSince1970: 1_797_000_000)
+
+    // MARK: Synthetic LevelDB Fixture Builder
+
+    private func makeTempRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("myusage-ldb-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return root
+    }
+
+    private func makeProfileLevelDB(root: URL, name: String = "Default") throws -> URL {
+        let leveldb = root
+            .appendingPathComponent(name, isDirectory: true)
+            .appendingPathComponent("Local Storage", isDirectory: true)
+            .appendingPathComponent("leveldb", isDirectory: true)
+        try FileManager.default.createDirectory(at: leveldb, withIntermediateDirectories: true)
+        return leveldb
+    }
+
+    private func makeFakeJWT(exp: TimeInterval?) -> String {
+        let header = Data("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let payloadJSON = exp.map { "{\"exp\":\(Int($0)),\"sub\":\"user-fake\"}" } ?? "{\"sub\":\"user-fake\"}"
+        let payload = Data(payloadJSON.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return "\(header).\(payload).fakesig"
+    }
+
+    private func localStorageValueUTF8(accessToken: String, refreshToken: String? = "fake-refresh-never-read") -> Data {
+        var json: [String: Any] = ["accessToken": accessToken]
+        if let refreshToken { json["refreshToken"] = refreshToken }
+        let payload = (try? JSONSerialization.data(withJSONObject: json)) ?? Data()
+        return Data([0x01]) + payload
+    }
+
+    private func localStorageValueUTF16LE(accessToken: String) -> Data {
+        let json = "{\"accessToken\":\"\(accessToken)\"}"
+        var data = Data([0x00])
+        for unit in json.utf16 {
+            let le = unit.littleEndian
+            data.append(UInt8(le & 0xFF))
+            data.append(UInt8(le >> 8))
+        }
+        return data
+    }
+
+    private func appendVarint(_ value: UInt64, to data: inout Data) {
+        var v = value
+        while true {
+            var byte = UInt8(v & 0x7F)
+            v >>= 7
+            if v != 0 { byte |= 0x80 }
+            data.append(byte)
+            if v == 0 { break }
+        }
+    }
+
+    private func appendUInt16LE(_ value: UInt16, to data: inout Data) {
+        data.append(UInt8(value & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+    }
+
+    private func appendUInt32LE(_ value: UInt32, to data: inout Data) {
+        data.append(UInt8(value & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8((value >> 16) & 0xFF))
+        data.append(UInt8((value >> 24) & 0xFF))
+    }
+
+    private func appendUInt64LE(_ value: UInt64, to data: inout Data) {
+        appendUInt32LE(UInt32(value & 0xFFFF_FFFF), to: &data)
+        appendUInt32LE(UInt32(value >> 32), to: &data)
+    }
+
+    private func encodeInternalKey(userKey: Data, seq: UInt64, valueType: UInt8) -> Data {
+        var key = userKey
+        appendUInt64LE((seq << 8) | UInt64(valueType), to: &key)
+        return key
+    }
+
+    private func encodeBlock(entries: [(key: Data, value: Data)]) -> Data {
+        var out = Data()
+        for (key, value) in entries {
+            appendVarint(0, to: &out) // shared = 0
+            appendVarint(UInt64(key.count), to: &out)
+            appendVarint(UInt64(value.count), to: &out)
+            out.append(key)
+            out.append(value)
+        }
+        appendUInt32LE(0, to: &out) // restart offset 0
+        appendUInt32LE(1, to: &out) // num_restarts = 1
+        return out
+    }
+
+    /// Minimal valid Snappy compressor encoding `input` as literals (supports arbitrary payloads for fixtures).
+    private func snappyCompressLiterals(_ input: Data) -> Data {
+        var out = Data()
+        appendVarint(UInt64(input.count), to: &out)
+        var pos = 0
+        while pos < input.count {
+            let chunk = min(input.count - pos, 60)
+            out.append(UInt8((chunk - 1) << 2))
+            out.append(input[pos..<(pos + chunk)])
+            pos += chunk
+        }
+        return out
+    }
+
+    private func encodeSSTableBlock(_ payload: Data, compression: UInt8 = 0, corruptCRC: Bool = false) -> Data {
+        let body = compression == 1 ? snappyCompressLiterals(payload) : payload
+        var withType = body
+        withType.append(compression)
+        var crc = ChromeLocalStorageReader.maskCRC32C(ChromeLocalStorageReader.crc32c(withType))
+        if corruptCRC { crc ^= 0xFFFF }
+        var out = withType
+        appendUInt32LE(crc, to: &out)
+        return out
+    }
+
+    /// Builds a valid `.ldb` SSTable with explicit data blocks (allowing multi-block same-key tests).
+    private func buildSSTable(
+        blocks: [(entries: [(key: Data, value: Data)], compression: UInt8, corruptCRC: Bool)]
+    ) -> Data {
+        var file = Data()
+        var indexEntries: [(key: Data, value: Data)] = []
+
+        for block in blocks {
+            let rawBlock = encodeBlock(entries: block.entries)
+            let offset = UInt64(file.count)
+            let encoded = encodeSSTableBlock(rawBlock, compression: block.compression, corruptCRC: block.corruptCRC)
+            let size = UInt64(encoded.count - 5)
+            file.append(encoded)
+
+            var handle = Data()
+            appendVarint(offset, to: &handle)
+            appendVarint(size, to: &handle)
+            let separator = block.entries.last?.key ?? Data()
+            indexEntries.append((key: separator, value: handle))
+        }
+
+        let metaindexOffset = UInt64(file.count)
+        let metaindexRaw = encodeBlock(entries: [])
+        let metaindexEncoded = encodeSSTableBlock(metaindexRaw, compression: 0)
+        file.append(metaindexEncoded)
+        let metaindexSize = UInt64(metaindexEncoded.count - 5)
+
+        let indexOffset = UInt64(file.count)
+        let indexRaw = encodeBlock(entries: indexEntries)
+        let indexEncoded = encodeSSTableBlock(indexRaw, compression: 1)
+        file.append(indexEncoded)
+        let indexSize = UInt64(indexEncoded.count - 5)
+
+        var footer = Data()
+        appendVarint(metaindexOffset, to: &footer)
+        appendVarint(metaindexSize, to: &footer)
+        appendVarint(indexOffset, to: &footer)
+        appendVarint(indexSize, to: &footer)
+        while footer.count < 40 { footer.append(0) }
+        footer.append(contentsOf: ChromeLocalStorageReader.sstableMagic)
+        file.append(footer)
+        return file
+    }
+
+    /// Encodes one LevelDB WAL/MANIFEST logical record across 32 KiB blocks (`FULL` or `FIRST`/`MIDDLE`/`LAST`).
+    private func appendLogRecord(_ payload: Data, to log: inout Data) {
+        var remaining = payload[...]
+        var isFirst = true
+        repeat {
+            let blockRem = ChromeLocalStorageReader.logBlockSize - (log.count % ChromeLocalStorageReader.logBlockSize)
+            if blockRem < 7 {
+                log.append(Data(repeating: 0, count: blockRem))
+                continue
+            }
+            let avail = blockRem - 7
+            let chunkLen = min(avail, remaining.count)
+            let isLast = chunkLen == remaining.count
+            let recordType: UInt8
+            if isFirst && isLast { recordType = 1 }
+            else if isFirst { recordType = 2 }
+            else if isLast { recordType = 4 }
+            else { recordType = 3 }
+
+            let chunk = remaining.prefix(chunkLen)
+            remaining = remaining.dropFirst(chunkLen)
+            var crcInput = Data([recordType])
+            crcInput.append(chunk)
+            let masked = ChromeLocalStorageReader.maskCRC32C(ChromeLocalStorageReader.crc32c(crcInput))
+            appendUInt32LE(masked, to: &log)
+            appendUInt16LE(UInt16(chunkLen), to: &log)
+            log.append(recordType)
+            log.append(chunk)
+            isFirst = false
+        } while !remaining.isEmpty
+    }
+
+    private func buildWriteBatch(sequence: UInt64, ops: [(put: Bool, key: Data, value: Data)]) -> Data {
+        var batch = Data()
+        appendUInt64LE(sequence, to: &batch)
+        appendUInt32LE(UInt32(ops.count), to: &batch)
+        for op in ops {
+            if op.put {
+                batch.append(1)
+                appendVarint(UInt64(op.key.count), to: &batch)
+                batch.append(op.key)
+                appendVarint(UInt64(op.value.count), to: &batch)
+                batch.append(op.value)
+            } else {
+                batch.append(0)
+                appendVarint(UInt64(op.key.count), to: &batch)
+                batch.append(op.key)
+            }
+        }
+        return batch
+    }
+
+    private func buildVersionEdit(
+        logNumber: UInt64? = nil,
+        prevLogNumber: UInt64? = nil,
+        deletedFiles: [(level: UInt64, number: UInt64)] = [],
+        newFiles: [(level: UInt64, number: UInt64, size: UInt64)] = []
+    ) -> Data {
+        var edit = Data()
+        if let logNumber {
+            appendVarint(2, to: &edit) // kLogNumber
+            appendVarint(logNumber, to: &edit)
+        }
+        if let prevLogNumber {
+            appendVarint(9, to: &edit) // kPrevLogNumber
+            appendVarint(prevLogNumber, to: &edit)
+        }
+        for file in deletedFiles {
+            appendVarint(6, to: &edit) // kDeletedFile
+            appendVarint(file.level, to: &edit)
+            appendVarint(file.number, to: &edit)
+        }
+        for file in newFiles {
+            appendVarint(7, to: &edit) // kNewFile
+            appendVarint(file.level, to: &edit)
+            appendVarint(file.number, to: &edit)
+            appendVarint(file.size, to: &edit)
+            appendVarint(1, to: &edit); edit.append(0x61) // smallest
+            appendVarint(1, to: &edit); edit.append(0x7A) // largest
+        }
+        return edit
+    }
+
+    private func writeManifest(
+        in leveldb: URL,
+        name: String = "MANIFEST-000001",
+        edits: [Data]
+    ) throws {
+        var log = Data()
+        for edit in edits { appendLogRecord(edit, to: &log) }
+        try log.write(to: leveldb.appendingPathComponent(name))
+        try Data("\(name)\n".utf8).write(to: leveldb.appendingPathComponent("CURRENT"))
+    }
+
+    // MARK: 1. CURRENT / MANIFEST Live-File Resolution & Compaction Retries
+
+    // Value: protects=CURRENT/MANIFEST resolution reads only live .ldb files and active/prev .log WALs while
+    //   ignoring deleted stale .ldb files and obsolete .log files; fails_when=stale unreferenced .ldb or old .log
+    //   overrides live LevelDB state; no_claim=real Chrome compaction timing (synthetic LevelDB fixture)
+    func testCurrentAndManifestSnapshotReadsOnlyLiveSSTablesAndActiveWAL() async throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let leveldb = try makeProfileLevelDB(root: root)
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let liveToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 3600)
+        let staleDeletedToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 7200)
+        let oldLogToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 9000)
+
+        // File 000005 is live (seq 10); file 000006 has higher seq (seq 99) but was deleted in MANIFEST!
+        let liveTable = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 10, valueType: 1), localStorageValueUTF8(accessToken: liveToken))],
+            compression: 1, corruptCRC: false
+        )])
+        let deletedTable = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 99, valueType: 1), localStorageValueUTF8(accessToken: staleDeletedToken))],
+            compression: 0, corruptCRC: false
+        )])
+        try liveTable.write(to: leveldb.appendingPathComponent("000005.ldb"))
+        try deletedTable.write(to: leveldb.appendingPathComponent("000006.ldb"))
+
+        // Obsolete log 000003 (< logNumber 10, != prevLogNumber 8) holds seq 150 and MUST be ignored.
+        var obsoleteLog = Data()
+        appendLogRecord(buildWriteBatch(sequence: 150, ops: [(true, keyUTF8, localStorageValueUTF8(accessToken: oldLogToken))]), to: &obsoleteLog)
+        try obsoleteLog.write(to: leveldb.appendingPathComponent("000003.log"))
+
+        // prevLogNumber 000008 IS active (seq 20 > liveTable seq 10) and MUST be read!
+        let prevLogToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 4800)
+        var prevLog = Data()
+        appendLogRecord(buildWriteBatch(sequence: 20, ops: [(true, keyUTF8, localStorageValueUTF8(accessToken: prevLogToken))]), to: &prevLog)
+        try prevLog.write(to: leveldb.appendingPathComponent("000008.log"))
+
+        try writeManifest(in: leveldb, edits: [
+            buildVersionEdit(logNumber: 10, prevLogNumber: 8, newFiles: [(0, 5, UInt64(liveTable.count)), (0, 6, UInt64(deletedTable.count))]),
+            buildVersionEdit(deletedFiles: [(0, 6)])
+        ])
+        let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
+
+        // Act
+        let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(scan.tokens.map(\.accessToken), [prevLogToken])
+        XCTAssertFalse(scan.hadPartialFailure)
+    }
+
+    // Value: protects=compaction rotating CURRENT mid-scan triggers a retry and returns the new consistent snapshot;
+    //   fails_when=reader returns stale data from before CURRENT changed; no_claim=OS scheduler races (deterministic hook)
+    func testCompactionRetryRecoversWhenCurrentChangesMidScan() async throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let leveldb = try makeProfileLevelDB(root: root)
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let oldToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 1800)
+        let newToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 7200)
+
+        let table1 = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 1, valueType: 1), localStorageValueUTF8(accessToken: oldToken))],
+            compression: 0, corruptCRC: false
+        )])
+        let table2 = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 2, valueType: 1), localStorageValueUTF8(accessToken: newToken))],
+            compression: 0, corruptCRC: false
+        )])
+        try table1.write(to: leveldb.appendingPathComponent("000001.ldb"))
+        try table2.write(to: leveldb.appendingPathComponent("000002.ldb"))
+        try writeManifest(in: leveldb, name: "MANIFEST-000001", edits: [
+            buildVersionEdit(logNumber: 3, newFiles: [(0, 1, UInt64(table1.count))])
+        ])
+        let newEdit = buildVersionEdit(logNumber: 4, newFiles: [(0, 2, UInt64(table2.count))])
+        var newManifestLog = Data()
+        appendLogRecord(newEdit, to: &newManifestLog)
+        let manifest2Bytes = newManifestLog
+
+        let reader = ChromeLocalStorageReader(
+            homes: [],
+            extraDataFolders: { [root] },
+            onAfterScanBeforeVerify: { dir, attempt in
+                guard attempt == 0 else { return }
+                try? manifest2Bytes.write(to: dir.appendingPathComponent("MANIFEST-000002"))
+                try? Data("MANIFEST-000002\n".utf8).write(to: dir.appendingPathComponent("CURRENT"))
+            }
+        )
+
+        // Act
+        let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(scan.tokens.map(\.accessToken), [newToken])
+        XCTAssertFalse(scan.hadPartialFailure)
+    }
+
+    // Value: protects=append-only in-place MANIFEST growth while CURRENT stays unchanged triggers a retry and reads
+    //   the newly appended table; fails_when=reader checks only CURRENT and misses in-place MANIFEST edits;
+    //   no_claim=real Chrome compaction timing (deterministic hook)
+    func testCompactionRetryRecoversWhenManifestGrowsInPlaceMidScan() async throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let leveldb = try makeProfileLevelDB(root: root)
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let oldToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 1800)
+        let newToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 7200)
+
+        let table1 = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 1, valueType: 1), localStorageValueUTF8(accessToken: oldToken))],
+            compression: 0, corruptCRC: false
+        )])
+        let table2 = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 5, valueType: 1), localStorageValueUTF8(accessToken: newToken))],
+            compression: 0, corruptCRC: false
+        )])
+        try table1.write(to: leveldb.appendingPathComponent("000001.ldb"))
+        try table2.write(to: leveldb.appendingPathComponent("000002.ldb"))
+        let edit1 = buildVersionEdit(logNumber: 3, newFiles: [(0, 1, UInt64(table1.count))])
+        let edit2 = buildVersionEdit(deletedFiles: [(0, 1)], newFiles: [(0, 2, UInt64(table2.count))])
+        try writeManifest(in: leveldb, name: "MANIFEST-000001", edits: [edit1])
+
+        var updatedManifest = Data()
+        appendLogRecord(edit1, to: &updatedManifest)
+        appendLogRecord(edit2, to: &updatedManifest)
+        let grownManifest = updatedManifest
+
+        let reader = ChromeLocalStorageReader(
+            homes: [],
+            extraDataFolders: { [root] },
+            onAfterScanBeforeVerify: { dir, attempt in
+                guard attempt == 0 else { return }
+                try? grownManifest.write(to: dir.appendingPathComponent("MANIFEST-000001"))
+            }
+        )
+
+        // Act
+        let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(scan.tokens.map(\.accessToken), [newToken])
+        XCTAssertFalse(scan.hadPartialFailure)
+    }
+
+    // Value: protects=exhausting all 3 compaction retries marks the profile unreadable instead of returning stale
+    //   snapshot data; fails_when=reader returns stale data after 3 concurrent manifest mutations;
+    //   no_claim=real Chrome compaction timing (deterministic hook)
+    func testExhaustingAllThreeCompactionRetriesMarksProfileUnreadableWithoutReturningStaleData() async throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let leveldb = try makeProfileLevelDB(root: root)
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let token = makeFakeJWT(exp: now.timeIntervalSince1970 + 3600)
+        let table1 = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 1, valueType: 1), localStorageValueUTF8(accessToken: token))],
+            compression: 0, corruptCRC: false
+        )])
+        try table1.write(to: leveldb.appendingPathComponent("000001.ldb"))
+        let baseEdit = buildVersionEdit(logNumber: 2, newFiles: [(0, 1, UInt64(table1.count))])
+        try writeManifest(in: leveldb, name: "MANIFEST-000001", edits: [baseEdit])
+
+        var rotationLog = Data()
+        appendLogRecord(baseEdit, to: &rotationLog)
+        let noopEdit = buildVersionEdit(logNumber: 2)
+        var extra = Data()
+        appendLogRecord(noopEdit, to: &extra)
+        let appendChunk = extra
+
+        let reader = ChromeLocalStorageReader(
+            homes: [],
+            extraDataFolders: { [root] },
+            onAfterScanBeforeVerify: { dir, _ in
+                let url = dir.appendingPathComponent("MANIFEST-000001")
+                if let existing = try? Data(contentsOf: url) {
+                    try? (existing + appendChunk).write(to: url)
+                }
+            }
+        )
+
+        // Act
+        let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(scan.tokens, [])
+        XCTAssertTrue(scan.hadPartialFailure)
+    }
+
+    // MARK: 2. Full-Key Multi-Block SSTable Seek (UTF-8 & UTF-16LE)
+
+    // Value: protects=SSTable full-key seek continues across block boundaries when identical user keys span multiple
+    //   data blocks; fails_when=reader stops at the first block matching a prefix or misses a newer/tombstone entry
+    //   in a neighboring block; no_claim=none beyond protects
+    func testFullKeyMultiBlockSeekFindsUTF8RecordAcrossSSTableBlockBoundaries() async throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let leveldb = try makeProfileLevelDB(root: root)
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let olderToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 1800)
+        let newerToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 7200)
+        let beforeKey = Data("_https://a.example.invalid\u{00}\u{01}k".utf8)
+        let afterKey = Data("_https://z.example.invalid\u{00}\u{01}k".utf8)
+
+        // Block 0: unrelated beforeKey; Block 1: target key seq 20 (ends with target key);
+        // Block 2: target key seq 10 + afterKey (same user key spans blocks 1 and 2).
+        let sstable = buildSSTable(blocks: [
+            (entries: [(encodeInternalKey(userKey: beforeKey, seq: 1, valueType: 1), Data([0x01]))], compression: 1, corruptCRC: false),
+            (entries: [(encodeInternalKey(userKey: keyUTF8, seq: 20, valueType: 1), localStorageValueUTF8(accessToken: newerToken))], compression: 1, corruptCRC: false),
+            (entries: [
+                (encodeInternalKey(userKey: keyUTF8, seq: 10, valueType: 1), localStorageValueUTF8(accessToken: olderToken)),
+                (encodeInternalKey(userKey: afterKey, seq: 2, valueType: 1), Data([0x01]))
+            ], compression: 1, corruptCRC: false)
+        ])
+        try sstable.write(to: leveldb.appendingPathComponent("000001.ldb"))
+        let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
+
+        // Act
+        let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(scan.tokens.map(\.accessToken), [newerToken])
+        XCTAssertFalse(scan.hadPartialFailure)
+    }
+
+    // Value: protects=UTF-16LE (0x00) Local Storage key and value encodings are decoded identically to UTF-8 (0x01);
+    //   fails_when=Chromium storing oai-auth:onboard in UTF-16LE returns no token; no_claim=none beyond protects
+    func testFullKeyMultiBlockSeekFindsUTF16LERecordAndValueEncoding() async throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let leveldb = try makeProfileLevelDB(root: root)
+        let keyUTF16 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[0]
+        let token = makeFakeJWT(exp: now.timeIntervalSince1970 + 3600)
+        let sstable = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF16, seq: 7, valueType: 1), localStorageValueUTF16LE(accessToken: token))],
+            compression: 0, corruptCRC: false
+        )])
+        try sstable.write(to: leveldb.appendingPathComponent("000001.ldb"))
+        let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
+
+        // Act
+        let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(scan.tokens.map(\.accessToken), [token])
+    }
+
+    // MARK: 3. Hardened Pure-Swift Snappy Decompressor
+
+    // Value: protects=Snappy decompressor expands overlapping RLE back-references (offset < length) accurately;
+    //   fails_when=slice copy corrupts or traps on overlapping RLE runs; no_claim=none beyond protects
+    func testSnappyDecompressorHandlesOverlappingRLECopyAndLiterals() throws {
+        // Arrange: uncompressed "ABABABABAB" (10 bytes): varint(10), literal "AB" (tag 0x04), copy1 len=8 offset=2 (tag ((8-4)<<2)|1 = 0x11, 0x02)
+        let compressed = Data([10, 0x04, 0x41, 0x42, 0x11, 0x02])
+
+        // Act
+        let decoded = try ChromeLocalStorageReader.decompressSnappy(compressed)
+
+        // Assert
+        XCTAssertEqual(String(data: decoded, encoding: .utf8), "ABABABABAB")
+    }
+
+    // Value: protects=Snappy decompressor rejects blocks claiming > 4 MiB uncompressed size before allocating;
+    //   fails_when=corrupt varint triggers excessive allocation or trap; no_claim=none beyond protects
+    func testSnappyDecompressorRejectsBlocksExceedingFourMiBCapWithoutTrapping() {
+        // Arrange: declared length 5_000_000 (> 4 MiB)
+        var malicious = Data()
+        appendVarint(5_000_000, to: &malicious)
+
+        // Act & Assert
+        XCTAssertThrowsError(try ChromeLocalStorageReader.decompressSnappy(malicious)) { error in
+            XCTAssertEqual(error as? ChromeLocalStorageReader.DecodeError, .blockTooLarge)
+        }
+    }
+
+    // Value: protects=Snappy decompressor rejects offset == 0 and offset > output.count cleanly without out-of-bounds
+    //   trapping; fails_when=malformed copy tag crashes the process; no_claim=none beyond protects
+    func testSnappyDecompressorRejectsZeroAndOutOfBoundsCopyOffsetsWithoutTrapping() {
+        // Arrange
+        let zeroOffset = Data([6, 0x04, 0x41, 0x42, 0x01, 0x00]) // len=4, offset=0
+        let oobOffset = Data([6, 0x04, 0x41, 0x42, 0x01, 0x05])  // len=4, offset=5 (> 2)
+
+        // Act & Assert
+        XCTAssertThrowsError(try ChromeLocalStorageReader.decompressSnappy(zeroOffset)) { error in
+            XCTAssertEqual(error as? ChromeLocalStorageReader.DecodeError, .malformedSnappy)
+        }
+        XCTAssertThrowsError(try ChromeLocalStorageReader.decompressSnappy(oobOffset)) { error in
+            XCTAssertEqual(error as? ChromeLocalStorageReader.DecodeError, .malformedSnappy)
+        }
+    }
+
+    // Value: protects=a corrupt SSTable block sets hadPartialFailure without crashing or hiding valid tokens in
+    //   another Chrome profile; fails_when=one corrupt block aborts the scan of healthy profiles; no_claim=none beyond protects
+    func testCorruptSSTableDataBlockSetsHadPartialFailureWithoutCrashingOrHidingOtherProfiles() async throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let corruptDB = try makeProfileLevelDB(root: root, name: "Default")
+        let healthyDB = try makeProfileLevelDB(root: root, name: "Profile 1")
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let healthyToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 3600)
+
+        let badTable = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 1, valueType: 1), localStorageValueUTF8(accessToken: "ignored"))],
+            compression: 1, corruptCRC: true
+        )])
+        let goodTable = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 1, valueType: 1), localStorageValueUTF8(accessToken: healthyToken))],
+            compression: 1, corruptCRC: false
+        )])
+        try badTable.write(to: corruptDB.appendingPathComponent("000001.ldb"))
+        try goodTable.write(to: healthyDB.appendingPathComponent("000001.ldb"))
+        let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
+
+        // Act
+        let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(scan.tokens.map(\.accessToken), [healthyToken])
+        XCTAssertTrue(scan.hadPartialFailure)
+    }
+
+    // MARK: 4. Bounded .log WAL Reader (Multi-Fragment + Truncated Tail)
+
+    // Value: protects=WAL reader reassembles FIRST/MIDDLE/LAST fragments spanning multiple 32 KiB blocks;
+    //   fails_when=large WriteBatches (> 64 KiB) fail to reassemble or truncate; no_claim=none beyond protects
+    func testWALReassemblesMultiFragmentFirstMiddleLastRecordsExceeding64KiB() {
+        // Arrange: pad batch with a 70 KiB unrelated entry followed by our target key so it spans 3 blocks (FIRST, MIDDLE, LAST).
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let token = makeFakeJWT(exp: now.timeIntervalSince1970 + 3600)
+        let bigValue = Data(repeating: 0x42, count: 70_000)
+        let batch = buildWriteBatch(sequence: 100, ops: [
+            (true, Data("_https://big.example.invalid\u{00}\u{01}pad".utf8), bigValue),
+            (true, keyUTF8, localStorageValueUTF8(accessToken: token))
+        ])
+        var log = Data()
+        appendLogRecord(batch, to: &log)
+
+        // Act
+        let entry = ChromeLocalStorageReader.scanWALData(log, targets: [keyUTF8])
+
+        // Assert
+        XCTAssertEqual(entry?.sequence, 101)
+        XCTAssertEqual(entry?.valueType, 1)
+        XCTAssertEqual(entry.flatMap { ChromeLocalStorageReader.extractAccessToken(fromLocalStorageValue: $0.value) }, token)
+    }
+
+    // Value: protects=WAL reader stops cleanly at a truncated or bad-CRC mid-write tail without discarding earlier
+    //   committed records; fails_when=reading a live Chrome WAL mid-write loses previously committed tokens;
+    //   no_claim=none beyond protects
+    func testWALStopsGracefullyAtTruncatedMidWriteTailWithoutLosingEarlierRecords() {
+        // Arrange
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let committedToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 3600)
+        var log = Data()
+        appendLogRecord(buildWriteBatch(sequence: 42, ops: [
+            (true, keyUTF8, localStorageValueUTF8(accessToken: committedToken))
+        ]), to: &log)
+        // Append partial half-written header + garbage bytes simulating Chrome mid-write.
+        log.append(contentsOf: [0xDE, 0xAD, 0xBE, 0xEF, 0x50, 0x00, 0x01, 0xAA, 0xBB])
+
+        // Act
+        let entry = ChromeLocalStorageReader.scanWALData(log, targets: [keyUTF8])
+
+        // Assert
+        XCTAssertEqual(entry?.sequence, 42)
+        XCTAssertEqual(entry.flatMap { ChromeLocalStorageReader.extractAccessToken(fromLocalStorageValue: $0.value) }, committedToken)
+    }
+
+    // MARK: 5. Per-Profile Sequence Numbers, Tombstones, Redaction & JWT Filtering
+
+    // Value: protects=sequence numbers and Delete tombstones are resolved strictly within each profile and never
+    //   cross-contaminate another profile; fails_when=a sign-out tombstone in Profile 1 hides Profile 2's active sign-in;
+    //   no_claim=none beyond protects
+    func testPerProfileSequenceNumbersAndDeleteTombstoneAreIsolatedPerProfile() async throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let db1 = try makeProfileLevelDB(root: root, name: "Default")
+        let db2 = try makeProfileLevelDB(root: root, name: "Profile 1")
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let signedOutToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 7200)
+        let activeToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 3600)
+
+        // Default: Put seq 10 in .ldb, then Delete tombstone seq 500 in .log -> signed out!
+        let table1 = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 10, valueType: 1), localStorageValueUTF8(accessToken: signedOutToken))],
+            compression: 0, corruptCRC: false
+        )])
+        try table1.write(to: db1.appendingPathComponent("000001.ldb"))
+        var log1 = Data()
+        appendLogRecord(buildWriteBatch(sequence: 500, ops: [(false, keyUTF8, Data())]), to: &log1)
+        try log1.write(to: db1.appendingPathComponent("000002.log"))
+
+        // Profile 1: lower sequence Put seq 5 in .ldb -> still signed in!
+        let table2 = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 5, valueType: 1), localStorageValueUTF8(accessToken: activeToken))],
+            compression: 0, corruptCRC: false
+        )])
+        try table2.write(to: db2.appendingPathComponent("000001.ldb"))
+        let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
+
+        // Act
+        let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(scan.tokens.map(\.accessToken), [activeToken])
+        XCTAssertEqual(scan.tokens.map(\.profileName), ["Profile 1"])
+    }
+
+    // Value: protects=expired JWTs (exp <= now) increment expiredCount and are skipped while valid tokens redact
+    //   themselves and never expose refreshToken; fails_when=expired JWTs are sent to onboarding/login or tokens print
+    //   in description; no_claim=none beyond protects
+    func testExtractsOnlyAccessTokenIgnoringRefreshTokenAndSkipsExpiredJWT() async throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let dbExpired = try makeProfileLevelDB(root: root, name: "Default")
+        let dbValid = try makeProfileLevelDB(root: root, name: "Profile 1")
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let expiredJWT = makeFakeJWT(exp: now.timeIntervalSince1970 - 60)
+        let validJWT = makeFakeJWT(exp: now.timeIntervalSince1970 + 3600)
+
+        var log1 = Data()
+        appendLogRecord(buildWriteBatch(sequence: 1, ops: [(true, keyUTF8, localStorageValueUTF8(accessToken: expiredJWT, refreshToken: "rt_secret"))]), to: &log1)
+        try log1.write(to: dbExpired.appendingPathComponent("000001.log"))
+
+        var log2 = Data()
+        appendLogRecord(buildWriteBatch(sequence: 1, ops: [(true, keyUTF8, localStorageValueUTF8(accessToken: validJWT, refreshToken: "rt_secret"))]), to: &log2)
+        try log2.write(to: dbValid.appendingPathComponent("000001.log"))
+
+        let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
+
+        // Act
+        let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(scan.expiredCount, 1)
+        XCTAssertEqual(scan.tokens.count, 1)
+        XCTAssertEqual(scan.tokens[0].accessToken, validJWT)
+        XCTAssertEqual("\(scan.tokens[0])", "OpenAIChromeToken(<redacted>)")
+        XCTAssertEqual(String(reflecting: scan.tokens[0]), "OpenAIChromeToken(<redacted>)")
+    }
+
+    // Value: protects=opaque tokens, JWTs missing exp, and malformed JWT payloads are passed through with expiresAt == nil
+    //   so onboarding/login validates them authoritatively; fails_when=future opaque OpenAI tokens get silently dropped;
+    //   no_claim=none beyond protects
+    func testPassesThroughOpaqueMissingExpAndMalformedJWTTokensForServerValidation() async throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let opaqueToken = "opaque_fake_token_no_dots"
+        let missingExpJWT = makeFakeJWT(exp: nil)
+        let malformedJWT = "hdr.%%%not-base64%%%.sig"
+
+        for (profile, tok) in [("Default", opaqueToken), ("Profile 1", missingExpJWT), ("Profile 2", malformedJWT)] {
+            let db = try makeProfileLevelDB(root: root, name: profile)
+            var log = Data()
+            appendLogRecord(buildWriteBatch(sequence: 1, ops: [(true, keyUTF8, localStorageValueUTF8(accessToken: tok))]), to: &log)
+            try log.write(to: db.appendingPathComponent("000001.log"))
+        }
+        let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
+
+        // Act
+        let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(scan.expiredCount, 0)
+        XCTAssertEqual(scan.tokens.map(\.accessToken), [opaqueToken, missingExpJWT, malformedJWT])
+        XCTAssertTrue(scan.tokens.allSatisfy { $0.expiresAt == nil })
+    }
+
+    // Value: protects=multi-profile token ordering deterministically prefers later JWT expiry first (nil exp last),
+    //   breaking ties by profile order (Default before Profile 1 before Profile 2); fails_when=nondeterministic
+    //   profile ordering chooses an older token over a fresher one; no_claim=none beyond protects
+    func testMultiProfileTokenOrderingPrefersLaterJWTExpiryThenProfileOrder() async throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let older = makeFakeJWT(exp: now.timeIntervalSince1970 + 1000)
+        let newer = makeFakeJWT(exp: now.timeIntervalSince1970 + 9000)
+        let opaque = "opaque_fake_last"
+
+        for (profile, tok) in [("Default", older), ("Profile 1", opaque), ("Profile 2", newer)] {
+            let db = try makeProfileLevelDB(root: root, name: profile)
+            var log = Data()
+            appendLogRecord(buildWriteBatch(sequence: 1, ops: [(true, keyUTF8, localStorageValueUTF8(accessToken: tok))]), to: &log)
+            try log.write(to: db.appendingPathComponent("000001.log"))
+        }
+        let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
+
+        // Act
+        let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(scan.tokens.map(\.accessToken), [newer, older, opaque])
+    }
+
+    // MARK: 6. Empty-Store Stamp & macOS EPERM Handling
+
+    // Value: protects=a readable profile with zero LevelDB files emits a non-nil "empty:<count>" stamp that changes
+    //   as soon as Chrome writes its first LevelDB file, while zero readable profiles returns nil;
+    //   fails_when=first-time Add Account refuses to watch for sign-in because stamp() returned nil;
+    //   no_claim=ProviderModel polling cadence (stamp contract only)
+    func testEmptyReadableProfileProducesExplicitNonNilStampThatChangesOnFirstWrite() throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
+
+        // Act 1: no profile folder exists yet -> nil
+        let beforeProfile = reader.stamp()
+
+        // Act 2: empty readable Default profile exists with zero LevelDB files -> "empty:1"
+        let leveldb = try makeProfileLevelDB(root: root, name: "Default")
+        let emptyStamp = reader.stamp()
+
+        // Act 3: Chrome writes its first .log file -> SHA-256 stamp distinct from emptyStamp
+        try Data("hello".utf8).write(to: leveldb.appendingPathComponent("000001.log"))
+        let afterWriteStamp = reader.stamp()
+
+        // Assert
+        XCTAssertNil(beforeProfile)
+        XCTAssertEqual(emptyStamp, "empty:1")
+        XCTAssertNotNil(afterWriteStamp)
+        XCTAssertNotEqual(afterWriteStamp, emptyStamp)
+    }
+
+    // Value: protects=macOS 27 EPERM on Chrome data folders maps to ChromeStoreError.dataBlocked using the shared
+    //   ChromeCookieReader access check; fails_when=blocked Chrome folder silently reports "no sign-in";
+    //   no_claim=real macOS 27 TCC dialog (access closure seam)
+    func testBlockedChromeDataAccessThrowsChromeStoreErrorDataBlocked() async throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] }, access: { .blocked })
+
+        // Act & Assert
+        do {
+            _ = try await reader.tokens(origin: origin, key: storageKey, now: now)
+            XCTFail("Expected ChromeStoreError.dataBlocked")
+        } catch let error as ChromeStoreError {
+            XCTAssertEqual(error, .dataBlocked)
+        }
+    }
+}

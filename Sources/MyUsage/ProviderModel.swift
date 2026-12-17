@@ -225,9 +225,9 @@ struct ProviderText: Sendable {
 }
 
 /// The colour a further provider's section draws its gauges in: blue for the Claude Console, violet for Muse,
-/// green for Antigravity, teal for Vercel, and orange for CodeRabbit CLI.
+/// green for Antigravity, teal for Vercel, orange for CodeRabbit CLI, and mint for OpenAI.
 enum ProviderAccent: Sendable {
-    case blue, violet, green, teal, orange
+    case blue, violet, green, teal, orange, mint
 }
 
 /// Limits every provider with several accounts keeps.
@@ -1226,7 +1226,8 @@ enum ProviderOffer: Equatable {
             notice = "The \(text.name) sign-in in Chrome has ended. Sign in again in Chrome, then press \(text.button)."
             offer = .signIn
         case .noReadableOrganization:
-            notice = "This sign-in has no Claude Console organization whose billing it can read. Create one at platform.claude.com, or sign in to the account that has one."
+            let host = text.signInURL.host ?? text.signInURL.absoluteString
+            notice = "This sign-in has no \(text.name) organization whose billing it can read. Create one at \(host), or sign in to the account that has one."
         case .noSignIn:
             notice = "No \(text.name) sign-in was found in Chrome. Sign in there, then press \(text.button)."
             offer = .signIn
@@ -1260,6 +1261,8 @@ enum ProviderOffer: Equatable {
            let sentence = AntigravityUsage.caption(for: problem, button: button, pressed: false) { return sentence }
         if provider == VercelUsage.text.name,
            let sentence = VercelUsage.caption(for: problem, button: button, pressed: false) { return sentence }
+        if provider == OpenAIUsage.text.name,
+           let sentence = OpenAIUsage.caption(for: problem, button: button, pressed: false) { return sentence }
         switch problem {
         case .signInEnded:
             return "Sign-in ended. Sign in in Chrome, then press \(button)."
@@ -1297,6 +1300,8 @@ enum ProviderOffer: Equatable {
            let sentence = AntigravityUsage.caption(for: problem, button: button, pressed: true) { return sentence }
         if provider == VercelUsage.text.name,
            let sentence = VercelUsage.caption(for: problem, button: button, pressed: true) { return sentence }
+        if provider == OpenAIUsage.text.name,
+           let sentence = OpenAIUsage.caption(for: problem, button: button, pressed: true) { return sentence }
         switch problem {
         case .offline:
             return "Couldn’t reach \(provider). Check the connection, then press \(button) again."

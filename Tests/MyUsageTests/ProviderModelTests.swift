@@ -1771,6 +1771,56 @@ private final class DiagnosticSink {
         XCTAssertEqual(source.calls, ["snapshot", "refresh:popover"])
     }
 
+    // Value: protects=OpenAI noReadableOrganization notice names OpenAI and platform.openai.com (while Claude Console
+    //   keeps platform.claude.com), OpenAI signInEnded caption guides isolated re-sign-in, and OpenAI removal titles
+    //   read "Remove OpenAI (<title>)"; fails_when=OpenAI shows Claude Console wording or collides in the ... menu;
+    //   no_claim=AppKit menu rendering (model & caption contracts only)
+    func testOpenAINoticeCaptionAndDistinctRemovalTitles() async {
+        // Arrange
+        let openAISource = ControlledSource(ProviderSnapshot(
+            cards: [QuotaCard(id: "shared-id", title: "owner@example.invalid", badge: "Tier 4", lines: [], retrieved: Date())],
+            problems: [:],
+            connected: true
+        ))
+        let consoleSource = ControlledSource(ProviderSnapshot(
+            cards: [QuotaCard(id: "shared-id", title: "owner@example.invalid", badge: nil, lines: [], retrieved: Date())],
+            problems: [:],
+            connected: true
+        ))
+        let openAIModel = ProviderModel(source: openAISource, text: OpenAIUsage.text, openInChrome: { _ in .opened },
+                                        openSettings: { _ in true }, version: "1.12.5", recordDiagnostic: { _ in })
+        let consoleModel = ProviderModel(source: consoleSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+                                         openSettings: { _ in true }, version: "1.12.5", recordDiagnostic: { _ in })
+        await openAIModel.restore().value
+        await consoleModel.restore().value
+        let openAIRemovals = openAIModel.removals.map(\.title)
+        let consoleRemovals = consoleModel.removals.map(\.title)
+
+        // Act
+        let openAIPress = openAIModel.connect()
+        await settle { openAISource.pendingConnects == 1 }
+        openAISource.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noReadableOrganization))
+        await openAIPress.value
+
+        let consolePress = consoleModel.connect()
+        await settle { consoleSource.pendingConnects == 1 }
+        consoleSource.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noReadableOrganization))
+        await consolePress.value
+
+        let openAICaption = ProviderModel.caption(for: .signInEnded, provider: OpenAIUsage.text.name,
+                                                  button: OpenAIUsage.text.button)
+
+        // Assert
+        XCTAssertEqual(openAIModel.notice,
+                       "This sign-in has no OpenAI organization whose billing it can read. Create one at platform.openai.com, or sign in to the account that has one.")
+        XCTAssertEqual(consoleModel.notice,
+                       "This sign-in has no Claude Console organization whose billing it can read. Create one at platform.claude.com, or sign in to the account that has one.")
+        XCTAssertEqual(openAICaption,
+                       "Sign-in ended (signing out on platform.openai.com ends that session). Press Add Account to sign in again in a separate Chrome window.")
+        XCTAssertEqual(openAIRemovals, ["Remove OpenAI (owner@example.invalid)"])
+        XCTAssertEqual(consoleRemovals, ["Remove owner@example.invalid"])
+    }
+
     /// Lays the popover out off screen and returns the height it settles at.
     ///
     /// It is not `async`: SwiftUI measures the sections over a few turns of the run loop, and the run loop can

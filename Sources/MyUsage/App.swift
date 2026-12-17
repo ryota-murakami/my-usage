@@ -147,7 +147,14 @@ import SwiftUI
             source: VercelSession(defaults: defaults, secrets: secrets,
                                   transport: URLSessionTransport(allowing: VercelUsage.rules)),
             text: VercelUsage.text)
-        return ProviderHub(models: [codeRabbitCLI, console, muse, antigravity, vercel])
+        let openAIStorage: OpenAILocalStorageStore = installed
+            ? ChromeLocalStorageReader()
+            : EmptyOpenAILocalStorageStore()
+        let openAI = ProviderModel(
+            source: OpenAIAccounts(defaults: defaults, secrets: secrets, localStorage: openAIStorage,
+                                   transport: URLSessionTransport(allowing: OpenAIUsage.rules)),
+            text: OpenAIUsage.text)
+        return ProviderHub(models: [codeRabbitCLI, console, muse, antigravity, vercel, openAI])
     }
 
     /// Quits the normal way on SIGTERM, which `pkill -x MyUsage` sends before a new build takes the app's place.
