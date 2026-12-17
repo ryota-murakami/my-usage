@@ -525,6 +525,9 @@ final class ChromeLocalStorageTests: XCTestCase {
             ], compression: 1, corruptCRC: false)
         ])
         try sstable.write(to: leveldb.appendingPathComponent("000001.ldb"))
+        try writeManifest(in: leveldb, edits: [
+            buildVersionEdit(logNumber: 2, newFiles: [(0, 1, UInt64(sstable.count))])
+        ])
         let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
 
         // Act
@@ -548,6 +551,9 @@ final class ChromeLocalStorageTests: XCTestCase {
             compression: 0, corruptCRC: false
         )])
         try sstable.write(to: leveldb.appendingPathComponent("000001.ldb"))
+        try writeManifest(in: leveldb, edits: [
+            buildVersionEdit(logNumber: 2, newFiles: [(0, 1, UInt64(sstable.count))])
+        ])
         let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
 
         // Act
@@ -555,6 +561,90 @@ final class ChromeLocalStorageTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(scan.tokens.map(\.accessToken), [token])
+    }
+
+    // Value: protects=missing CURRENT with .ldb tables on disk never scans potentially obsolete compacted tables,
+    //   and CURRENT path-traversal/oversize values are rejected while transiently empty CURRENT recovers on retry;
+    //   fails_when=stale deleted credentials revive when CURRENT is missing or CURRENT escapes leveldb/;
+    //   seam=none; no_claim=none beyond protects
+    func testMissingCurrentWithTablesAndPathTraversalCurrentRejectWhileEmptyCurrentRetries() async throws {
+        // Arrange 1: .ldb on disk without CURRENT -> must NOT scan potentially obsolete table.
+        let rootNoCurrent = try makeTempRoot()
+        let dbNoCurrent = try makeProfileLevelDB(root: rootNoCurrent)
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let staleToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 3600)
+        let table = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 1, valueType: 1), localStorageValueUTF8(accessToken: staleToken))],
+            compression: 0, corruptCRC: false
+        )])
+        try table.write(to: dbNoCurrent.appendingPathComponent("000001.ldb"))
+        let noCurrentReader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [rootNoCurrent] })
+
+        // Arrange 2: CURRENT path traversal pointing to a valid manifest outside leveldb/ -> rejected.
+        let rootTraversal = try makeTempRoot()
+        let dbTraversal = try makeProfileLevelDB(root: rootTraversal)
+        try table.write(to: dbTraversal.appendingPathComponent("000001.ldb"))
+        var outsideManifest = Data()
+        appendLogRecord(buildVersionEdit(logNumber: 2, newFiles: [(0, 1, UInt64(table.count))]), to: &outsideManifest)
+        try outsideManifest.write(to: dbTraversal.deletingLastPathComponent().appendingPathComponent("MANIFEST-000001"))
+        try Data("../MANIFEST-000001\n".utf8).write(to: dbTraversal.appendingPathComponent("CURRENT"))
+        let traversalReader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [rootTraversal] })
+
+        // Arrange 3: CURRENT transiently empty on attempt 0, populated before attempt 1 -> recovers cleanly.
+        let rootEmpty = try makeTempRoot()
+        let dbEmpty = try makeProfileLevelDB(root: rootEmpty)
+        try table.write(to: dbEmpty.appendingPathComponent("000001.ldb"))
+        try outsideManifest.write(to: dbEmpty.appendingPathComponent("MANIFEST-000001"))
+        try Data().write(to: dbEmpty.appendingPathComponent("CURRENT"))
+        let emptyCurrentReader = ChromeLocalStorageReader(
+            homes: [],
+            extraDataFolders: { [rootEmpty] },
+            onAfterScanBeforeVerify: { dir, attempt in
+                guard attempt == 0 else { return }
+                try? Data("MANIFEST-000001\n".utf8).write(to: dir.appendingPathComponent("CURRENT"))
+            }
+        )
+
+        // Act
+        let noCurrentScan = try await noCurrentReader.tokens(origin: origin, key: storageKey, now: now)
+        let traversalScan = try await traversalReader.tokens(origin: origin, key: storageKey, now: now)
+        let emptyRetryScan = try await emptyCurrentReader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(noCurrentScan.tokens, [])
+        XCTAssertTrue(noCurrentScan.hadPartialFailure)
+        XCTAssertEqual(traversalScan.tokens, [])
+        XCTAssertTrue(traversalScan.hadPartialFailure)
+        XCTAssertEqual(emptyRetryScan.tokens.map(\.accessToken), [staleToken])
+        XCTAssertFalse(emptyRetryScan.hadPartialFailure)
+    }
+
+    // Value: protects=prefix-compression memory amplification in decodeBlockEntries is bounded by maxDecodedBytes;
+    //   fails_when=a small block with many entries sharing a long prefix expands unboundedly and OOMs the app;
+    //   seam=none; no_claim=none beyond protects
+    func testDecodeBlockEntriesRejectsPrefixCompressionMemoryAmplification() {
+        // Arrange: 1 initial 200-byte key + 20 entries sharing 199 bytes (> 4 KiB expanded) under a 1 KiB test cap.
+        let baseKey = Data(repeating: 0x61, count: 200)
+        var block = Data()
+        appendVarint(0, to: &block)
+        appendVarint(UInt64(baseKey.count), to: &block)
+        appendVarint(1, to: &block)
+        block.append(baseKey)
+        block.append(0x5A)
+        for index in 0..<20 {
+            appendVarint(199, to: &block)
+            appendVarint(1, to: &block)
+            appendVarint(1, to: &block)
+            block.append(UInt8(0x61 + (index % 20)))
+            block.append(0x5A)
+        }
+        appendUInt32LE(0, to: &block)
+        appendUInt32LE(1, to: &block)
+
+        // Act & Assert
+        XCTAssertThrowsError(try ChromeLocalStorageReader.decodeBlockEntries(block, maxDecodedBytes: 1_024)) { error in
+            XCTAssertEqual(error as? ChromeLocalStorageReader.DecodeError, .blockTooLarge)
+        }
     }
 
     // Value: protects=LevelDB SSTable block decoding reconstructs prefix-compressed keys (shared > 0) across
@@ -716,27 +806,38 @@ final class ChromeLocalStorageTests: XCTestCase {
             entries: [(encodeInternalKey(userKey: keyUTF8, seq: 1, valueType: 1), localStorageValueUTF8(accessToken: "ignored"))],
             compression: 1, corruptCRC: true
         )])
+        let olderValidTable = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 1, valueType: 1), localStorageValueUTF8(accessToken: makeFakeJWT(exp: now.timeIntervalSince1970 + 1800)))],
+            compression: 0, corruptCRC: false
+        )])
         let goodTable = buildSSTable(blocks: [(
             entries: [(encodeInternalKey(userKey: keyUTF8, seq: 1, valueType: 1), localStorageValueUTF8(accessToken: healthyToken))],
             compression: 1, corruptCRC: false
         )])
-        try badTable.write(to: corruptDB.appendingPathComponent("000001.ldb"))
+        try olderValidTable.write(to: corruptDB.appendingPathComponent("000001.ldb"))
+        try badTable.write(to: corruptDB.appendingPathComponent("000002.ldb"))
+        try writeManifest(in: corruptDB, edits: [
+            buildVersionEdit(logNumber: 3, newFiles: [(0, 1, UInt64(olderValidTable.count)), (0, 2, UInt64(badTable.count))])
+        ])
         try goodTable.write(to: healthyDB.appendingPathComponent("000001.ldb"))
+        try writeManifest(in: healthyDB, edits: [
+            buildVersionEdit(logNumber: 2, newFiles: [(0, 1, UInt64(goodTable.count))])
+        ])
         let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
 
         // Act
         let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
 
-        // Assert
+        // Assert: corrupt profile discards its older candidate (cannot revive superseded sign-in); healthy profile wins.
         XCTAssertEqual(scan.tokens.map(\.accessToken), [healthyToken])
         XCTAssertTrue(scan.hadPartialFailure)
     }
 
-    // MARK: 4. Bounded .log WAL Reader (Multi-Fragment + Truncated Tail)
+    // MARK: 4. Bounded .log WAL Reader (Multi-Fragment + Truncated Tail + Corruption)
 
     // Value: protects=WAL reader reassembles FIRST/MIDDLE/LAST fragments spanning multiple 32 KiB blocks;
     //   fails_when=large WriteBatches (> 64 KiB) fail to reassemble or truncate; no_claim=none beyond protects
-    func testWALReassemblesMultiFragmentFirstMiddleLastRecordsExceeding64KiB() {
+    func testWALReassemblesMultiFragmentFirstMiddleLastRecordsExceeding64KiB() throws {
         // Arrange: pad batch with a 70 KiB unrelated entry followed by our target key so it spans 3 blocks (FIRST, MIDDLE, LAST).
         let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
         let token = makeFakeJWT(exp: now.timeIntervalSince1970 + 3600)
@@ -749,7 +850,7 @@ final class ChromeLocalStorageTests: XCTestCase {
         appendLogRecord(batch, to: &log)
 
         // Act
-        let entry = ChromeLocalStorageReader.scanWALData(log, targets: [keyUTF8])
+        let entry = try ChromeLocalStorageReader.scanWALData(log, targets: [keyUTF8])
 
         // Assert
         XCTAssertEqual(entry?.sequence, 101)
@@ -757,10 +858,11 @@ final class ChromeLocalStorageTests: XCTestCase {
         XCTAssertEqual(entry.flatMap { ChromeLocalStorageReader.extractAccessToken(fromLocalStorageValue: $0.value) }, token)
     }
 
-    // Value: protects=WAL reader stops cleanly at a truncated or bad-CRC mid-write tail without discarding earlier
-    //   committed records; fails_when=reading a live Chrome WAL mid-write loses previously committed tokens;
-    //   no_claim=none beyond protects
-    func testWALStopsGracefullyAtTruncatedMidWriteTailWithoutLosingEarlierRecords() {
+    // Value: protects=WAL reader stops cleanly at a truncated mid-write tail without discarding earlier committed
+    //   records, while throwing on mid-file CRC corruption or malformed WriteBatches; fails_when=mid-WAL corruption
+    //   silently skips a later Delete tombstone or publishes partial matches from an invalid WriteBatch;
+    //   seam=none; no_claim=none beyond protects
+    func testWALStopsGracefullyAtTruncatedMidWriteTailWithoutLosingEarlierRecords() throws {
         // Arrange
         let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
         let committedToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 3600)
@@ -768,15 +870,42 @@ final class ChromeLocalStorageTests: XCTestCase {
         appendLogRecord(buildWriteBatch(sequence: 42, ops: [
             (true, keyUTF8, localStorageValueUTF8(accessToken: committedToken))
         ]), to: &log)
-        // Append partial half-written header + garbage bytes simulating Chrome mid-write.
+        // Append partial half-written header + garbage bytes simulating Chrome mid-write at EOF.
         log.append(contentsOf: [0xDE, 0xAD, 0xBE, 0xEF, 0x50, 0x00, 0x01, 0xAA, 0xBB])
 
+        // Arrange 2: mid-file bad checksum followed by a valid Delete tombstone -> must throw badChecksum!
+        var corruptMidWAL = Data()
+        appendLogRecord(buildWriteBatch(sequence: 1, ops: [
+            (true, keyUTF8, localStorageValueUTF8(accessToken: committedToken))
+        ]), to: &corruptMidWAL)
+        let badStart = corruptMidWAL.count
+        appendLogRecord(buildWriteBatch(sequence: 2, ops: [(true, Data("k".utf8), Data("v".utf8))]), to: &corruptMidWAL)
+        corruptMidWAL[badStart] ^= 0xFF // corrupt CRC in middle record
+        appendLogRecord(buildWriteBatch(sequence: 3, ops: [(false, keyUTF8, Data())]), to: &corruptMidWAL)
+
+        // Arrange 3: WriteBatch declaring 2 ops where op 1 matches target and op 2 is missing -> must throw malformedBlock!
+        var shortBatch = buildWriteBatch(sequence: 10, ops: [
+            (true, keyUTF8, localStorageValueUTF8(accessToken: committedToken))
+        ])
+        shortBatch[8] = 2 // declaredCount = 2, only 1 op encoded
+        var shortBatchWAL = Data()
+        appendLogRecord(shortBatch, to: &shortBatchWAL)
+
         // Act
-        let entry = ChromeLocalStorageReader.scanWALData(log, targets: [keyUTF8])
+        let entry = try ChromeLocalStorageReader.scanWALData(log, targets: [keyUTF8])
 
         // Assert
         XCTAssertEqual(entry?.sequence, 42)
         XCTAssertEqual(entry.flatMap { ChromeLocalStorageReader.extractAccessToken(fromLocalStorageValue: $0.value) }, committedToken)
+        XCTAssertThrowsError(try ChromeLocalStorageReader.scanWALData(corruptMidWAL, targets: [keyUTF8])) { error in
+            XCTAssertEqual(error as? ChromeLocalStorageReader.DecodeError, .badChecksum)
+        }
+        XCTAssertThrowsError(try ChromeLocalStorageReader.scanWALData(shortBatchWAL, targets: [keyUTF8])) { error in
+            XCTAssertEqual(error as? ChromeLocalStorageReader.DecodeError, .malformedBlock)
+        }
+        // Control characters in accessToken are rejected before header interpolation.
+        let badTokenValue = localStorageValueUTF8(accessToken: "tok\r\nX-Injected: 1")
+        XCTAssertNil(ChromeLocalStorageReader.extractAccessToken(fromLocalStorageValue: badTokenValue))
     }
 
     // MARK: 5. Per-Profile Sequence Numbers, Tombstones, Redaction & JWT Filtering
@@ -799,6 +928,9 @@ final class ChromeLocalStorageTests: XCTestCase {
             compression: 0, corruptCRC: false
         )])
         try table1.write(to: db1.appendingPathComponent("000001.ldb"))
+        try writeManifest(in: db1, edits: [
+            buildVersionEdit(logNumber: 2, newFiles: [(0, 1, UInt64(table1.count))])
+        ])
         var log1 = Data()
         appendLogRecord(buildWriteBatch(sequence: 500, ops: [(false, keyUTF8, Data())]), to: &log1)
         try log1.write(to: db1.appendingPathComponent("000002.log"))
@@ -809,6 +941,9 @@ final class ChromeLocalStorageTests: XCTestCase {
             compression: 0, corruptCRC: false
         )])
         try table2.write(to: db2.appendingPathComponent("000001.ldb"))
+        try writeManifest(in: db2, edits: [
+            buildVersionEdit(logNumber: 2, newFiles: [(0, 1, UInt64(table2.count))])
+        ])
         let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
 
         // Act

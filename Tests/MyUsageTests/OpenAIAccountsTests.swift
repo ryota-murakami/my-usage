@@ -8,7 +8,7 @@ private final class ScriptedOpenAILocalStorageStore: OpenAILocalStorageStore, @u
     private var scanResult: Result<OpenAILocalStorageScan, ChromeStoreError>
     private var currentStamp: String?
     private var isolatedEnabled: Bool
-    private var isolatedAnswers: [URL: Result<[OpenAIChromeToken], ChromeStoreError>] = [:]
+    private var isolatedAnswers: [URL: Result<OpenAILocalStorageScan, ChromeStoreError>] = [:]
     private var isolatedStamps: [URL: String] = [:]
     private var readCounter = 0
 
@@ -37,8 +37,12 @@ private final class ScriptedOpenAILocalStorageStore: OpenAILocalStorageStore, @u
 
     func fail(_ error: ChromeStoreError) { lock.withLock { scanResult = .failure(error) } }
     func setStamp(_ stamp: String?) { lock.withLock { currentStamp = stamp } }
-    func holdIsolated(_ tokens: [OpenAIChromeToken], in directory: URL) {
-        lock.withLock { isolatedAnswers[directory.standardizedFileURL] = .success(tokens) }
+    func holdIsolated(_ tokens: [OpenAIChromeToken], in directory: URL, expiredCount: Int = 0, hadPartialFailure: Bool = false) {
+        lock.withLock {
+            isolatedAnswers[directory.standardizedFileURL] = .success(OpenAILocalStorageScan(
+                tokens: tokens, expiredCount: expiredCount, hadPartialFailure: hadPartialFailure
+            ))
+        }
     }
     func setIsolatedStamp(_ stamp: String?, in directory: URL) {
         lock.withLock { isolatedStamps[directory.standardizedFileURL] = stamp }
@@ -51,9 +55,10 @@ private final class ScriptedOpenAILocalStorageStore: OpenAILocalStorageStore, @u
         }
     }
 
-    func tokens(in directory: URL, origin: String, key: String, now: Date) async throws -> [OpenAIChromeToken] {
+    func tokens(in directory: URL, origin: String, key: String, now: Date) async throws -> OpenAILocalStorageScan {
         try lock.withLock {
-            let answer = isolatedAnswers[directory.standardizedFileURL] ?? .success([])
+            let answer = isolatedAnswers[directory.standardizedFileURL]
+                ?? .success(OpenAILocalStorageScan(tokens: [], expiredCount: 0, hadPartialFailure: false))
             return try answer.get()
         }
     }
@@ -71,10 +76,12 @@ final class OpenAIAccountsTests: XCTestCase {
     private func loginBody(
         sess: String,
         email: String = "owner@example.invalid",
+        userID: String? = nil,
         orgs: [(id: String, title: String)]
     ) -> Data {
         let orgJSON = orgs.map { "{\"id\":\"\($0.id)\",\"title\":\"\($0.title)\",\"is_default\":false}" }.joined(separator: ",")
-        return Data("{\"user\":{\"email\":\"\(email)\",\"session\":{\"sensitive_id\":\"\(sess)\",\"expires_at\":null},\"orgs\":{\"data\":[\(orgJSON)]}}}".utf8)
+        let idPart = userID.map { "\"id\":\"\($0)\"," } ?? ""
+        return Data("{\"user\":{\(idPart)\"email\":\"\(email)\",\"session\":{\"sensitive_id\":\"\(sess)\",\"expires_at\":null},\"orgs\":{\"data\":[\(orgJSON)]}}}".utf8)
     }
 
     private func creditsBody(totalAvailable: Double, grantID: String = "chatgpt_api_credits_promo_1", remaining: Double = 80.0, granted: Double = 100.0) -> Data {
@@ -229,14 +236,15 @@ final class OpenAIAccountsTests: XCTestCase {
         XCTAssertEqual(secondPress.snapshot.cards.map(\.id), ["org-keep1111"])
     }
 
-    // Value: protects=Keychain save failure during Add Account rolls back a newly added account from UserDefaults
-    //   and marks an already-connected account signInEnded instead of deleting it; fails_when=a failed Keychain save
-    //   leaves an orphan card without a stored session or deletes a previously connected account on renewal;
-    //   why_new=keep() rollback branches in OpenAIAccounts had no test; seam=none; no_claim=real macOS Keychain ACLs
+    // Value: protects=Keychain save failure during Add Account writes nothing to UserDefaults for new accounts and
+    //   preserves the previous card, email, and healthy status untouched for existing accounts; fails_when=a failed
+    //   Keychain save leaves an orphan card, pairs new metadata with an unsaved credential, or marks a locked healthy
+    //   account signInEnded; why_new=keep() Keychain-first commit ordering; seam=none; no_claim=real macOS Keychain ACLs
     func testConnectRollsBackNewAccountAndMarksExistingEndedWhenSecretSaveFails() async {
         // Arrange
         let token = OpenAIChromeToken(accessToken: "tok-save-fail", expiresAt: nil, profileName: "Default")
-        let login = loginBody(sess: "sess-save-fail", orgs: [("org-roll1111", "Rollback")])
+        let login = loginBody(sess: "sess-save-fail", email: "original@example.invalid", orgs: [("org-roll1111", "Rollback")])
+        let renewalLogin = loginBody(sess: "sess-unsaved", email: "other@example.invalid", orgs: [("org-roll1111", "Renamed")])
         let credits = creditsBody(totalAvailable: 25.0, remaining: 25.0, granted: 50.0)
         let fx = makeFixture(tokens: [token]) { req in
             switch req.url?.path {
@@ -246,13 +254,20 @@ final class OpenAIAccountsTests: XCTestCase {
             }
         }
 
-        // Act 1: initial connect fails to write Keychain -> newly added account must be rolled back completely.
+        // Act 1: initial connect fails to write Keychain -> nothing written to UserDefaults.
         fx.secrets.failSaves(with: .failed(code: "keychain:add:-25293"))
         let failedAdd = await fx.accounts.connect(now: moment)
 
-        // Act 2: succeed once to store the account, then fail renewal save -> account stays but marks signInEnded.
+        // Act 2: succeed once to store the account, then fail renewal save -> previous metadata and healthy status stay intact.
         fx.secrets.failSaves(with: nil)
         let initialAdd = await fx.accounts.connect(now: moment)
+        fx.transport.answer { req in
+            switch req.url?.path {
+            case "/v1/dashboard/onboarding/login": return HTTPReply(status: 200, body: renewalLogin)
+            case "/v1/dashboard/billing/credit_grants": return HTTPReply(status: 200, body: credits)
+            default: return HTTPReply(status: 200, body: Data("{}".utf8))
+            }
+        }
         fx.secrets.failSaves(with: .locked)
         let failedRenew = await fx.accounts.connect(now: moment)
 
@@ -263,7 +278,128 @@ final class OpenAIAccountsTests: XCTestCase {
         XCTAssertEqual(initialAdd.result, .added(count: 1, overLimit: 0, unchecked: 0))
         XCTAssertEqual(failedRenew.result, .unexpected(code: "keychain:locked"))
         XCTAssertEqual(failedRenew.snapshot.cards.map(\.id), ["org-roll1111"])
-        XCTAssertEqual(failedRenew.snapshot.problems["org-roll1111"], .signInEnded)
+        XCTAssertEqual(failedRenew.snapshot.cards.first?.title, "original@example.invalid")
+        XCTAssertNil(failedRenew.snapshot.problems["org-roll1111"])
+    }
+
+    // Value: protects=Add Account and connectIsolated surface unreadable Chrome Local Storage (hadPartialFailure)
+    //   instead of misreporting .noSignIn, and reconnect preserves existing Tier badge on transient subscription errors;
+    //   fails_when=corrupt Chrome DB opens an isolated sign-in window or transient 503 wipes an existing Tier badge;
+    //   seam=none; no_claim=real Chrome disk errors
+    func testConnectAndIsolatedSurfacePartialStorageFailureAndReconnectPreservesTierBadge() async {
+        // Arrange: unreadable Chrome Local Storage (tokens=[], expired=0, hadPartialFailure=true).
+        let fx = makeFixture(tokens: []) { _ in HTTPReply(status: 200, body: Data("{}".utf8)) }
+        fx.storage.hold([], expiredCount: 0, hadPartialFailure: true)
+        let partialConnect = await fx.accounts.connect(now: moment)
+
+        // Isolated partial failure retries twice (launchIsolatedSignIn == true) then settles as unexpected on 3rd attempt.
+        let isoDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        fx.storage.holdIsolated([], in: isoDir, hadPartialFailure: true)
+        let iso1 = await fx.accounts.connectIsolated(in: isoDir, now: moment)
+        let iso2 = await fx.accounts.connectIsolated(in: isoDir, now: moment)
+        let iso3 = await fx.accounts.connectIsolated(in: isoDir, now: moment)
+
+        // Connect healthy with Tier 4, then reconnect while subscription returns 503 -> Tier 4 badge stays.
+        let token = OpenAIChromeToken(accessToken: "tok-tier", expiresAt: nil, profileName: "Default")
+        let login = loginBody(sess: "sess-tier", userID: "user-tier", orgs: [("org-tier1111", "TierOrg")])
+        let credits = creditsBody(totalAvailable: 50.0, remaining: 50.0, granted: 100.0)
+        let sub = subscriptionBody(tier: "tier4")
+        fx.storage.hold([token])
+        fx.transport.answer { req in
+            switch req.url?.path {
+            case "/v1/dashboard/onboarding/login": return HTTPReply(status: 200, body: login)
+            case "/v1/dashboard/billing/credit_grants": return HTTPReply(status: 200, body: credits)
+            case "/v1/dashboard/billing/subscription": return HTTPReply(status: 200, body: sub)
+            default: return HTTPReply(status: 404)
+            }
+        }
+        _ = await fx.accounts.connect(now: moment)
+
+        fx.transport.answer { req in
+            switch req.url?.path {
+            case "/v1/dashboard/onboarding/login": return HTTPReply(status: 200, body: login)
+            case "/v1/dashboard/billing/credit_grants": return HTTPReply(status: 200, body: credits)
+            case "/v1/dashboard/billing/subscription": return HTTPReply(status: 503)
+            default: return HTTPReply(status: 404)
+            }
+        }
+        let reconnected = await fx.accounts.connect(now: moment)
+
+        // Assert
+        XCTAssertEqual(partialConnect.result, .unexpected(code: ChromeCookieReader.loadFailedCode))
+        XCTAssertFalse(partialConnect.launchIsolatedSignIn)
+        XCTAssertEqual(iso1.result, .unexpected(code: ChromeCookieReader.loadFailedCode))
+        XCTAssertTrue(iso1.launchIsolatedSignIn)
+        XCTAssertTrue(iso2.launchIsolatedSignIn)
+        XCTAssertEqual(iso3.result, .unexpected(code: ChromeCookieReader.loadFailedCode))
+        XCTAssertFalse(iso3.launchIsolatedSignIn)
+        XCTAssertEqual(reconnected.snapshot.cards.first?.badge, "Tier 4")
+    }
+
+    // Value: protects=silent recovery binds to OpenAI userID (refusing a different user sharing the org), never enters
+    //   an onboarding/login loop when a Keychain item is missing, skips re-minting sessions for unchanged Chrome tokens
+    //   when unrelated browsing changes the LevelDB stamp, and honors 429 Retry-After on onboarding/login;
+    //   fails_when=another user's Chrome session overwrites Keychain or background refresh spams onboarding/login;
+    //   seam=none; no_claim=live OpenAI API responses
+    func testSilentRecoveryGuardsUserIdentityMissingKeychainUnchangedTokenAndLogin429() async throws {
+        // Arrange: Alice connects org-shared1111 with userID "user-alice".
+        let tokAlice = OpenAIChromeToken(accessToken: "tok-alice", expiresAt: nil, profileName: "Default")
+        let loginAlice = loginBody(sess: "sess-alice", email: "alice@example.invalid", userID: "user-alice",
+                                   orgs: [("org-shared1111", "SharedOrg")])
+        let loginBob = loginBody(sess: "sess-bob", email: "bob@example.invalid", userID: "user-bob",
+                                 orgs: [("org-shared1111", "SharedOrg")])
+        let credits = creditsBody(totalAvailable: 90.0, remaining: 90.0, granted: 100.0)
+        let fx = makeFixture(tokens: [tokAlice]) { req in
+            switch req.url?.path {
+            case "/v1/dashboard/onboarding/login": return HTTPReply(status: 200, body: loginAlice)
+            case "/v1/dashboard/billing/credit_grants": return HTTPReply(status: 200, body: credits)
+            default: return HTTPReply(status: 200, body: Data("{}".utf8))
+            }
+        }
+        _ = await fx.accounts.connect(now: moment)
+
+        // Act 1: Alice's session expires (401), Chrome only has Bob's token for the same org -> MUST NOT overwrite Alice!
+        let tokBob = OpenAIChromeToken(accessToken: "tok-bob", expiresAt: nil, profileName: "Profile 1")
+        fx.storage.hold([tokBob])
+        fx.storage.setStamp("stamp-1")
+        fx.transport.answer { req in
+            if req.url?.path == "/v1/dashboard/onboarding/login" { return HTTPReply(status: 200, body: loginBob) }
+            if req.url?.path == "/v1/dashboard/billing/credit_grants" { return HTTPReply(status: 401) }
+            return HTTPReply(status: 200, body: Data("{}".utf8))
+        }
+        let bobAttempt = await fx.accounts.refresh(.scheduled, now: moment)
+        let storedAfterBob = try XCTUnwrap(try fx.secrets.load("openai:org-shared1111"))
+        let savedAfterBob = try JSONDecoder().decode(OpenAIUsage.Session.self, from: storedAfterBob)
+        XCTAssertEqual(bobAttempt.snapshot.problems["org-shared1111"], .signInEnded)
+        XCTAssertEqual(savedAfterBob.sensitiveID, "sess-alice")
+
+        // Act 2: Unrelated Chrome browsing changes the LevelDB stamp while tok-bob stays identical -> zero new login call!
+        let loginsAfterBob = fx.transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count
+        fx.storage.setStamp("stamp-2-unrelated-browsing")
+        _ = await fx.accounts.refresh(.scheduled, now: moment)
+        XCTAssertEqual(fx.transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count, loginsAfterBob)
+
+        // Act 3: New token hits 429 on onboarding/login -> next scheduled refresh respects Retry-After with zero login calls.
+        fx.storage.hold([OpenAIChromeToken(accessToken: "tok-rate-limited", expiresAt: nil, profileName: "Default")])
+        fx.storage.setStamp("stamp-3")
+        fx.transport.answer { req in
+            if req.url?.path == "/v1/dashboard/onboarding/login" { return HTTPReply(status: 429, headers: ["Retry-After": "120"]) }
+            return HTTPReply(status: 401)
+        }
+        _ = await fx.accounts.refresh(.scheduled, now: moment)
+        let loginsAfter429 = fx.transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count
+        fx.storage.setStamp("stamp-4")
+        _ = await fx.accounts.refresh(.scheduled, now: moment)
+        XCTAssertEqual(fx.transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count, loginsAfter429)
+
+        // Act 4: Missing Keychain item surfaces .signInEnded directly with zero onboarding/login calls even on manual refresh.
+        try fx.secrets.delete("openai:org-shared1111")
+        fx.storage.hold([tokAlice])
+        fx.storage.setStamp("stamp-5")
+        let loginsBeforeMissing = fx.transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count
+        let missingRefresh = await fx.accounts.refresh(.refresh, now: moment)
+        XCTAssertEqual(missingRefresh.snapshot.problems["org-shared1111"], .signInEnded)
+        XCTAssertEqual(fx.transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count, loginsBeforeMissing)
     }
 
     // Value: protects=Add Account distinguishes expired Chrome JWTs (signInEnded), macOS Chrome folder blocks

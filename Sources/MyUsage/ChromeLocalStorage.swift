@@ -35,7 +35,7 @@ protocol OpenAILocalStorageStore: Sendable {
     /// Scans all discovered Chrome profiles for `(origin, key)`.
     func tokens(origin: String, key: String, now: Date) async throws -> OpenAILocalStorageScan
     /// Scans one isolated Chrome `--user-data-dir` directory for `(origin, key)`.
-    func tokens(in directory: URL, origin: String, key: String, now: Date) async throws -> [OpenAIChromeToken]
+    func tokens(in directory: URL, origin: String, key: String, now: Date) async throws -> OpenAILocalStorageScan
     /// Change stamp covering Chrome's Local Storage LevelDB files, or `nil` when no readable profile folder exists.
     func stamp() -> String?
     /// Change stamp for one isolated Chrome `--user-data-dir`, or `nil` before a readable profile folder exists there.
@@ -52,7 +52,9 @@ struct EmptyOpenAILocalStorageStore: OpenAILocalStorageStore {
         OpenAILocalStorageScan(tokens: [], expiredCount: 0, hadPartialFailure: false)
     }
 
-    func tokens(in directory: URL, origin: String, key: String, now: Date) async throws -> [OpenAIChromeToken] { [] }
+    func tokens(in directory: URL, origin: String, key: String, now: Date) async throws -> OpenAILocalStorageScan {
+        OpenAILocalStorageScan(tokens: [], expiredCount: 0, hadPartialFailure: false)
+    }
     func stamp() -> String? { nil }
     func stamp(in directory: URL) -> String? { nil }
 }
@@ -69,6 +71,14 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
     static let maxFileBytes = 64 * 1024 * 1024
     /// Upper bound on any single uncompressed or Snappy-decompressed SSTable block (4 MiB).
     static let maxBlockBytes = 4 * 1024 * 1024
+    /// Upper bound on cumulative decoded key/value bytes expanded from one prefix-compressed block (16 MiB).
+    static let maxDecodedBlockBytes = 16 * 1024 * 1024
+    /// Maximum bracketing data blocks read per SSTable seek.
+    static let maxSSTableBlocks = 64
+    /// Upper bound on cumulative decompressed data-block bytes per SSTable scan (32 MiB).
+    static let maxSSTableDecompressedBytes = 32 * 1024 * 1024
+    /// Maximum byte length of an extracted `accessToken` string.
+    static let maxTokenLength = 16_384
     /// Maximum attempts to capture a consistent `CURRENT`/`MANIFEST` snapshot during concurrent compaction.
     static let maxSnapshotRetries = 3
     /// LevelDB write-ahead log framing block size (32 KiB).
@@ -135,10 +145,15 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
         }
     }
 
-    func tokens(in directory: URL, origin: String, key: String, now: Date) async throws -> [OpenAIChromeToken] {
+    func tokens(in directory: URL, origin: String, key: String, now: Date) async throws -> OpenAILocalStorageScan {
         try await ChromeCookieReader.offPool {
-            let result = try self.scan(roots: [directory], checkAccess: nil, origin: origin, key: key, now: now)
-            return result.tokens
+            try self.scan(
+                roots: [directory],
+                checkAccess: { ChromeCookieReader.dataAccess(folders: [directory]) },
+                origin: origin,
+                key: key,
+                now: now
+            )
         }
     }
 
@@ -303,23 +318,26 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
             let currentURL = leveldb.appendingPathComponent("CURRENT")
             if manager.fileExists(atPath: currentURL.path) {
                 switch loadManifestSnapshot(leveldb: leveldb, currentURL: currentURL) {
-                case .loaded(let snap, let manifestPartial):
+                case .loaded(let snap):
                     manifest = snap
-                    if manifestPartial { partialFailure = true }
                 case .retry:
-                    // CURRENT or MANIFEST rotated mid-read; retry the snapshot.
-                    continue
+                    // CURRENT or MANIFEST rotated or truncated mid-write; retry the snapshot.
+                    manifest = nil
+                    needsRetry = true
                 case .failed:
                     return ProfileRead(entry: nil, hadPartialFailure: true)
                 }
             } else {
-                // Freshly created profile without CURRENT/MANIFEST yet: fall back to listing .ldb/.sst/.log directly.
+                // Freshly created profile without CURRENT/MANIFEST yet: only allow fallback if no .ldb/.sst exists.
                 manifest = nil
             }
 
             let tables: [URL]
             let logs: [URL]
-            if let manifest {
+            if needsRetry {
+                tables = []
+                logs = []
+            } else if let manifest {
                 tables = manifest.liveTableNumbers.compactMap { number in
                     let ldb = leveldb.appendingPathComponent(String(format: "%06llu.ldb", number))
                     if manager.fileExists(atPath: ldb.path) { return ldb }
@@ -329,12 +347,28 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
                     needsRetry = true
                     return nil
                 }
-                logs = activeLogFiles(in: leveldb, logNumber: manifest.logNumber, prevLogNumber: manifest.prevLogNumber)
+                let activeLogs = activeLogFiles(in: leveldb, logNumber: manifest.logNumber, prevLogNumber: manifest.prevLogNumber)
+                if activeLogs.missing {
+                    needsRetry = true
+                    logs = []
+                } else if activeLogs.failed {
+                    return ProfileRead(entry: nil, hadPartialFailure: true)
+                } else {
+                    logs = activeLogs.logs
+                }
             } else {
                 let listed = listFallbackFiles(in: leveldb)
                 if listed.failed { return ProfileRead(entry: nil, hadPartialFailure: true) }
-                tables = listed.tables
-                logs = listed.logs
+                // Never scan .ldb/.sst files without a CURRENT/MANIFEST establishing which tables are live:
+                // compacted-away tables on disk could otherwise revive a deleted or superseded sign-in.
+                if !listed.tables.isEmpty {
+                    needsRetry = true
+                    tables = []
+                    logs = []
+                } else {
+                    tables = []
+                    logs = listed.logs
+                }
             }
 
             if !needsRetry {
@@ -385,7 +419,12 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
             }
 
             if !needsRetry {
-                return ProfileRead(entry: best, hadPartialFailure: partialFailure)
+                // Discard any older candidate from this profile when another live table or WAL failed to read,
+                // so a superseded or deleted sign-in can never be revived while other profiles remain usable.
+                if partialFailure {
+                    return ProfileRead(entry: nil, hadPartialFailure: true)
+                }
+                return ProfileRead(entry: best, hadPartialFailure: false)
             }
         }
         // Exhausted retries amid continuous compaction; mark profile unreadable rather than returning stale data.
@@ -393,7 +432,7 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
     }
 
     private enum ManifestLoad {
-        case loaded(ManifestSnapshot, hadPartialFailure: Bool)
+        case loaded(ManifestSnapshot)
         case retry
         case failed
     }
@@ -415,6 +454,9 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
             return .failed
         }
         let parsed = Self.parseManifest(data)
+        // Never scan an inconsistent liveTableNumbers/logNumber set from a truncated or corrupt MANIFEST; retry
+        // up to maxSnapshotRetries in case Chrome was mid-append, then fail the profile cleanly.
+        guard !parsed.hadPartialFailure else { return .retry }
         let snapshot = ManifestSnapshot(
             name: manifestName,
             size: stat.size,
@@ -423,18 +465,18 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
             logNumber: parsed.logNumber,
             prevLogNumber: parsed.prevLogNumber
         )
-        return .loaded(snapshot, hadPartialFailure: parsed.hadPartialFailure)
+        return .loaded(snapshot)
     }
 
-    /// Reads and validates the `MANIFEST-*` filename inside `CURRENT`, rejecting path traversal.
+    /// Reads and validates the `MANIFEST-<digits>` filename inside `CURRENT`, rejecting traversal and oversized files.
     private static func readCurrentManifestName(at url: URL) -> String? {
-        guard let raw = try? Data(contentsOf: url), raw.count <= 256,
+        guard let raw = try? readBoundedData(at: url, maxBytes: 256),
               let text = String(data: raw, encoding: .utf8) else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("MANIFEST-"),
-              !trimmed.contains("/"),
-              !trimmed.contains(".."),
-              trimmed.count > "MANIFEST-".count else { return nil }
+        let prefix = "MANIFEST-"
+        guard trimmed.hasPrefix(prefix) else { return nil }
+        let suffix = trimmed.dropFirst(prefix.count)
+        guard !suffix.isEmpty, suffix.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { return nil }
         return trimmed
     }
 
@@ -445,16 +487,28 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
         return (size, modified.timeIntervalSince1970)
     }
 
-    private func activeLogFiles(in leveldb: URL, logNumber: UInt64, prevLogNumber: UInt64) -> [URL] {
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: leveldb, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
-        ) else { return [] }
-        return entries.compactMap { url -> (UInt64, URL)? in
+    private func activeLogFiles(
+        in leveldb: URL,
+        logNumber: UInt64,
+        prevLogNumber: UInt64
+    ) -> (logs: [URL], failed: Bool, missing: Bool) {
+        let entries: [URL]
+        do {
+            entries = try FileManager.default.contentsOfDirectory(
+                at: leveldb, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+            )
+        } catch where ChromeCookieReader.isMissing(error) {
+            return ([], false, true)
+        } catch {
+            return ([], true, false)
+        }
+        let logs = entries.compactMap { url -> (UInt64, URL)? in
             guard url.pathExtension == "log",
                   let number = UInt64(url.deletingPathExtension().lastPathComponent) else { return nil }
             guard number >= logNumber || (prevLogNumber > 0 && number == prevLogNumber) else { return nil }
             return (number, url)
         }.sorted { $0.0 < $1.0 }.map(\.1)
+        return (logs, false, false)
     }
 
     private func listFallbackFiles(in leveldb: URL) -> (tables: [URL], logs: [URL], failed: Bool) {
@@ -467,14 +521,13 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
         return (tables, logs, false)
     }
 
-    /// Reads up to `maxBytes` from `url` via read-only `FileHandle`, rejecting oversized files cleanly.
+    /// Reads at most `maxBytes` from `url` via bounded `FileHandle.read(upToCount:)` without size-check TOCTOU.
     private static func readBoundedData(at url: URL, maxBytes: Int) throws -> Data {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        let fileSize = try handle.seekToEnd()
-        guard fileSize <= UInt64(maxBytes) else { throw DecodeError.blockTooLarge }
-        try handle.seek(toOffset: 0)
-        return try handle.readToEnd() ?? Data()
+        let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        guard data.count <= maxBytes else { throw DecodeError.blockTooLarge }
+        return data
     }
 
     private static func newer(_ current: ResolvedEntry?, _ candidate: ResolvedEntry) -> ResolvedEntry {
@@ -504,9 +557,10 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
         var liveFiles: Set<FileKey> = []
         var logNumber: UInt64 = 0
         var prevLogNumber: UInt64 = 0
-        var partialFailure = false
+        let logResult = readLogRecords(data)
+        var partialFailure = logResult.hadCorruption || logResult.hadTruncatedTail
 
-        for record in readLogRecords(data) {
+        for record in logResult.records {
             var pos = 0
             while pos < record.count {
                 guard let tag = readVarint64(record, &pos) else {
@@ -606,12 +660,15 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
                 let ordering = lexCompare(sepUser, target)
                 if ordering < 0 { continue }
                 var valPos = 0
-                if let blockOffset = readVarint64(entry.value, &valPos),
-                   let blockSize = readVarint64(entry.value, &valPos) {
-                    let blockHandle = BlockHandle(offset: blockOffset, size: blockSize)
-                    if seenBlocks.insert(blockHandle).inserted {
-                        blocksToRead.append(blockHandle)
-                    }
+                guard let blockOffset = readVarint64(entry.value, &valPos),
+                      let blockSize = readVarint64(entry.value, &valPos),
+                      valPos == entry.value.count else {
+                    throw DecodeError.malformedBlock
+                }
+                let blockHandle = BlockHandle(offset: blockOffset, size: blockSize)
+                if seenBlocks.insert(blockHandle).inserted {
+                    guard blocksToRead.count < maxSSTableBlocks else { throw DecodeError.blockTooLarge }
+                    blocksToRead.append(blockHandle)
                 }
                 if ordering > 0 {
                     // Any subsequent block's first user key is strictly greater than sepUser > target.
@@ -623,24 +680,23 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
         let targetSet = Set(targets)
         var best: ResolvedEntry?
         var hadPartialFailure = false
+        var totalDecompressedBytes = 0
         for blockHandle in blocksToRead {
             do {
                 let dataBlock = try readTableBlock(from: handle, fileSize: fileSize, block: blockHandle)
-                let entries = try decodeBlockEntries(dataBlock)
-                for entry in entries where entry.key.count >= 8 {
-                    let userKey = entry.key.prefix(entry.key.count - 8)
-                    guard targetSet.contains(Data(userKey)) else { continue }
-                    let trailer = readUInt64LE(entry.key, at: entry.key.count - 8)
-                    let valueType = UInt8(trailer & 0xFF)
-                    let sequence = trailer >> 8
-                    best = newer(best, ResolvedEntry(sequence: sequence, valueType: valueType, value: entry.value))
+                totalDecompressedBytes += dataBlock.count
+                guard totalDecompressedBytes <= maxSSTableDecompressedBytes else {
+                    throw DecodeError.blockTooLarge
+                }
+                if let candidate = try scanDataBlock(dataBlock, targets: targetSet) {
+                    best = newer(best, candidate)
                 }
             } catch {
-                // Treat corrupt or unsupported individual data blocks as non-fatal partial failures.
+                // Any corrupt or oversized bracketing block invalidates this SSTable scan.
                 hadPartialFailure = true
             }
         }
-        return SSTableScan(best: best, hadPartialFailure: hadPartialFailure)
+        return SSTableScan(best: hadPartialFailure ? nil : best, hadPartialFailure: hadPartialFailure)
     }
 
     /// Reads, CRC32C-verifies, and decompresses one LevelDB SSTable block at `block`.
@@ -678,17 +734,50 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
         let value: Data
     }
 
-    /// Decodes prefix-compressed `(key, value)` entries from an uncompressed LevelDB block.
-    static func decodeBlockEntries(_ block: Data) throws -> [BlockEntry] {
+    /// Decodes prefix-compressed `(key, value)` entries from an uncompressed LevelDB block with a cumulative
+    /// decoded-byte cap (`maxDecodedBytes`) to prevent prefix-compression memory amplification.
+    static func decodeBlockEntries(_ block: Data, maxDecodedBytes: Int = maxDecodedBlockBytes) throws -> [BlockEntry] {
+        var entries: [BlockEntry] = []
+        try iterateBlockEntries(block, maxDecodedBytes: maxDecodedBytes) { key, value in
+            entries.append(BlockEntry(key: key, value: value))
+        }
+        return entries
+    }
+
+    /// Streams one data block without retaining non-matching entries in memory, returning the newest matching record.
+    private static func scanDataBlock(
+        _ block: Data,
+        targets: Set<Data>,
+        maxDecodedBytes: Int = maxDecodedBlockBytes
+    ) throws -> ResolvedEntry? {
+        var best: ResolvedEntry?
+        try iterateBlockEntries(block, maxDecodedBytes: maxDecodedBytes) { key, value in
+            guard key.count >= 8 else { return }
+            let userKey = Data(key.prefix(key.count - 8))
+            guard targets.contains(userKey) else { return }
+            let trailer = readUInt64LE(key, at: key.count - 8)
+            let valueType = UInt8(trailer & 0xFF)
+            let sequence = trailer >> 8
+            best = newer(best, ResolvedEntry(sequence: sequence, valueType: valueType, value: value))
+        }
+        return best
+    }
+
+    /// Walks prefix-compressed `(key, value)` entries in an uncompressed LevelDB block, enforcing `maxDecodedBytes`.
+    private static func iterateBlockEntries(
+        _ block: Data,
+        maxDecodedBytes: Int,
+        visit: (_ key: Data, _ value: Data) -> Void
+    ) throws {
         guard block.count >= 4 else { throw DecodeError.malformedBlock }
         let restartCount = Int(readUInt32LE(block, at: block.count - 4))
         let trailerBytes = 4 + restartCount * 4
         guard restartCount >= 0, trailerBytes <= block.count else { throw DecodeError.malformedBlock }
         let limit = block.count - trailerBytes
 
-        var entries: [BlockEntry] = []
         var pos = 0
         var previousKey = Data()
+        var decodedBytes = 0
         while pos < limit {
             guard let shared = readVarintInt(block, &pos),
                   let nonShared = readVarintInt(block, &pos),
@@ -700,17 +789,20 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
             let keySuffix = block[pos..<(pos + nonShared)]
             pos += nonShared
             guard valueLength <= limit - pos else { throw DecodeError.malformedBlock }
-            let value = Data(block[pos..<(pos + valueLength)])
+            let valueSlice = block[pos..<(pos + valueLength)]
             pos += valueLength
+
+            let entryBytes = shared + nonShared + valueLength
+            guard entryBytes <= maxDecodedBytes - decodedBytes else { throw DecodeError.blockTooLarge }
+            decodedBytes += entryBytes
 
             var fullKey = Data()
             fullKey.reserveCapacity(shared + nonShared)
             if shared > 0 { fullKey.append(previousKey.prefix(shared)) }
             fullKey.append(keySuffix)
             previousKey = fullKey
-            entries.append(BlockEntry(key: fullKey, value: value))
+            visit(fullKey, Data(valueSlice))
         }
-        return entries
     }
 
     // MARK: Hardened Pure-Swift Snappy Decompressor
@@ -797,19 +889,31 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
 
     // MARK: Bounded .log WAL Reader & WriteBatch Decoder
 
-    /// Scans one active `.log` WAL file (capped at `maxFileBytes`) and returns the highest-sequence record matching
-    /// any key in `targets`, gracefully stopping at truncated mid-write tails without losing earlier committed records.
-    static func scanWAL(url: URL, targets: [Data]) throws -> ResolvedEntry? {
-        let data = try readBoundedData(at: url, maxBytes: maxFileBytes)
-        return scanWALData(data, targets: targets)
+    /// Outcome of decoding a 32 KiB framed LevelDB log stream (`.log` WAL or `MANIFEST`).
+    struct LogReadResult: Equatable {
+        let records: [Data]
+        /// True when a CRC mismatch, framing violation, or bad fragment occurs before EOF.
+        let hadCorruption: Bool
+        /// True when the log ended with a partial/truncated trailing record or unfinished fragment at EOF.
+        let hadTruncatedTail: Bool
     }
 
-    /// Parses framed 32 KiB LevelDB log records and `WriteBatch` payloads from in-memory WAL bytes.
-    static func scanWALData(_ data: Data, targets: [Data]) -> ResolvedEntry? {
+    /// Scans one active `.log` WAL file (capped at `maxFileBytes`) and returns the highest-sequence record matching
+    /// any key in `targets`, gracefully stopping at truncated mid-write tails while throwing on mid-file corruption
+    /// or malformed `WriteBatch` records.
+    static func scanWAL(url: URL, targets: [Data]) throws -> ResolvedEntry? {
+        let data = try readBoundedData(at: url, maxBytes: maxFileBytes)
+        return try scanWALData(data, targets: targets)
+    }
+
+    /// Parses framed 32 KiB LevelDB log records and atomic `WriteBatch` payloads from in-memory WAL bytes.
+    static func scanWALData(_ data: Data, targets: [Data]) throws -> ResolvedEntry? {
         let targetSet = Set(targets)
+        let log = readLogRecords(data)
+        guard !log.hadCorruption else { throw DecodeError.badChecksum }
         var best: ResolvedEntry?
-        for record in readLogRecords(data) {
-            for entry in parseWriteBatch(record, matching: targetSet) {
+        for record in log.records {
+            for entry in try parseWriteBatch(record, matching: targetSet) {
                 best = newer(best, entry)
             }
         }
@@ -817,12 +921,14 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
     }
 
     /// Reassembles 32 KiB LevelDB log fragments (`FULL=1`, `FIRST=2`, `MIDDLE=3`, `LAST=4`), validating each fragment's
-    /// masked CRC32C and stopping cleanly at a truncated or mid-write tail without discarding earlier records.
-    static func readLogRecords(_ data: Data) -> [Data] {
+    /// masked CRC32C and distinguishing mid-file corruption from a truncated trailing write at EOF.
+    static func readLogRecords(_ data: Data) -> LogReadResult {
         var records: [Data] = []
         var pos = 0
         var fragment = Data()
         var assembling = false
+        var hadCorruption = false
+        var hadTruncatedTail = false
 
         while pos < data.count {
             let blockRemainder = logBlockSize - (pos % logBlockSize)
@@ -831,7 +937,10 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
                 pos += blockRemainder
                 continue
             }
-            guard pos + 7 <= data.count else { break }
+            guard pos + 7 <= data.count else {
+                hadTruncatedTail = true
+                break
+            }
             let storedCRC = readUInt32LE(data, at: pos)
             let length = Int(readUInt16LE(data, at: pos + 4))
             let recordType = data[pos + 6]
@@ -841,15 +950,29 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
                 pos += blockRemainder
                 continue
             }
-            // Stop cleanly on a truncated or invalid length that crosses the current 32 KiB block boundary.
-            guard length <= blockRemainder - 7, pos + 7 + length <= data.count else { break }
+            // A declared length crossing the 32 KiB block boundary is framing corruption; a valid length truncated at
+            // the end of the file is a mid-write tail.
+            if length > blockRemainder - 7 {
+                hadCorruption = true
+                break
+            }
+            guard pos + 7 + length <= data.count else {
+                hadTruncatedTail = true
+                break
+            }
 
             let payloadStart = pos + 7
             let payloadEnd = payloadStart + length
             // LevelDB WAL checksum covers [recordType] + payload.
             let computedCRC = maskCRC32C(crc32c(data[(pos + 6)..<payloadEnd]))
             guard computedCRC == storedCRC else {
-                // Stop gracefully at a mid-write corrupt tail while keeping all earlier committed records.
+                // Non-zero bytes after a bad checksum mean corruption in the middle of the log (a later Put/Delete
+                // could be skipped), not a clean incomplete final write.
+                if data[payloadEnd...].contains(where: { $0 != 0 }) {
+                    hadCorruption = true
+                } else {
+                    hadTruncatedTail = true
+                }
                 break
             }
             pos = payloadEnd
@@ -857,50 +980,60 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
             let payload = data[payloadStart..<payloadEnd]
             switch recordType {
             case 1: // FULL
-                assembling = false
-                fragment.removeAll(keepingCapacity: true)
+                if assembling { hadCorruption = true; break }
                 records.append(Data(payload))
             case 2: // FIRST
+                if assembling { hadCorruption = true; break }
                 assembling = true
                 fragment = Data(payload)
             case 3: // MIDDLE
                 guard assembling, fragment.count + payload.count <= maxFileBytes else {
-                    assembling = false
-                    fragment.removeAll(keepingCapacity: true)
-                    continue
+                    hadCorruption = true
+                    break
                 }
                 fragment.append(payload)
             case 4: // LAST
                 guard assembling, fragment.count + payload.count <= maxFileBytes else {
-                    assembling = false
-                    fragment.removeAll(keepingCapacity: true)
-                    continue
+                    hadCorruption = true
+                    break
                 }
                 fragment.append(payload)
                 records.append(fragment)
                 assembling = false
                 fragment.removeAll(keepingCapacity: true)
             default:
-                // Unknown or corrupted record type: stop cleanly.
-                return records
+                if data[payloadEnd...].contains(where: { $0 != 0 }) {
+                    hadCorruption = true
+                } else {
+                    hadTruncatedTail = true
+                }
             }
+            if hadCorruption || hadTruncatedTail { break }
         }
-        return records
+        if assembling && !hadCorruption {
+            hadTruncatedTail = true
+        }
+        return LogReadResult(records: records, hadCorruption: hadCorruption, hadTruncatedTail: hadTruncatedTail)
     }
 
-    /// Decodes a LevelDB `WriteBatch` (`sequence: UInt64`, `count: UInt32`, followed by `Put(1)`/`Delete(0)` ops).
-    private static func parseWriteBatch(_ batch: Data, matching targets: Set<Data>) -> [ResolvedEntry] {
-        guard batch.count >= 12 else { return [] }
+    /// Atomically validates and decodes a LevelDB `WriteBatch` (`sequence: UInt64`, `count: UInt32`, ops).
+    ///
+    /// Throws ``DecodeError/malformedBlock`` if the batch is truncated, has an unknown op type, or has trailing bytes
+    /// so a partially decoded invalid batch can never publish matches.
+    private static func parseWriteBatch(_ batch: Data, matching targets: Set<Data>) throws -> [ResolvedEntry] {
+        guard batch.count >= 12 else { throw DecodeError.malformedBlock }
         let baseSequence = readUInt64LE(batch, at: 0)
         let declaredCount = readUInt32LE(batch, at: 8)
         var pos = 12
         var matched: [ResolvedEntry] = []
 
         for index in 0..<UInt64(declaredCount) {
-            guard pos < batch.count else { break }
+            guard pos < batch.count else { throw DecodeError.malformedBlock }
             let opType = batch[pos]
             pos += 1
-            guard let keyLength = readVarintInt(batch, &pos), keyLength <= batch.count - pos else { break }
+            guard let keyLength = readVarintInt(batch, &pos), keyLength <= batch.count - pos else {
+                throw DecodeError.malformedBlock
+            }
             let key = Data(batch[pos..<(pos + keyLength)])
             pos += keyLength
 
@@ -908,7 +1041,7 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
             switch opType {
             case 1: // Put
                 guard let valueLength = readVarintInt(batch, &pos), valueLength <= batch.count - pos else {
-                    return matched
+                    throw DecodeError.malformedBlock
                 }
                 let value = Data(batch[pos..<(pos + valueLength)])
                 pos += valueLength
@@ -920,16 +1053,17 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
                     matched.append(ResolvedEntry(sequence: entrySeq, valueType: 0, value: Data()))
                 }
             default:
-                return matched
+                throw DecodeError.malformedBlock
             }
         }
+        guard pos == batch.count else { throw DecodeError.malformedBlock }
         return matched
     }
 
     // MARK: Local Storage Value & JWT Parsing
 
     /// Decodes Chromium's Local Storage value prefix (`0x01` UTF-8/Latin-1, `0x00` UTF-16LE) as JSON and extracts
-    /// only the non-empty `accessToken` string (never touching `refreshToken` or `idToken`).
+    /// only the non-empty, bounded printable-ASCII `accessToken` string (never touching `refreshToken` or `idToken`).
     static func extractAccessToken(fromLocalStorageValue raw: Data) -> String? {
         guard raw.count > 1 else { return nil }
         let prefix = raw[raw.startIndex]
@@ -947,7 +1081,9 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
               let jsonData = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
               let token = (object["accessToken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !token.isEmpty else {
+              !token.isEmpty,
+              token.utf8.count <= maxTokenLength,
+              token.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7E }) else {
             return nil
         }
         return token

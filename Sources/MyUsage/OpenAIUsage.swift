@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Builds OpenAI Platform dashboard billing requests and converts responses into a ``QuotaCard``.
@@ -70,6 +71,7 @@ enum OpenAIUsage {
     /// Validated payload of `POST /v1/dashboard/onboarding/login`.
     struct LoginResult: Equatable, Sendable {
         let session: Session
+        let userID: String?
         let email: String?
         let organizations: [Organization]
     }
@@ -150,8 +152,8 @@ enum OpenAIUsage {
 
     /// Validates and decodes `POST /v1/dashboard/onboarding/login`.
     ///
-    /// Requires a whitespace-free `sess-...` session token and a valid `user.orgs.data` array whose organization IDs
-    /// match `^[A-Za-z0-9_-]{4,128}$`.
+    /// Requires a bounded printable-ASCII `sess-...` session token and a valid `user.orgs.data` array whose
+    /// organization IDs match `^[A-Za-z0-9_-]{4,128}$`.
     ///
     /// - Throws: ``FormatError`` with ``ProviderRule/openaiLogin`` on schema mismatch.
     static func login(from body: Data) throws -> LoginResult {
@@ -161,10 +163,18 @@ enum OpenAIUsage {
               let sensitiveID = sessionObject["sensitive_id"] as? String,
               sensitiveID.hasPrefix("sess-"),
               sensitiveID.count > "sess-".count,
-              sensitiveID.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              sensitiveID.utf8.count <= 4_096,
+              sensitiveID.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7E }),
               let orgsContainer = user["orgs"] as? [String: Any],
               let orgList = orgsContainer["data"] as? [Any] else {
             throw FormatError(rule: .openaiLogin)
+        }
+
+        let userID: String?
+        if let rawUserID = text(user["id"]), rawUserID.count <= 128 {
+            userID = rawUserID
+        } else {
+            userID = nil
         }
 
         let email: String?
@@ -187,67 +197,175 @@ enum OpenAIUsage {
             let isDefault = (item["is_default"] as? Bool) ?? false
             organizations.append(Organization(id: id, title: title, isDefault: isDefault))
         }
-        return LoginResult(session: Session(sensitiveID: sensitiveID), email: email, organizations: organizations)
+        return LoginResult(session: Session(sensitiveID: sensitiveID), userID: userID, email: email,
+                           organizations: organizations)
     }
 
-    /// Validates and decodes `GET /v1/dashboard/billing/credit_grants` into bounded cent values and active grants.
+    private struct StrictDecimal: Decodable {
+        let value: Decimal
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if (try? container.decode(Bool.self)) != nil {
+                throw DecodingError.typeMismatch(
+                    Decimal.self,
+                    DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Boolean is not a decimal")
+                )
+            }
+            value = try container.decode(Decimal.self)
+        }
+    }
+
+    private struct RawGrant: Decodable {
+        let id: String?
+        let grantAmount: Decimal
+        let usedAmount: Decimal
+        let isScheduled: Bool
+        let effectiveAt: Double?
+        let expiresAt: Double?
+
+        private enum CodingKeys: String, CodingKey {
+            case id
+            case grantAmount = "grant_amount"
+            case usedAmount = "used_amount"
+            case isScheduled = "is_scheduled"
+            case effectiveAt = "effective_at"
+            case expiresAt = "expires_at"
+        }
+
+        init(from decoder: Decoder) throws {
+            let container: KeyedDecodingContainer<CodingKeys>
+            do {
+                container = try decoder.container(keyedBy: CodingKeys.self)
+            } catch {
+                throw FormatError(rule: .openaiCredits)
+            }
+            guard let grant = try? container.decode(StrictDecimal.self, forKey: .grantAmount),
+                  let used = try? container.decode(StrictDecimal.self, forKey: .usedAmount) else {
+                throw FormatError(rule: .openaiGrantAmount)
+            }
+            self.grantAmount = grant.value
+            self.usedAmount = used.value
+            self.id = try? container.decodeIfPresent(String.self, forKey: .id)
+            self.isScheduled = (try? container.decodeIfPresent(Bool.self, forKey: .isScheduled)) ?? false
+            self.effectiveAt = Self.optionalTimestamp(from: container, forKey: .effectiveAt)
+            self.expiresAt = Self.optionalTimestamp(from: container, forKey: .expiresAt)
+        }
+
+        private static func optionalTimestamp(
+            from container: KeyedDecodingContainer<CodingKeys>,
+            forKey key: CodingKeys
+        ) -> Double? {
+            if (try? container.decode(Bool.self, forKey: key)) != nil { return nil }
+            return try? container.decodeIfPresent(Double.self, forKey: key)
+        }
+    }
+
+    private struct RawGrantsWrapper: Decodable {
+        let data: [RawGrant]?
+
+        private enum CodingKeys: String, CodingKey { case data }
+
+        init(from decoder: Decoder) throws {
+            let container: KeyedDecodingContainer<CodingKeys>
+            do {
+                container = try decoder.container(keyedBy: CodingKeys.self)
+            } catch {
+                throw FormatError(rule: .openaiCredits)
+            }
+            guard container.contains(.data), (try? container.decodeNil(forKey: .data)) != true else {
+                self.data = nil
+                return
+            }
+            var listContainer: UnkeyedDecodingContainer
+            do {
+                listContainer = try container.nestedUnkeyedContainer(forKey: .data)
+            } catch {
+                throw FormatError(rule: .openaiCredits)
+            }
+            var decoded: [RawGrant] = []
+            while !listContainer.isAtEnd {
+                decoded.append(try listContainer.decode(RawGrant.self))
+            }
+            self.data = decoded
+        }
+    }
+
+    private struct RawCreditsPayload: Decodable {
+        let totalAvailable: Decimal
+        let grants: [RawGrant]
+
+        private enum CodingKeys: String, CodingKey {
+            case totalAvailable = "total_available"
+            case grants
+        }
+
+        init(from decoder: Decoder) throws {
+            let container: KeyedDecodingContainer<CodingKeys>
+            do {
+                container = try decoder.container(keyedBy: CodingKeys.self)
+            } catch {
+                throw FormatError(rule: .openaiCredits)
+            }
+            guard let total = try? container.decode(StrictDecimal.self, forKey: .totalAvailable) else {
+                throw FormatError(rule: .openaiCredits)
+            }
+            self.totalAvailable = total.value
+            if container.contains(.grants), (try? container.decodeNil(forKey: .grants)) != true {
+                let wrapper = try container.decode(RawGrantsWrapper.self, forKey: .grants)
+                self.grants = wrapper.data ?? []
+            } else {
+                self.grants = []
+            }
+        }
+    }
+
+    /// Validates and decodes `GET /v1/dashboard/billing/credit_grants` using exact `Decimal` monetary arithmetic.
     ///
     /// Accepts `grants` as `null`, omitted, or `{"data": []}` (or `{"data": null}`), rendering a balance-only card
-    /// from `total_available`. Rejects non-finite or out-of-range dollar floats before converting to `Int`.
+    /// from `total_available`. Validates non-negativity and upper bounds before rounding once to nearest cent
+    /// (ties away from zero), preventing binary floating-point rounding drift (`1.005 -> $1.01`) and overflow traps.
     ///
     /// - Parameters:
     ///   - body: Raw JSON response body from `credit_grants`.
     ///   - now: Current timestamp used to filter scheduled, not-yet-effective, and expired grants.
     /// - Throws: ``FormatError`` with ``ProviderRule/openaiCredits`` or ``ProviderRule/openaiGrantAmount``.
     static func credits(from body: Data, now: Date) throws -> Credits {
-        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+        let payload: RawCreditsPayload
+        do {
+            payload = try JSONDecoder().decode(RawCreditsPayload.self, from: body)
+        } catch let error as FormatError {
+            throw error
+        } catch {
             throw FormatError(rule: .openaiCredits)
         }
-        let totalAvailable = try boundedDollars(object["total_available"], rule: .openaiCredits)
 
-        let rawGrantEntries: [Any]
-        if let grantsField = object["grants"], !(grantsField is NSNull) {
-            guard let grantsObject = grantsField as? [String: Any] else {
-                throw FormatError(rule: .openaiCredits)
-            }
-            if let dataField = grantsObject["data"], !(dataField is NSNull) {
-                guard let list = dataField as? [Any] else {
-                    throw FormatError(rule: .openaiCredits)
-                }
-                rawGrantEntries = list
-            } else {
-                rawGrantEntries = []
-            }
-        } else {
-            rawGrantEntries = []
-        }
+        let totalAvailableCents = try decimalToCents(payload.totalAvailable, rule: .openaiCredits)
 
         var activeGrants: [Grant] = []
         var cumulativeRemainingCents = 0
-        for entry in rawGrantEntries {
-            guard let item = entry as? [String: Any] else {
-                throw FormatError(rule: .openaiCredits)
-            }
-            let granted = try boundedDollars(item["grant_amount"], rule: .openaiGrantAmount)
-            let used = try boundedDollars(item["used_amount"], rule: .openaiGrantAmount)
-            guard granted.cents >= 0, used.cents >= 0 else {
+        for item in payload.grants {
+            // Validate exact sign and bounds BEFORE rounding so sub-cent negative values (e.g. -0.004) are rejected.
+            guard !item.grantAmount.isNaN, !item.usedAmount.isNaN,
+                  item.grantAmount >= 0, item.usedAmount >= 0 else {
                 throw FormatError(rule: .openaiGrantAmount)
             }
+            let grantedCents = try decimalToCents(item.grantAmount, rule: .openaiGrantAmount)
+            _ = try decimalToCents(item.usedAmount, rule: .openaiGrantAmount)
 
             // Skip zero-amount stubs (avoiding 0/0 NaN), scheduled grants, not-yet-active grants, and expired grants.
-            if granted.cents <= 0 { continue }
-            if (item["is_scheduled"] as? Bool) == true { continue }
-            let effectiveAt = unixDate(item["effective_at"])
+            if item.grantAmount == 0 || grantedCents <= 0 { continue }
+            if item.isScheduled { continue }
+            let effectiveAt = unixDate(item.effectiveAt)
             if let effectiveAt, effectiveAt > now { continue }
-            let expiresAt = unixDate(item["expires_at"])
+            let expiresAt = unixDate(item.expiresAt)
             if let expiresAt, expiresAt <= now { continue }
 
-            // Clamp floating-point overrun where `used_amount` slightly exceeds `grant_amount`.
-            let remainingDollars = max(0.0, granted.dollars - used.dollars)
-            guard let remainingCents = Int(exactly: (remainingDollars * 100.0).rounded()),
-                  remainingCents <= amountBound else {
-                throw FormatError(rule: .openaiGrantAmount)
-            }
+            // Compute remaining balance in exact Decimal (clamping overruns at 0) and round once to nearest cent.
+            let remainingDecimal = item.grantAmount > item.usedAmount
+                ? (item.grantAmount - item.usedAmount)
+                : Decimal(0)
+            let remainingCents = try decimalToCents(remainingDecimal, rule: .openaiGrantAmount)
             guard remainingCents > 0 else { continue }
 
             cumulativeRemainingCents += remainingCents
@@ -255,13 +373,15 @@ enum OpenAIUsage {
                 throw FormatError(rule: .openaiGrantAmount)
             }
 
-            let usedPercent = min(100.0, max(0.0, (used.dollars / granted.dollars) * 100.0))
-            let grantID = text(item["id"]) ?? ""
+            let grantDouble = NSDecimalNumber(decimal: item.grantAmount).doubleValue
+            let usedDouble = NSDecimalNumber(decimal: item.usedAmount).doubleValue
+            let usedPercent = grantDouble > 0 ? min(100.0, max(0.0, (usedDouble / grantDouble) * 100.0)) : 0.0
+            let grantID = text(item.id) ?? ""
             let (label, promotional) = classifyGrant(id: grantID)
             activeGrants.append(Grant(
                 id: grantID,
                 label: label,
-                grantAmountCents: granted.cents,
+                grantAmountCents: grantedCents,
                 remainingCents: remainingCents,
                 usedPercent: usedPercent,
                 effectiveAt: effectiveAt,
@@ -269,7 +389,7 @@ enum OpenAIUsage {
                 promotional: promotional
             ))
         }
-        return Credits(totalAvailableCents: totalAvailable.cents, grants: activeGrants)
+        return Credits(totalAvailableCents: totalAvailableCents, grants: activeGrants)
     }
 
     /// Best-effort decoder for `GET /v1/dashboard/billing/subscription`, returning a `Tier N` or `plan.title` badge.
@@ -288,26 +408,26 @@ enum OpenAIUsage {
         return Subscription(badge: nil)
     }
 
-    /// Converts a JSON dollar amount into validated `(dollars, cents)` strictly bounding the float before scaling,
-    /// rounding, converting via `Int(exactly:)`, or negating so huge/non-finite inputs can never trap.
-    static func cents(fromDollars value: Any?, rule: ProviderRule) throws -> Int {
-        try boundedDollars(value, rule: rule).cents
-    }
+    private static let maxDollarsDecimal = Decimal(amountBound) / Decimal(100)
 
-    private static func boundedDollars(_ value: Any?, rule: ProviderRule) throws -> (dollars: Double, cents: Int) {
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+    /// Rounds a bounded `Decimal` dollar value once to nearest cent (ties away from zero) without binary float drift.
+    private static func decimalToCents(_ dollars: Decimal, rule: ProviderRule) throws -> Int {
+        guard !dollars.isNaN, dollars >= -maxDollarsDecimal, dollars <= maxDollarsDecimal else {
             throw FormatError(rule: rule)
         }
-        let dollars = number.doubleValue
-        let maxDollars = Double(amountBound) / 100.0
-        guard dollars.isFinite, abs(dollars) <= maxDollars else {
+        var scaled = dollars * Decimal(100)
+        var rounded = Decimal()
+        NSDecimalRound(&rounded, &scaled, 0, .plain)
+        guard !rounded.isNaN,
+              rounded >= Decimal(-amountBound),
+              rounded <= Decimal(amountBound) else {
             throw FormatError(rule: rule)
         }
-        let scaled = (dollars * 100.0).rounded()
-        guard let cents = Int(exactly: scaled), abs(cents) <= amountBound else {
+        let intValue = NSDecimalNumber(decimal: rounded).intValue
+        guard Decimal(intValue) == rounded, abs(intValue) <= amountBound else {
             throw FormatError(rule: rule)
         }
-        return (dollars, cents)
+        return intValue
     }
 
     /// Classifies an OpenAI credit grant ID into a concise label and promotional flag.
@@ -370,11 +490,9 @@ enum OpenAIUsage {
         return string
     }
 
-    /// Parses a finite numeric Unix timestamp (seconds since 1970); ignores booleans, strings, NaN, and huge sentinels.
-    private static func unixDate(_ value: Any?) -> Date? {
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
-        let seconds = number.doubleValue
-        guard seconds.isFinite, seconds > 0, seconds < 4_102_444_800 else { return nil } // before year 2100
+    /// Parses a finite numeric Unix timestamp (seconds since 1970); ignores NaN, non-positive, and out-of-range values.
+    private static func unixDate(_ seconds: Double?) -> Date? {
+        guard let seconds, seconds.isFinite, seconds > 0, seconds < 4_102_444_800 else { return nil } // before year 2100
         return Date(timeIntervalSince1970: seconds)
     }
 
@@ -419,9 +537,13 @@ actor OpenAIAccounts: QuotaSource {
         let id: String
         var name: String?
         var email: String?
+        var userID: String?
         var card: QuotaCard?
         var problem: QuotaProblem?
     }
+
+    /// Maximum extra grace period for best-effort `subscription` metadata after mandatory `credit_grants` completes.
+    private static let subscriptionGraceLimit: TimeInterval = 2.5
 
     private let defaults: UserDefaults
     private let secrets: SecretStore
@@ -432,10 +554,17 @@ actor OpenAIAccounts: QuotaSource {
 
     /// Active 429 retry-after deadlines by org ID. Non-manual refreshes skip accounts until their deadline passes.
     private var retryAfter: [String: Date] = [:]
+    /// Active 429 retry-after deadline for `POST /v1/dashboard/onboarding/login` during silent recovery.
+    private var loginRetryAfter: Date?
     /// Orgs removed since the last Add Account press so freed slots go to new accounts first.
     private var removedSinceLastPress: Set<String> = []
     /// Cached Local Storage stamp and unrecovered expired org IDs from the last clean silent recovery pass.
     private var recoveryIdle: (stamp: String, accounts: Set<String>)?
+    /// SHA-256 token digests already exchanged during silent recovery mapped to org IDs they did not recover, so
+    /// unrelated Chrome browsing changing LevelDB stamps never re-mints sessions for the same unchanged token.
+    private var recoveryFailedTokens: [String: Set<String>] = [:]
+    /// Consecutive partial-read count for one isolated sign-in directory before surfacing a read error.
+    private var isolatedPartialStreak: (directory: URL, count: Int)?
     /// Monotonic per-org generation counter catching ABA remove-and-readd races across `await` boundaries.
     private var nextGeneration: UInt64 = 1
     private var accountGenerations: [String: UInt64] = [:]
@@ -478,6 +607,8 @@ actor OpenAIAccounts: QuotaSource {
 
     func connect(now: Date) async -> ProviderOutcome {
         recoveryIdle = nil
+        recoveryFailedTokens = [:]
+        loginRetryAfter = nil
         let scan: OpenAILocalStorageScan
         do {
             scan = try await localStorage.tokens(origin: OpenAIUsage.origin, key: OpenAIUsage.storageKey, now: now)
@@ -488,27 +619,50 @@ actor OpenAIAccounts: QuotaSource {
         } catch {
             return ended(.unexpected(code: storeErrorCode(error)))
         }
+        // Surface an unreadable Chrome Local Storage database directly instead of misreporting it as no sign-in.
+        if scan.tokens.isEmpty, scan.expiredCount == 0, scan.hadPartialFailure {
+            return ended(.unexpected(code: ChromeCookieReader.loadFailedCode))
+        }
         return await importTokens(scan.tokens, expiredCount: scan.expiredCount, fromIsolatedWindow: false, now: now)
     }
 
     func connectIsolated(in directory: URL, now: Date) async -> ProviderOutcome {
         recoveryIdle = nil
-        let tokens: [OpenAIChromeToken]
+        recoveryFailedTokens = [:]
+        loginRetryAfter = nil
+        let scan: OpenAILocalStorageScan
         do {
-            tokens = try await localStorage.tokens(in: directory, origin: OpenAIUsage.origin, key: OpenAIUsage.storageKey,
-                                                   now: now)
+            scan = try await localStorage.tokens(in: directory, origin: OpenAIUsage.origin, key: OpenAIUsage.storageKey,
+                                                 now: now)
         } catch ChromeStoreError.permissionNeeded {
+            isolatedPartialStreak = nil
             return ended(.permissionNeeded)
         } catch ChromeStoreError.dataBlocked {
+            isolatedPartialStreak = nil
             return ended(.chromeDataBlocked)
         } catch {
+            isolatedPartialStreak = nil
             return ended(.unexpected(code: storeErrorCode(error)))
         }
+        if scan.tokens.isEmpty, scan.hadPartialFailure {
+            let normalized = directory.standardizedFileURL
+            let nextCount = (isolatedPartialStreak?.directory == normalized ? isolatedPartialStreak!.count : 0) + 1
+            if nextCount < 3 {
+                isolatedPartialStreak = (normalized, nextCount)
+                // Retry transient startup/flush failures on the next poll without latching the stamp.
+                return ProviderOutcome(snapshot: current(), events: [],
+                                       result: .unexpected(code: ChromeCookieReader.loadFailedCode),
+                                       launchIsolatedSignIn: true)
+            }
+            isolatedPartialStreak = nil
+            return ended(.unexpected(code: ChromeCookieReader.loadFailedCode))
+        }
+        isolatedPartialStreak = nil
         // Keep waiting quietly while the isolated Chrome window is still starting or mid-login.
-        guard !tokens.isEmpty else {
+        guard !scan.tokens.isEmpty else {
             return ProviderOutcome(snapshot: current(), events: [], result: .noSignIn, launchIsolatedSignIn: true)
         }
-        return await importTokens(tokens, expiredCount: 0, fromIsolatedWindow: true, now: now)
+        return await importTokens(scan.tokens, expiredCount: scan.expiredCount, fromIsolatedWindow: true, now: now)
     }
 
     private func importTokens(
@@ -536,14 +690,16 @@ actor OpenAIAccounts: QuotaSource {
         var settled: Set<String> = []
         var events: [ProviderEvent] = []
         var returning: [(organization: OpenAIUsage.Organization, session: OpenAIUsage.Session,
-                         credits: OpenAIUsage.Credits, badge: String?, email: String?)] = []
+                         credits: OpenAIUsage.Credits, badgeFetch: BadgeFetch,
+                         email: String?, userID: String?)] = []
 
         func keep(
             _ organization: OpenAIUsage.Organization,
             _ session: OpenAIUsage.Session,
             credits: OpenAIUsage.Credits,
-            badge: String?,
-            email: String?
+            badgeFetch: BadgeFetch,
+            email: String?,
+            userID: String?
         ) -> String? {
             let known = list().first { $0.id == organization.id }
             let existing = known != nil
@@ -552,36 +708,35 @@ actor OpenAIAccounts: QuotaSource {
                 overLimit += 1
                 return nil
             }
-            let title = email ?? known?.email ?? organization.title ?? OpenAIUsage.text.name
-            let card = OpenAIUsage.card(id: organization.id, title: title, badge: badge, credits: credits, now: clock())
-            update { accounts in
-                if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
-                    accounts[index].name = organization.title ?? accounts[index].name
-                    accounts[index].email = email ?? accounts[index].email
-                    accounts[index].card = card
-                    accounts[index].problem = nil
-                } else {
-                    accounts.append(StoredAccount(id: organization.id, name: organization.title, email: email,
-                                                  card: card, problem: nil))
-                }
-            }
-            bumpGeneration(for: organization.id)
+            // Write Keychain BEFORE mutating UserDefaults so a failed save never leaves a new card/identity paired
+            // with an unsaved credential or clobbers an existing healthy card on Keychain lock.
             do {
                 try secrets.save(try JSONEncoder().encode(session), account: Self.secretName(organization.id),
                                  label: "MyUsage OpenAI session")
             } catch {
-                update { accounts in
-                    if existing {
-                        if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
-                            accounts[index].problem = .signInEnded
-                        }
-                    } else {
-                        accounts.removeAll { $0.id == organization.id }
-                    }
-                }
-                if !existing { clearGeneration(for: organization.id) }
                 return storeErrorCode(error)
             }
+            let title = email ?? known?.email ?? organization.title ?? known?.name ?? OpenAIUsage.text.name
+            let resolvedBadge: String?
+            switch badgeFetch {
+            case .loaded(let fresh): resolvedBadge = fresh
+            case .failed: resolvedBadge = known?.card?.badge
+            }
+            let card = OpenAIUsage.card(id: organization.id, title: title, badge: resolvedBadge,
+                                        credits: credits, now: clock())
+            update { accounts in
+                if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
+                    accounts[index].name = organization.title ?? accounts[index].name
+                    accounts[index].email = email ?? accounts[index].email
+                    accounts[index].userID = userID ?? accounts[index].userID
+                    accounts[index].card = card
+                    accounts[index].problem = nil
+                } else {
+                    accounts.append(StoredAccount(id: organization.id, name: organization.title, email: email,
+                                                  userID: userID, card: card, problem: nil))
+                }
+            }
+            bumpGeneration(for: organization.id)
             retryAfter[organization.id] = nil
             if existing {
                 renewed += 1
@@ -632,8 +787,6 @@ actor OpenAIAccounts: QuotaSource {
 
                 let (creditsOutcome, badgeFetch) = await fetchBilling(session: login.session, organization: organization.id,
                                                                       limit: orgLimit, account: nil)
-                let badge: String?
-                if case .loaded(let value) = badgeFetch { badge = value } else { badge = nil }
                 let reading: OpenAIUsage.Credits
                 switch creditsOutcome {
                 case .forbidden:
@@ -657,10 +810,11 @@ actor OpenAIAccounts: QuotaSource {
 
                 // Let new organizations claim any freed slot before re-importing an organization just removed.
                 if removed.contains(organization.id), !isStored(organization.id) {
-                    returning.append((organization, login.session, reading, badge, login.email))
+                    returning.append((organization, login.session, reading, badgeFetch, login.email, login.userID))
                     continue
                 }
-                if let code = keep(organization, login.session, credits: reading, badge: badge, email: login.email) {
+                if let code = keep(organization, login.session, credits: reading, badgeFetch: badgeFetch,
+                                   email: login.email, userID: login.userID) {
                     return ended(.unexpected(code: code))
                 }
             }
@@ -674,7 +828,7 @@ actor OpenAIAccounts: QuotaSource {
         if !skipReturningForIsolatedLaunch {
             for entry in returning {
                 if let code = keep(entry.organization, entry.session, credits: entry.credits,
-                                   badge: entry.badge, email: entry.email) {
+                                   badgeFetch: entry.badgeFetch, email: entry.email, userID: entry.userID) {
                     return ended(.unexpected(code: code))
                 }
             }
@@ -794,12 +948,17 @@ actor OpenAIAccounts: QuotaSource {
         guard !remaining.isEmpty else { return [] }
 
         var events: [ProviderEvent] = []
+        if trigger == .refresh {
+            recoveryFailedTokens = [:]
+            loginRetryAfter = nil
+        }
         let stampBeforeRead = localStorage.stamp()
         let remainingIDs = Set(remaining.keys)
-        let skipChrome = trigger != .refresh
+        let inLoginBackoff = trigger != .refresh && (loginRetryAfter.map { clock() < $0 } ?? false)
+        let skipChrome = inLoginBackoff || (trigger != .refresh
             && stampBeforeRead != nil
             && recoveryIdle?.stamp == stampBeforeRead
-            && remainingIDs.isSubset(of: recoveryIdle?.accounts ?? [])
+            && remainingIDs.isSubset(of: recoveryIdle?.accounts ?? []))
 
         if !skipChrome {
             var chromeReadSucceeded = false
@@ -825,6 +984,18 @@ actor OpenAIAccounts: QuotaSource {
 
                 for chromeToken in uniqueTokens {
                     guard !remaining.isEmpty else { break }
+                    if trigger != .refresh, let until = loginRetryAfter, clock() < until {
+                        hadTransientFailure = true
+                        break
+                    }
+                    let tokenDigest = Self.tokenDigest(chromeToken.accessToken)
+                    if trigger != .refresh,
+                       let alreadyTried = recoveryFailedTokens[tokenDigest],
+                       Set(remaining.keys).isSubset(of: alreadyTried) {
+                        // Unrelated Chrome browsing changed the LevelDB stamp while this token stayed unchanged;
+                        // skip re-minting an onboarding/login session for the same unmatching token.
+                        continue
+                    }
                     let loginBudget = deadline.timeIntervalSince(clock())
                     guard loginBudget > 0 else { hadTransientFailure = true; break }
 
@@ -832,9 +1003,11 @@ actor OpenAIAccounts: QuotaSource {
                     let login: OpenAIUsage.LoginResult
                     switch await send(
                         OpenAIUsage.loginRequest(accessToken: chromeToken.accessToken, userAgent: userAgent),
-                        limit: min(Self.pressRequestLimit, loginBudget)
+                        limit: min(Self.pressRequestLimit, loginBudget),
+                        recordLoginRetryAfter: true
                     ) {
                     case .rejected, .forbidden:
+                        recoveryFailedTokens[tokenDigest, default: []].formUnion(remaining.keys)
                         continue
                     case .problem:
                         hadTransientFailure = true
@@ -847,18 +1020,27 @@ actor OpenAIAccounts: QuotaSource {
                         }
                     }
 
+                    var tokenHadTransientFailure = false
                     for organization in login.organizations {
                         guard let target = remaining[organization.id] else { continue }
                         guard storedGeneration(of: organization.id) == target.generation else {
                             remaining.removeValue(forKey: organization.id)
                             continue
                         }
+                        // Bind silent recovery to the same OpenAI user identity so another Chrome profile with
+                        // access to the same organization can never silently replace this user's Keychain session.
+                        guard Self.loginMatchesIdentity(login, target: target.account) else { continue }
                         let orgBudget = deadline.timeIntervalSince(clock())
-                        guard orgBudget > 0 else { hadTransientFailure = true; break }
+                        guard orgBudget > 0 else {
+                            hadTransientFailure = true
+                            tokenHadTransientFailure = true
+                            break
+                        }
 
                         let (creditsOutcome, badgeFetch) = await fetchBilling(session: login.session, organization: organization.id,
                                                                               limit: min(Self.pressRequestLimit, orgBudget),
-                                                                              account: organization.id)
+                                                                              account: organization.id,
+                                                                              expectedGeneration: target.generation)
                         let reading: OpenAIUsage.Credits
                         switch creditsOutcome {
                         case .rejected:
@@ -867,11 +1049,13 @@ actor OpenAIAccounts: QuotaSource {
                             continue
                         case .problem:
                             hadTransientFailure = true
+                            tokenHadTransientFailure = true
                             continue
                         case .body(let body):
                             do { reading = try OpenAIUsage.credits(from: body, now: clock()) }
                             catch {
                                 hadTransientFailure = true
+                                tokenHadTransientFailure = true
                                 continue
                             }
                             // Recheck generation with zero `await` between Keychain write and preference commit.
@@ -886,6 +1070,7 @@ actor OpenAIAccounts: QuotaSource {
                             } catch VaultError.locked {
                                 // Preserve the locked Keychain item untouched and surface `.keychainLocked` cleanly.
                                 hadTransientFailure = true
+                                tokenHadTransientFailure = true
                                 remaining.removeValue(forKey: organization.id)
                                 update { accounts in
                                     guard let index = accounts.firstIndex(where: { $0.id == organization.id }) else { return }
@@ -898,8 +1083,17 @@ actor OpenAIAccounts: QuotaSource {
                                 }
                                 await progress(current())
                                 continue
+                            } catch let vaultError as VaultError {
+                                // Missing or non-updatable Keychain items require explicit Add Account reconnect;
+                                // record the diagnostic code without looping background login exchanges.
+                                if let position = list().firstIndex(where: { $0.id == organization.id }) {
+                                    events.append(ProviderEvent(account: position + 1, code: .unexpected,
+                                                                detail: "error=\(storeErrorCode(vaultError))"))
+                                }
+                                continue
                             } catch {
                                 hadTransientFailure = true
+                                tokenHadTransientFailure = true
                                 continue
                             }
 
@@ -918,6 +1112,7 @@ actor OpenAIAccounts: QuotaSource {
                                 guard let index = accounts.firstIndex(where: { $0.id == organization.id }) else { return }
                                 accounts[index].name = organization.title ?? accounts[index].name
                                 accounts[index].email = resolvedEmail ?? accounts[index].email
+                                accounts[index].userID = login.userID ?? accounts[index].userID
                                 accounts[index].card = card
                                 accounts[index].problem = nil
                             }
@@ -930,6 +1125,9 @@ actor OpenAIAccounts: QuotaSource {
                         }
                         // Server rejected the freshly exchanged session; move on to the next Chrome token.
                         break
+                    }
+                    if !tokenHadTransientFailure, !remaining.isEmpty {
+                        recoveryFailedTokens[tokenDigest, default: []].formUnion(remaining.keys)
                     }
                 }
             }
@@ -977,7 +1175,29 @@ actor OpenAIAccounts: QuotaSource {
             idle.accounts.remove(id)
             recoveryIdle = idle.accounts.isEmpty ? nil : idle
         }
+        for digest in Array(recoveryFailedTokens.keys) {
+            recoveryFailedTokens[digest]?.remove(id)
+            if recoveryFailedTokens[digest]?.isEmpty == true {
+                recoveryFailedTokens.removeValue(forKey: digest)
+            }
+        }
         return RemovalOutcome(snapshot: current())
+    }
+
+    /// Returns true only when `login` matches the OpenAI user identity who originally connected `target`.
+    private static func loginMatchesIdentity(_ login: OpenAIUsage.LoginResult, target: StoredAccount) -> Bool {
+        if let storedUserID = target.userID {
+            return login.userID == storedUserID
+        }
+        if let storedEmail = target.email {
+            return login.email?.caseInsensitiveCompare(storedEmail) == .orderedSame
+        }
+        return login.userID == nil
+    }
+
+    /// Computes a SHA-256 hex digest of a Chrome `accessToken` so raw tokens are never retained in memory caches.
+    private static func tokenDigest(_ accessToken: String) -> String {
+        SHA256.hash(data: Data(accessToken.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: Single-Account Fetch
@@ -994,14 +1214,17 @@ actor OpenAIAccounts: QuotaSource {
         catch VaultError.locked { return .problem(.keychainLocked) }
         catch { return .problem(.unexpected(code: storeErrorCode(error))) }
 
-        guard let stored, let session = try? JSONDecoder().decode(OpenAIUsage.Session.self, from: stored),
+        // A missing Keychain item cannot be created by non-interactive updateSilently; surface signInEnded directly
+        // so background refreshes never mint unsaveable sessions in an infinite loop.
+        guard let stored else { return .problem(.signInEnded) }
+        guard let session = try? JSONDecoder().decode(OpenAIUsage.Session.self, from: stored),
               session.sensitiveID.hasPrefix("sess-") else {
             return .signInEnded
         }
 
-        let (creditsOutcome, badgeFetch) = await fetchBilling(
-            session: session, organization: account.id, limit: Self.requestLimit, account: account.id
-        )
+        let (creditsOutcome, badgeFetch) = await fetchBilling(session: session, organization: account.id,
+                                                              limit: Self.requestLimit, account: account.id,
+                                                              expectedGeneration: generation)
         guard storedGeneration(of: account.id) == generation else { return nil }
 
         switch creditsOutcome {
@@ -1031,26 +1254,77 @@ actor OpenAIAccounts: QuotaSource {
         case failed
     }
 
-    /// Concurrently fetches mandatory `credit_grants` and best-effort `subscription` metadata for one organization.
-    ///
-    /// Cancels the best-effort `subscription` task immediately when `credit_grants` fails (e.g. `401`) so a slow
-    /// subscription endpoint never delays error handling or silent recovery.
+    private static func badgeFetch(from outcome: Fetch) -> BadgeFetch {
+        if case .body(let subBody) = outcome {
+            return .loaded(OpenAIUsage.subscription(from: subBody).badge)
+        }
+        return .failed
+    }
+
+    /// Concurrently fetches mandatory `credit_grants` and best-effort `subscription` metadata via structured
+    /// concurrency so parent cancellation propagates immediately, `credit_grants` errors cancel `subscription`, and
+    /// a stalled `subscription` endpoint cannot starve multi-org Add Account budgets past ``subscriptionGraceLimit``.
     private func fetchBilling(session: OpenAIUsage.Session, organization: String, limit: TimeInterval,
-                              account: String?) async -> (credits: Fetch, badge: BadgeFetch) {
+                              account: String?, expectedGeneration: UInt64? = nil) async -> (credits: Fetch, badge: BadgeFetch) {
         let creditsReq = OpenAIUsage.creditGrantsRequest(session: session, organization: organization, userAgent: userAgent)
         let subscriptionReq = OpenAIUsage.subscriptionRequest(session: session, organization: organization, userAgent: userAgent)
-        let subscriptionTask = Task { await self.send(subscriptionReq, limit: limit, account: nil) }
-        let creditsOutcome = await send(creditsReq, limit: limit, account: account)
 
-        guard case .body = creditsOutcome else {
-            subscriptionTask.cancel()
-            return (creditsOutcome, .failed)
+        enum Part {
+            case credits(Fetch)
+            case subscription(Fetch)
+            case graceExpired
         }
-        let subOutcome = await subscriptionTask.value
-        if case .body(let subBody) = subOutcome {
-            return (creditsOutcome, .loaded(OpenAIUsage.subscription(from: subBody).badge))
+
+        return await withTaskGroup(of: Part.self) { group in
+            group.addTask {
+                .credits(await self.send(creditsReq, limit: limit, account: account,
+                                         expectedGeneration: expectedGeneration))
+            }
+            group.addTask {
+                .subscription(await self.send(subscriptionReq, limit: limit, account: nil))
+            }
+
+            var creditsOutcome: Fetch?
+            var subscriptionOutcome: Fetch?
+            var graceStarted = false
+
+            while let part = await group.next() {
+                switch part {
+                case .credits(let outcome):
+                    creditsOutcome = outcome
+                    guard case .body = outcome else {
+                        group.cancelAll()
+                        return (outcome, .failed)
+                    }
+                    if let sub = subscriptionOutcome {
+                        group.cancelAll()
+                        return (outcome, Self.badgeFetch(from: sub))
+                    }
+                    if !graceStarted {
+                        graceStarted = true
+                        let grace = min(limit, Self.subscriptionGraceLimit)
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: UInt64(max(0, grace) * 1_000_000_000))
+                            return .graceExpired
+                        }
+                    }
+                case .subscription(let outcome):
+                    subscriptionOutcome = outcome
+                    if let credits = creditsOutcome {
+                        group.cancelAll()
+                        return (credits, Self.badgeFetch(from: outcome))
+                    }
+                case .graceExpired:
+                    if let credits = creditsOutcome {
+                        group.cancelAll()
+                        return (credits, .failed)
+                    }
+                }
+            }
+            let finalCredits = creditsOutcome ?? .problem(.offline)
+            let finalBadge = subscriptionOutcome.map(Self.badgeFetch(from:)) ?? .failed
+            return (finalCredits, finalBadge)
         }
-        return (creditsOutcome, .failed)
     }
 
     // MARK: HTTP Transport Classification
@@ -1062,7 +1336,13 @@ actor OpenAIAccounts: QuotaSource {
         case problem(QuotaProblem)
     }
 
-    private func send(_ request: URLRequest, limit: TimeInterval, account: String? = nil) async -> Fetch {
+    private func send(
+        _ request: URLRequest,
+        limit: TimeInterval,
+        account: String? = nil,
+        expectedGeneration: UInt64? = nil,
+        recordLoginRetryAfter: Bool = false
+    ) async -> Fetch {
         let reply: HTTPReply
         do { reply = try await transport.send(request, timeout: limit) }
         catch { return .problem(.offline) }
@@ -1077,8 +1357,12 @@ actor OpenAIAccounts: QuotaSource {
             guard OpenAIUsage.isJSONRefusal(reply.body) else { return .problem(.unavailable(status: "403")) }
             return OpenAIUsage.namesEndedSession(reply.body) ? .rejected : .forbidden
         case 429:
-            if let account {
-                retryAfter[account] = CodeRabbitSession.retryDate(reply.header("Retry-After"), now: clock())
+            let retryDate = CodeRabbitSession.retryDate(reply.header("Retry-After"), now: clock())
+            if let account, expectedGeneration == nil || storedGeneration(of: account) == expectedGeneration {
+                retryAfter[account] = retryDate
+            }
+            if recordLoginRetryAfter {
+                loginRetryAfter = retryDate
             }
             return .problem(.unavailable(status: "429"))
         default:

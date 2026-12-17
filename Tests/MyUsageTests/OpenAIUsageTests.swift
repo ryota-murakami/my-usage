@@ -245,30 +245,59 @@ final class OpenAIUsageTests: XCTestCase {
         XCTAssertEqual(credits.grants[0].usedPercent, 50.0, accuracy: 0.001)
     }
 
-    // Value: protects=huge floats (1e20, -1e20), NaN, Infinity, and booleans are rejected with openai_credits or
-    //   openai_grant_amount before Double->Int conversion can trap; fails_when=malformed numbers crash Swift runtime;
-    //   no_claim=none beyond protects
-    func testBoundedDollarConversionRejectsOverflowNonFiniteAndBooleansWithoutTrapping() {
-        // Arrange & Act & Assert
-        for badValue in [1e20, -1e20, Double.nan, Double.infinity, -Double.infinity] {
-            XCTAssertThrowsError(try OpenAIUsage.cents(fromDollars: NSNumber(value: badValue), rule: .openaiCredits)) { error in
+    // Value: protects=exact Decimal cent rounding (1.005 -> $1.01, ties away from zero), pre-rounding sign validation
+    //   (rejecting sub-cent negative used_amount -0.004), and overflow/boolean rejection via OpenAIUsage.credits without
+    //   trapping; fails_when=binary float drift rounds 1.005 to $1.00, negative sub-cent usage inflates remaining credit,
+    //   or huge/boolean numbers crash or pass validation; seam=none; no_claim=none beyond protects
+    func testBoundedDollarConversionRejectsOverflowNonFiniteAndBooleansWithoutTrapping() throws {
+        // Exact Decimal rounding: 1.005 -> 101 cents ($1.01), -1.005 -> -101 cents (-$1.01), 1.004 - 0.005 -> 100 cents.
+        let halfCentBody = Data("""
+        {
+          "total_available": 1.005,
+          "grants": {
+            "data": [
+              { "id": "in_half", "grant_amount": 1.004, "used_amount": 0.005, "is_scheduled": false }
+            ]
+          }
+        }
+        """.utf8)
+        let halfCent = try OpenAIUsage.credits(from: halfCentBody, now: now)
+        XCTAssertEqual(halfCent.totalAvailableCents, 101)
+        XCTAssertEqual(halfCent.grants.first?.remainingCents, 100)
+
+        let negHalfCent = try OpenAIUsage.credits(from: Data(#"{"total_available":-1.005,"grants":null}"#.utf8), now: now)
+        XCTAssertEqual(negHalfCent.totalAvailableCents, -101)
+
+        // Sub-cent negative used_amount (-0.004) must be rejected BEFORE rounding instead of inflating remaining balance.
+        let subCentNegative = Data(#"{"total_available":1.0,"grants":{"data":[{"id":"in_1","grant_amount":1.004,"used_amount":-0.004}]}}"#.utf8)
+        XCTAssertThrowsError(try OpenAIUsage.credits(from: subCentNegative, now: now)) { error in
+            XCTAssertEqual(error as? OpenAIUsage.FormatError, OpenAIUsage.FormatError(rule: .openaiGrantAmount))
+        }
+
+        // Overflow (1e20, -1e20) and booleans at the real JSON credits boundary.
+        for badTotal in [#"{"total_available":1e20,"grants":null}"#,
+                         #"{"total_available":-1e20,"grants":null}"#,
+                         #"{"total_available":true,"grants":null}"#,
+                         #"{"total_available":"10.0","grants":null}"#] {
+            XCTAssertThrowsError(try OpenAIUsage.credits(from: Data(badTotal.utf8), now: now)) { error in
                 XCTAssertEqual(error as? OpenAIUsage.FormatError, OpenAIUsage.FormatError(rule: .openaiCredits))
             }
         }
-        XCTAssertThrowsError(try OpenAIUsage.cents(fromDollars: NSNumber(value: true), rule: .openaiGrantAmount)) { error in
-            XCTAssertEqual(error as? OpenAIUsage.FormatError, OpenAIUsage.FormatError(rule: .openaiGrantAmount))
-        }
-        let overflowBody = Data(#"{"total_available":1e20,"grants":null}"#.utf8)
-        XCTAssertThrowsError(try OpenAIUsage.credits(from: overflowBody, now: now)) { error in
-            XCTAssertEqual(error as? OpenAIUsage.FormatError, OpenAIUsage.FormatError(rule: .openaiCredits))
-        }
-        let negativeGrantBody = Data(#"{"total_available":10.0,"grants":{"data":[{"id":"in_1","grant_amount":10.0,"used_amount":-1.0}]}}"#.utf8)
-        XCTAssertThrowsError(try OpenAIUsage.credits(from: negativeGrantBody, now: now)) { error in
-            XCTAssertEqual(error as? OpenAIUsage.FormatError, OpenAIUsage.FormatError(rule: .openaiGrantAmount))
+        for badGrant in [#"{"total_available":10.0,"grants":{"data":[{"id":"in_1","grant_amount":10.0,"used_amount":-1.0}]}}"#,
+                         #"{"total_available":10.0,"grants":{"data":[{"id":"in_1","grant_amount":true,"used_amount":0.0}]}}"#,
+                         #"{"total_available":10.0,"grants":{"data":[{"id":"in_1","grant_amount":1e20,"used_amount":0.0}]}}"#] {
+            XCTAssertThrowsError(try OpenAIUsage.credits(from: Data(badGrant.utf8), now: now)) { error in
+                XCTAssertEqual(error as? OpenAIUsage.FormatError, OpenAIUsage.FormatError(rule: .openaiGrantAmount))
+            }
         }
         let wrongGrantsType = Data(#"{"total_available":10.0,"grants":[]}"#.utf8)
         XCTAssertThrowsError(try OpenAIUsage.credits(from: wrongGrantsType, now: now)) { error in
             XCTAssertEqual(error as? OpenAIUsage.FormatError, OpenAIUsage.FormatError(rule: .openaiCredits))
+        }
+        // Embedded control characters in sensitive_id are rejected.
+        let badControlSess = Data(#"{"user":{"id":"user-1","session":{"sensitive_id":"sess-abc\u0007def"},"orgs":{"data":[]}}}"#.utf8)
+        XCTAssertThrowsError(try OpenAIUsage.login(from: badControlSess)) { error in
+            XCTAssertEqual(error as? OpenAIUsage.FormatError, OpenAIUsage.FormatError(rule: .openaiLogin))
         }
     }
 

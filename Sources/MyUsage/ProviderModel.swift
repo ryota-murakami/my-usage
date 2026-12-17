@@ -919,15 +919,18 @@ enum ProviderOffer: Equatable {
             let current = await source.isolatedSignInStamp(in: directory)
             guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
             guard current != nil, current != seen else { continue }
-            seen = current
-            await startIsolatedWatchPress(in: directory).value
+            let latched = await startIsolatedWatchPress(in: directory).value
+            if latched { seen = current }
             guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
         }
         if !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory { finishWaitingTimedOut() }
     }
 
-    /// Performs one serialized cookie check inside `directory` for ``watchIsolatedSignIn(in:)``.
-    private func startIsolatedWatchPress(in directory: URL) -> Task<Void, Never> {
+    /// Performs one serialized sign-in check inside `directory` for ``watchIsolatedSignIn(in:)``.
+    ///
+    /// Returns `true` when the observed stamp settled (clean empty or completed sign-in) and `false` when a
+    /// transient read failure asked the watcher to retry the same stamp on the next poll.
+    private func startIsolatedWatchPress(in directory: URL) -> Task<Bool, Never> {
         let running = task
         let pendingRemoval = removal
         let priorPress = press
@@ -937,11 +940,11 @@ enum ProviderOffer: Equatable {
         pressing = true
         busy = true
         pressWaits = running != nil || pendingRemoval != nil || priorPress != nil
-        let started = Task { [weak self, source] in
+        let started = Task<Bool, Never> { [weak self, source] in
             await pendingRemoval?.value
             await running?.value
             await priorPress?.value
-            guard let self else { return }
+            guard let self else { return true }
             defer {
                 if self.pressGeneration == token {
                     self.press = nil
@@ -952,7 +955,7 @@ enum ProviderOffer: Equatable {
                 }
             }
             // Recheck watch ownership after queued waits so Cancel never lets a queued child read the isolated directory.
-            guard self.waitingForSignIn, self.activeIsolatedDirectory == directory, !Task.isCancelled else { return }
+            guard self.waitingForSignIn, self.activeIsolatedDirectory == directory, !Task.isCancelled else { return true }
             if self.pressGeneration == token { self.pressWaits = false }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.connectIsolated(in: directory, now: self.now())
@@ -963,12 +966,17 @@ enum ProviderOffer: Equatable {
                 self.pressing = false
                 self.busy = self.task != nil
             }
-            guard self.waitingForSignIn else { return }
-            if case .noSignIn = outcome.result { return }
-            if outcome.launchIsolatedSignIn { return }
+            guard self.waitingForSignIn else { return true }
+            if case .noSignIn = outcome.result { return true }
+            if outcome.launchIsolatedSignIn {
+                // Retryable transient partial read: do not latch `seen` so the next poll retries the settled directory.
+                if case .unexpected = outcome.result { return false }
+                return true
+            }
             self.finishWaiting(settling: outcome.result)
+            return true
         }
-        press = started
+        press = Task { _ = await started.value }
         return started
     }
 
