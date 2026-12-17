@@ -368,6 +368,47 @@ final class ChromeLocalStorageTests: XCTestCase {
         XCTAssertFalse(scan.hadPartialFailure)
     }
 
+    // Value: protects=a live .ldb listed in MANIFEST disappearing (ENOENT) under compaction triggers a snapshot retry
+    //   and succeeds once the replacement table and MANIFEST land; fails_when=missing live .ldb is silently skipped
+    //   or fails permanently on the first attempt; why_new=existing compaction tests mutated CURRENT/MANIFEST after
+    //   reading an existing file rather than hitting missing-table ENOENT; seam=none; no_claim=real OS compaction races
+    func testCompactionDeletingLiveLdbTriggersRetryAndReadsReplacement() async throws {
+        // Arrange: MANIFEST initially references 000001.ldb which has already been unlinked by compaction.
+        let root = try makeTempRoot()
+        let leveldb = try makeProfileLevelDB(root: root)
+        let keyUTF8 = ChromeLocalStorageReader.targetKeys(origin: origin, key: storageKey)[1]
+        let replacementToken = makeFakeJWT(exp: now.timeIntervalSince1970 + 7200)
+        let replacementTable = buildSSTable(blocks: [(
+            entries: [(encodeInternalKey(userKey: keyUTF8, seq: 8, valueType: 1), localStorageValueUTF8(accessToken: replacementToken))],
+            compression: 0, corruptCRC: false
+        )])
+        try writeManifest(in: leveldb, name: "MANIFEST-000001", edits: [
+            buildVersionEdit(logNumber: 3, newFiles: [(0, 1, 128)])
+        ])
+        let edit2 = buildVersionEdit(logNumber: 4, deletedFiles: [(0, 1)], newFiles: [(0, 2, UInt64(replacementTable.count))])
+        var manifest2 = Data()
+        appendLogRecord(edit2, to: &manifest2)
+        let manifest2Bytes = manifest2
+
+        let reader = ChromeLocalStorageReader(
+            homes: [],
+            extraDataFolders: { [root] },
+            onAfterScanBeforeVerify: { dir, attempt in
+                guard attempt == 0 else { return }
+                try? replacementTable.write(to: dir.appendingPathComponent("000002.ldb"))
+                try? manifest2Bytes.write(to: dir.appendingPathComponent("MANIFEST-000002"))
+                try? Data("MANIFEST-000002\n".utf8).write(to: dir.appendingPathComponent("CURRENT"))
+            }
+        )
+
+        // Act
+        let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(scan.tokens.map(\.accessToken), [replacementToken])
+        XCTAssertFalse(scan.hadPartialFailure)
+    }
+
     // Value: protects=append-only in-place MANIFEST growth while CURRENT stays unchanged triggers a retry and reads
     //   the newly appended table; fails_when=reader checks only CURRENT and misses in-place MANIFEST edits;
     //   no_claim=real Chrome compaction timing (deterministic hook)
@@ -516,6 +557,66 @@ final class ChromeLocalStorageTests: XCTestCase {
         XCTAssertEqual(scan.tokens.map(\.accessToken), [token])
     }
 
+    // Value: protects=LevelDB SSTable block decoding reconstructs prefix-compressed keys (shared > 0) across
+    //   consecutive entries and restart points, and rejects shared > previousKey.count with malformedBlock;
+    //   fails_when=real Chrome .ldb blocks using prefix compression miss oai-auth:onboard or trap on bad shared length;
+    //   why_new=existing SSTable fixtures always wrote shared=0; seam=none; no_claim=none beyond protects
+    func testDecodeBlockEntriesReconstructsPrefixCompressedKeysAndRejectsInvalidSharedLength() throws {
+        // Arrange: two prefix-compressed keys sharing "_https://platform.openai.com\0\x01" + a restart entry (shared=0).
+        let prefix = Data("_https://platform.openai.com\u{00}\u{01}".utf8)
+        let firstKey = prefix + Data("a-first".utf8)
+        let secondSuffix = Data("oai-auth:onboard".utf8)
+        let thirdKey = Data("_https://z.example.invalid\u{00}\u{01}k".utf8)
+
+        var block = Data()
+        // Entry 0 (restart): shared=0
+        appendVarint(0, to: &block)
+        appendVarint(UInt64(firstKey.count), to: &block)
+        appendVarint(2, to: &block)
+        block.append(firstKey)
+        block.append(Data("v1".utf8))
+        // Entry 1: shared=prefix.count, nonShared=secondSuffix.count
+        appendVarint(UInt64(prefix.count), to: &block)
+        appendVarint(UInt64(secondSuffix.count), to: &block)
+        appendVarint(2, to: &block)
+        block.append(secondSuffix)
+        block.append(Data("v2".utf8))
+        // Entry 2 (restart): shared=0
+        let secondRestartOffset = UInt32(block.count)
+        appendVarint(0, to: &block)
+        appendVarint(UInt64(thirdKey.count), to: &block)
+        appendVarint(2, to: &block)
+        block.append(thirdKey)
+        block.append(Data("v3".utf8))
+        // Restart array [0, secondRestartOffset] + restart count 2
+        appendUInt32LE(0, to: &block)
+        appendUInt32LE(secondRestartOffset, to: &block)
+        appendUInt32LE(2, to: &block)
+
+        // Malformed block whose first entry claims shared=5 while previousKey is empty.
+        var badBlock = Data()
+        appendVarint(5, to: &badBlock)
+        appendVarint(1, to: &badBlock)
+        appendVarint(1, to: &badBlock)
+        badBlock.append(Data("kv".utf8))
+        appendUInt32LE(0, to: &badBlock)
+        appendUInt32LE(1, to: &badBlock)
+
+        // Act
+        let entries = try ChromeLocalStorageReader.decodeBlockEntries(block)
+
+        // Assert
+        XCTAssertEqual(entries.map(\.key), [
+            Data("_https://platform.openai.com\u{00}\u{01}a-first".utf8),
+            Data("_https://platform.openai.com\u{00}\u{01}oai-auth:onboard".utf8),
+            Data("_https://z.example.invalid\u{00}\u{01}k".utf8)
+        ])
+        XCTAssertEqual(entries.map(\.value), [Data("v1".utf8), Data("v2".utf8), Data("v3".utf8)])
+        XCTAssertThrowsError(try ChromeLocalStorageReader.decodeBlockEntries(badBlock)) { error in
+            XCTAssertEqual(error as? ChromeLocalStorageReader.DecodeError, .malformedBlock)
+        }
+    }
+
     // MARK: 3. Hardened Pure-Swift Snappy Decompressor
 
     // Value: protects=Snappy decompressor expands overlapping RLE back-references (offset < length) accurately;
@@ -529,6 +630,47 @@ final class ChromeLocalStorageTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(String(data: decoded, encoding: .utf8), "ABABABABAB")
+    }
+
+    // Value: protects=Snappy decompressor handles 1-byte and 2-byte extra-length literals (> 60 bytes) and 2-byte /
+    //   4-byte copy offsets, while rejecting truncated tags cleanly; fails_when=real >2 KiB Chrome LevelDB blocks with
+    //   JWT payloads fail Snappy decompression; why_new=existing Snappy tests only covered <=60B literals and 1-byte
+    //   copy offsets; seam=none; no_claim=none beyond protects
+    func testSnappyDecompressorHandlesLongLiteralsAndTwoAndFourByteCopyOffsets() throws {
+        // Arrange: 70-byte literal (1-byte length) + 300-byte literal (2-byte length) + 12-byte copy2 (offset 300) +
+        // 8-byte copy4 (offset 382) = 390 bytes total.
+        let part1 = Data("HEADER-70:".utf8) + Data(repeating: 0x41, count: 60) // 70 bytes
+        let part2 = Data("PAYLOAD-300:".utf8) + Data(repeating: 0x42, count: 288) // 300 bytes
+        let expected = part1 + part2 + part2.prefix(12) + part1.prefix(8) // 390 bytes
+
+        var compressed = Data()
+        appendVarint(390, to: &compressed)
+        // Literal 70 bytes: shortLength=60 (1 extra byte), encoded=69 (0x45)
+        compressed.append(UInt8(60 << 2))
+        compressed.append(69)
+        compressed.append(part1)
+        // Literal 300 bytes: shortLength=61 (2 extra bytes), encoded=299 (0x012B LE)
+        compressed.append(UInt8(61 << 2))
+        appendUInt16LE(299, to: &compressed)
+        compressed.append(part2)
+        // Copy2: length=12 -> ((12-1) << 2) | 2 = 46, offset=300 (points to start of part2)
+        compressed.append(UInt8(((12 - 1) << 2) | 2))
+        appendUInt16LE(300, to: &compressed)
+        // Copy4: length=8 -> ((8-1) << 2) | 3 = 31, offset=382 (points to start of part1: 70+300+12 = 382)
+        compressed.append(UInt8(((8 - 1) << 2) | 3))
+        appendUInt32LE(382, to: &compressed)
+
+        // Truncated 2-byte copy offset (only 1 offset byte available)
+        let truncatedCopy2 = Data([10, 0x04, 0x41, 0x42, UInt8(((8 - 1) << 2) | 2), 0x01])
+
+        // Act
+        let decoded = try ChromeLocalStorageReader.decompressSnappy(compressed)
+
+        // Assert
+        XCTAssertEqual(decoded, expected)
+        XCTAssertThrowsError(try ChromeLocalStorageReader.decompressSnappy(truncatedCopy2)) { error in
+            XCTAssertEqual(error as? ChromeLocalStorageReader.DecodeError, .malformedSnappy)
+        }
     }
 
     // Value: protects=Snappy decompressor rejects blocks claiming > 4 MiB uncompressed size before allocating;

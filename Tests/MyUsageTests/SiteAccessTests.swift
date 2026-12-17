@@ -502,8 +502,8 @@ final class SiteAccessTests: XCTestCase {
         XCTAssertEqual(refusal as? TransportError, .tooLarge)
     }
 
-    // Value: protects=the allow-lists the app ships with: the Console, CodeRabbit and Vercel may only read, Muse may
-    //   also post, each at its own host; fails_when=a provider's list gains a host or a method;
+    // Value: protects=the allow-lists the app ships with: the Console, CodeRabbit and Vercel may only read, Muse and
+    //   OpenAI may also post, each at its own host; fails_when=a provider's list gains a host or a method;
     //   why_new=the transport tests above build their lists themselves; seam=none; no_claim=that the
     //   transport enforces a list (the tests above)
     func testEachProviderShipsWithAnAllowListForItsOwnHostOnly() {
@@ -511,14 +511,16 @@ final class SiteAccessTests: XCTestCase {
         typealias Rule = URLSessionTransport.Rule
 
         // Act
-        let lists = [ClaudeConsole.rules, MuseUsage.rules, URLSessionTransport.codeRabbitRules, VercelUsage.rules]
+        let lists = [ClaudeConsole.rules, MuseUsage.rules, URLSessionTransport.codeRabbitRules, VercelUsage.rules,
+                     OpenAIUsage.rules]
 
         // Assert
         XCTAssertEqual(lists, [[Rule(host: "platform.claude.com", methods: ["GET"])],
                                [Rule(host: "muse.ai", methods: ["GET", "POST"])],
                                [Rule(host: "app.coderabbit.ai", methods: ["GET"])],
                                [Rule(host: "api.vercel.com", methods: ["GET"]),
-                                Rule(host: "ai-gateway.vercel.sh", methods: ["GET"])]])
+                                Rule(host: "ai-gateway.vercel.sh", methods: ["GET"])],
+                               [Rule(host: "api.openai.com", methods: ["GET", "POST"])]])
     }
 
     // MARK: Where sign-ins are kept
