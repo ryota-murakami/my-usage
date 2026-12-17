@@ -126,6 +126,11 @@ protocol QuotaSource: Sendable {
     /// Imports sign-ins from one specific isolated Chrome `--user-data-dir` only.
     func connectIsolated(in directory: URL, now: Date) async -> ProviderOutcome
 
+    /// Whether isolated Chrome launches for this provider must disable Chrome 158/159+ per-directory `v11` cookie
+    /// encryption so `ChromeCookieReader` can decrypt `v10` cookies. Only cookie-backed providers (Claude Console)
+    /// opt in; Local Storage providers (OpenAI) leave Chrome's default cookie protection enabled.
+    nonisolated var needsLegacyCookieEncryptionForIsolatedSignIn: Bool { get }
+
     /// Whether the provider's Connect press uses an interactive browser + pasted-code CLI login (Antigravity) rather
     /// than reading Chrome's cookie store.
     nonisolated var supportsInteractiveCodeSignIn: Bool { get }
@@ -160,6 +165,8 @@ extension QuotaSource {
     func connectIsolated(in directory: URL, now: Date) async -> ProviderOutcome {
         await connect(now: now)
     }
+
+    nonisolated var needsLegacyCookieEncryptionForIsolatedSignIn: Bool { false }
 
     nonisolated var supportsInteractiveCodeSignIn: Bool { false }
 
@@ -314,8 +321,9 @@ enum ProviderOffer: Equatable {
     private let now: () -> Date
     private let openInChrome: (URL) async -> ChromeOpening
     private let prepareIsolatedDirectory: () throws -> URL
-    private let openIsolatedInChrome: (URL, URL) async -> ChromeOpening
-    private let cleanupIsolatedDirectory: (URL) -> Void
+    private let openIsolatedInChrome: (URL, URL, Bool) async -> IsolatedChromeOpening
+    private let terminateIsolatedChrome: (IsolatedChromeProcess?, URL) -> Void
+    private let cleanupIsolatedDirectory: (URL, IsolatedChromeProcess?, Bool) -> Void
     private let openSettings: (URL) -> Bool
     private let openBrowserURL: (URL) -> Bool
     private let copyToPasteboard: (String) -> Void
@@ -346,6 +354,8 @@ enum ProviderOffer: Equatable {
     private var signInWatch: Task<Void, Never>?
     /// Isolated Chrome `--user-data-dir` currently watched by ``signInWatch``, cleaned up once unlocked.
     private var activeIsolatedDirectory: URL?
+    /// Kernel-verified handle of the isolated Chrome instance currently launched for ``activeIsolatedDirectory``.
+    private var activeIsolatedProcess: IsolatedChromeProcess?
     /// Continuation feeding the pasted OAuth code/URL to an active interactive CLI sign-in.
     private var interactiveCodeContinuation: AsyncStream<String>.Continuation?
     /// Counts interactive sign-ins so a cancelled login's late callbacks cannot overwrite a newer attempt.
@@ -371,11 +381,22 @@ enum ProviderOffer: Equatable {
              IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 60)
              return try IsolatedChromeSignIn.createDirectory()
          },
-         openIsolatedInChrome: @escaping (URL, URL) async -> ChromeOpening = { url, dir in
-             await IsolatedChromeSignIn.open(url, userDataDirectory: dir)
+         openIsolatedInChrome: @escaping (URL, URL, Bool) async -> IsolatedChromeOpening = { url, dir, disableProtection in
+             await IsolatedChromeSignIn.open(
+                 url,
+                 userDataDirectory: dir,
+                 disableUserDataDirCookieProtection: disableProtection
+             )
          },
-         cleanupIsolatedDirectory: @escaping (URL) -> Void = { dir in
-             IsolatedChromeSignIn.removeDirectoryWhenUnlocked(dir)
+         terminateIsolatedChrome: @escaping (IsolatedChromeProcess?, URL) -> Void = { process, dir in
+             _ = IsolatedChromeSignIn.terminateIfOwning(process, userDataDirectory: dir)
+         },
+         cleanupIsolatedDirectory: @escaping (URL, IsolatedChromeProcess?, Bool) -> Void = { dir, process, delay in
+             IsolatedChromeSignIn.removeDirectoryWhenUnlocked(
+                 dir,
+                 owningProcess: process,
+                 initialDelay: delay ? .seconds(2) : .zero
+             )
          },
          openSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
          openBrowserURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
@@ -395,6 +416,7 @@ enum ProviderOffer: Equatable {
         self.openInChrome = openInChrome
         self.prepareIsolatedDirectory = prepareIsolatedDirectory
         self.openIsolatedInChrome = openIsolatedInChrome
+        self.terminateIsolatedChrome = terminateIsolatedChrome
         self.cleanupIsolatedDirectory = cleanupIsolatedDirectory
         self.openSettings = openSettings
         self.openBrowserURL = openBrowserURL
@@ -790,11 +812,20 @@ enum ProviderOffer: Equatable {
                 self.finishWaiting(settling: outcome.result)
                 return
             }
-            if outcome.launchIsolatedSignIn, let isolatedDir = try? self.prepareIsolatedDirectory() {
-                self.beginWaitingForIsolatedSignIn(in: isolatedDir)
-                self.reopening = true
-                self.onShowRequested?()
-                self.reopening = false
+            if outcome.launchIsolatedSignIn {
+                do {
+                    let isolatedDir = try self.prepareIsolatedDirectory()
+                    // Leave macOS focus with the launching isolated Chrome window instead of reactivating MyUsage.
+                    self.beginWaitingForIsolatedSignIn(in: isolatedDir)
+                } catch {
+                    let code = storeErrorCode(error)
+                    self.log([ProviderEvent(account: nil, code: .unexpected, detail: "error=\(code)")],
+                             trigger: .signIn, since: begun)
+                    self.settle(.unexpected(code: code))
+                    self.reopening = true
+                    self.onShowRequested?()
+                    self.reopening = false
+                }
                 return
             }
             // A press that found no sign-in opens the page in Chrome and watches for the owner to sign in there, so
@@ -861,6 +892,10 @@ enum ProviderOffer: Equatable {
     private func finishWaiting(settling result: ConnectResult?) {
         waitingForSignIn = false
         signInWatch = nil
+        // Clear isolated ownership immediately so a Cancel call between here and `watchIsolatedSignIn`'s defer cannot
+        // invoke a second `cleanupIsolatedDirectory` with `owningProcess: nil`.
+        activeIsolatedDirectory = nil
+        activeIsolatedProcess = nil
         settle(result)
         reopening = true
         onShowRequested?()
@@ -880,6 +915,7 @@ enum ProviderOffer: Equatable {
     private func beginWaitingForIsolatedSignIn(in directory: URL) {
         waitingForSignIn = true
         activeIsolatedDirectory = directory
+        activeIsolatedProcess = nil
         notice = ""
         offer = nil
         signInWatch = Task { [weak self] in
@@ -888,27 +924,50 @@ enum ProviderOffer: Equatable {
     }
 
     private func watchIsolatedSignIn(in directory: URL) async {
+        var delayCleanup = false
+        var launchedProcess: IsolatedChromeProcess? = nil
         defer {
             if activeIsolatedDirectory == directory {
                 activeIsolatedDirectory = nil
+                activeIsolatedProcess = nil
             }
-            cleanupIsolatedDirectory(directory)
+            cleanupIsolatedDirectory(directory, launchedProcess, delayCleanup)
         }
         guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
-        let launchResult = await openIsolatedInChrome(text.signInURL, directory)
+        // Delay cleanup if Chrome begins booting (including cancel mid-launch) so Chrome can claim/release SingletonLock.
+        delayCleanup = true
+        let launchResult = await openIsolatedInChrome(
+            text.signInURL,
+            directory,
+            source.needsLegacyCookieEncryptionForIsolatedSignIn
+        )
+        switch launchResult {
+        case .notInstalled, .failed:
+            delayCleanup = false
+        case .opened(let process):
+            // Retain the launched handle even across mid-launch cancellation so cleanup never deletes the directory
+            // while a slow cold-boot Chrome process is still alive before creating `SingletonLock`.
+            launchedProcess = process
+        }
         guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
         switch launchResult {
-        case .opened:
-            break
+        case .opened(let process):
+            activeIsolatedProcess = process
         case .notInstalled:
             waitingForSignIn = false
             signInWatch = nil
             notice = "Google Chrome isn’t installed."
+            reopening = true
+            onShowRequested?()
+            reopening = false
             return
         case .failed:
             waitingForSignIn = false
             signInWatch = nil
             notice = "Couldn’t open Google Chrome."
+            reopening = true
+            onShowRequested?()
+            reopening = false
             return
         }
         var seen: String? = nil
@@ -966,12 +1025,23 @@ enum ProviderOffer: Equatable {
                 self.pressing = false
                 self.busy = self.task != nil
             }
-            guard self.waitingForSignIn else { return true }
+            guard self.waitingForSignIn, self.activeIsolatedDirectory == directory else { return true }
             if case .noSignIn = outcome.result { return true }
             if outcome.launchIsolatedSignIn {
                 // Retryable transient partial read: do not latch `seen` so the next poll retries the settled directory.
                 if case .unexpected = outcome.result { return false }
                 return true
+            }
+            // Close ONLY the verified isolated Chrome instance after a sign-in is captured (`.added` or `.renewed`)
+            // because `finishWaiting` ends the watch immediately and leaves no retry handle for an open window.
+            if case .added = outcome.result {
+                let process = self.activeIsolatedProcess
+                self.activeIsolatedProcess = nil
+                self.terminateIsolatedChrome(process, directory)
+            } else if case .renewed = outcome.result {
+                let process = self.activeIsolatedProcess
+                self.activeIsolatedProcess = nil
+                self.terminateIsolatedChrome(process, directory)
             }
             self.finishWaiting(settling: outcome.result)
             return true
@@ -988,9 +1058,11 @@ enum ProviderOffer: Equatable {
         // Clear ownership immediately so queued watch presses exit before touching Chrome; let `watchIsolatedSignIn`
         // clean up `dir` in its defer once any in-flight isolated read finishes (or clean up now if no watch runs).
         if let dir = activeIsolatedDirectory {
+            let process = activeIsolatedProcess
             activeIsolatedDirectory = nil
+            activeIsolatedProcess = nil
             if activeWatch == nil {
-                cleanupIsolatedDirectory(dir)
+                cleanupIsolatedDirectory(dir, process, false)
             }
         }
         waitingForSignIn = false
@@ -1244,8 +1316,8 @@ enum ProviderOffer: Equatable {
         case .chromeDataBlocked:
             notice = "macOS blocked MyUsage from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under MyUsage."
             offer = .openSystemSettings
-        case .unexpected:
-            notice = Self.pressCaption(for: .unexpected(code: ""), provider: text.name, button: text.button)
+        case .unexpected(let code):
+            notice = Self.pressCaption(for: .unexpected(code: code), provider: text.name, button: text.button)
         }
     }
 

@@ -1488,17 +1488,28 @@ private final class DiagnosticSink {
     func testLaunchIsolatedSignInWatchesIsolatedDirectoryImportsSecondAccountAndCleansUp() async throws {
         // Arrange
         let isolatedDir = URL(fileURLWithPath: "/tmp/myusage-test-isolated/dir-1", isDirectory: true)
-        var openedIsolated: [(URL, URL)] = []
-        var cleanedUp: [URL] = []
-        let source = ControlledSource(connected(["org-a"]))
+        let handle = IsolatedChromeProcess(processIdentifier: 4242, startTimeSeconds: 1_797_500_000, startTimeMicroseconds: 123)
+        var openedIsolated: [(URL, URL, Bool)] = []
+        var terminated: [(IsolatedChromeProcess?, URL)] = []
+        var cleanedUp: [(URL, Bool)] = []
+        var showRequests = 0
+        let source = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
         let model = ProviderModel(
             source: source, text: ClaudeConsole.text, openInChrome: { _ in .opened },
             prepareIsolatedDirectory: { isolatedDir },
-            openIsolatedInChrome: { url, dir in openedIsolated.append((url, dir)); return .opened },
-            cleanupIsolatedDirectory: { cleanedUp.append($0) },
+            openIsolatedInChrome: { url, dir, disableProtection in
+                openedIsolated.append((url, dir, disableProtection))
+                return .opened(handle)
+            },
+            terminateIsolatedChrome: { process, dir in terminated.append((process, dir)) },
+            cleanupIsolatedDirectory: { dir, _, delayed in cleanedUp.append((dir, delayed)) },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
+        model.onShowRequested = {
+            showRequests += 1
+            model.willOpen()
+        }
         await model.restore().value
 
         // Act 1: Press Add Account -> source reports renewed + launchIsolatedSignIn = true.
@@ -1511,13 +1522,14 @@ private final class DiagnosticSink {
         ))
         await press.value
         await settle { model.waitingForSignIn && openedIsolated.count == 1 }
+        let showRequestsDuringLaunch = showRequests
 
         // Act 2: Isolated Chrome creates its initial unsigned Cookies file -> .noSignIn keeps watching.
         source.setIsolatedStamp("stamp-initial", in: isolatedDir)
         await settle { source.pendingConnects == 1 }
         source.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .noSignIn))
 
-        // Act 3: Owner finishes signing in inside the isolated Chrome window -> .added imports org-b and stops watch.
+        // Act 3: Owner finishes signing in inside the isolated Chrome window -> .added imports org-b, terminates isolated Chrome, and reopens popover.
         source.setIsolatedStamp("stamp-signed-in", in: isolatedDir)
         await settle { source.pendingConnects == 1 }
         source.finishConnect(ProviderOutcome(
@@ -1527,14 +1539,21 @@ private final class DiagnosticSink {
         await settle { !model.waitingForSignIn }
 
         // Assert
+        XCTAssertEqual(showRequestsDuringLaunch, 0, "Launching isolated Chrome must not steal focus back to MyUsage.")
+        XCTAssertEqual(showRequests, 1, "Popover reopens once isolated sign-in finishes.")
         XCTAssertEqual(openedIsolated.map(\.0), [ClaudeConsole.text.signInURL])
         XCTAssertEqual(openedIsolated.map(\.1), [isolatedDir])
+        XCTAssertEqual(openedIsolated.map(\.2), [true])
+        XCTAssertEqual(terminated.count, 1)
+        XCTAssertEqual(terminated.first?.0, handle)
+        XCTAssertEqual(terminated.first?.1, isolatedDir)
         XCTAssertEqual(source.calls, [
             "snapshot", "connect", "connectIsolated:dir-1", "connectIsolated:dir-1"
         ])
         XCTAssertEqual(model.cards.map(\.id), ["org-a", "org-b"])
         XCTAssertEqual(model.notice, "Added 1 account.")
-        XCTAssertEqual(cleanedUp, [isolatedDir])
+        XCTAssertEqual(cleanedUp.map(\.0), [isolatedDir])
+        XCTAssertEqual(cleanedUp.map(\.1), [true])
     }
 
     // Value: protects=isolated Chrome watch leaves `seen` unlatched on a retryable partial read (.unexpected with
@@ -1545,17 +1564,24 @@ private final class DiagnosticSink {
         // Arrange
         let source = ControlledSource(connected(["org-a"]))
         let isolatedDir = URL(fileURLWithPath: "/tmp/isolated-retry-dir")
+        let handle = IsolatedChromeProcess(processIdentifier: 5151, startTimeSeconds: 1_797_500_010, startTimeMicroseconds: 456)
+        var disableFlags: [Bool] = []
+        var terminated: [(IsolatedChromeProcess?, URL)] = []
         let model = ProviderModel(
             source: source, text: OpenAIUsage.text, openInChrome: { _ in .notInstalled },
             prepareIsolatedDirectory: { isolatedDir },
-            openIsolatedInChrome: { _, _ in .opened },
-            cleanupIsolatedDirectory: { _ in },
+            openIsolatedInChrome: { _, _, disableProtection in
+                disableFlags.append(disableProtection)
+                return .opened(handle)
+            },
+            terminateIsolatedChrome: { process, dir in terminated.append((process, dir)) },
+            cleanupIsolatedDirectory: { _, _, _ in },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
         await model.restore().value
 
-        // Act 1: Press Add Account -> opens isolated Chrome watch.
+        // Act 1: Press Add Account -> opens isolated Chrome watch (OpenAI keeps default cookie protection).
         let press = model.connect()
         await settle { source.pendingConnects == 1 }
         source.finishConnect(ProviderOutcome(
@@ -1584,11 +1610,474 @@ private final class DiagnosticSink {
         await settle { !model.waitingForSignIn }
 
         // Assert
+        XCTAssertEqual(disableFlags, [false], "OpenAI Local Storage isolated sign-in must keep default Chrome cookie protection.")
+        XCTAssertEqual(terminated.count, 1)
+        XCTAssertEqual(terminated.first?.0, handle)
+        XCTAssertEqual(terminated.first?.1, isolatedDir)
         XCTAssertEqual(source.calls, [
             "snapshot", "connect", "connectIsolated:isolated-retry-dir", "connectIsolated:isolated-retry-dir"
         ])
         XCTAssertEqual(model.cards.map(\.id), ["org-a", "org-b"])
         XCTAssertEqual(model.notice, "Added 1 account.")
+    }
+
+    // Value: protects=isolated Chrome auto-terminates on .renewed (reconnecting an expired account), never terminates
+    //   on .noReadableOrganization, .unexpected, cancelWaiting, or timeout, and reopens popover on .failed/.notInstalled
+    //   without delaying cleanup of an unlaunched directory; fails_when=browser closes on errors/cancel or launch
+    //   errors stay hidden behind a closed popover; why_new=isolated lifecycle hardening (#85); seam=ControlledSource;
+    //   no_claim=real NSWorkspace Chrome launch
+    func testIsolatedChromeAutoTerminationGatingAndLaunchFailureReopen() async {
+        // Arrange 1: .renewed auto-terminates isolated Chrome.
+        let handle = IsolatedChromeProcess(processIdentifier: 6161, startTimeSeconds: 1_797_500_020, startTimeMicroseconds: 1)
+        let renewDir = URL(fileURLWithPath: "/tmp/isolated-renew-dir", isDirectory: true)
+        var terminatedRenew: [(IsolatedChromeProcess?, URL)] = []
+        let renewSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let renewModel = ProviderModel(
+            source: renewSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { renewDir },
+            openIsolatedInChrome: { _, _, _ in .opened(handle) },
+            terminateIsolatedChrome: { terminatedRenew.append(($0, $1)) },
+            cleanupIsolatedDirectory: { _, _, _ in },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await renewModel.restore().value
+        let renewPress = renewModel.connect()
+        await settle { renewSource.pendingConnects == 1 }
+        renewSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await renewPress.value
+        await settle { renewModel.waitingForSignIn }
+        renewSource.setIsolatedStamp("stamp-renewed", in: renewDir)
+        await settle { renewSource.pendingConnects == 1 }
+        renewSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0)))
+        await settle { !renewModel.waitingForSignIn }
+
+        // Arrange 2: .noReadableOrganization leaves isolated Chrome open so the user can inspect or switch accounts.
+        let noOrgDir = URL(fileURLWithPath: "/tmp/isolated-noorg-dir", isDirectory: true)
+        var terminatedNoOrg = 0
+        let noOrgSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let noOrgModel = ProviderModel(
+            source: noOrgSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { noOrgDir },
+            openIsolatedInChrome: { _, _, _ in .opened(handle) },
+            terminateIsolatedChrome: { _, _ in terminatedNoOrg += 1 },
+            cleanupIsolatedDirectory: { _, _, _ in },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await noOrgModel.restore().value
+        let noOrgPress = noOrgModel.connect()
+        await settle { noOrgSource.pendingConnects == 1 }
+        noOrgSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await noOrgPress.value
+        await settle { noOrgModel.waitingForSignIn }
+        noOrgSource.setIsolatedStamp("stamp-noorg", in: noOrgDir)
+        await settle { noOrgSource.pendingConnects == 1 }
+        noOrgSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .noReadableOrganization))
+        await settle { !noOrgModel.waitingForSignIn }
+
+        // Arrange 3: .unexpected(chrome:unsupported_encryption) leaves Chrome open and renders Chrome Profile notice.
+        let v11Dir = URL(fileURLWithPath: "/tmp/isolated-v11-dir", isDirectory: true)
+        var terminatedV11 = 0
+        let v11Source = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let v11Model = ProviderModel(
+            source: v11Source, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { v11Dir },
+            openIsolatedInChrome: { _, _, _ in .opened(handle) },
+            terminateIsolatedChrome: { _, _ in terminatedV11 += 1 },
+            cleanupIsolatedDirectory: { _, _, _ in },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await v11Model.restore().value
+        let v11Press = v11Model.connect()
+        await settle { v11Source.pendingConnects == 1 }
+        v11Source.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await v11Press.value
+        await settle { v11Model.waitingForSignIn }
+        v11Source.setIsolatedStamp("stamp-v11", in: v11Dir)
+        await settle { v11Source.pendingConnects == 1 }
+        v11Source.finishConnect(ProviderOutcome(
+            snapshot: connected(["org-a"]),
+            result: .unexpected(code: ChromeCookieReader.unsupportedEncryptionCode)
+        ))
+        await settle { !v11Model.waitingForSignIn }
+
+        // Arrange 4: Launch failures (.failed and .notInstalled) reopen popover immediately and clean up without launch delay.
+        let failDir = URL(fileURLWithPath: "/tmp/isolated-fail-dir", isDirectory: true)
+        var failShows = 0
+        var failCleanups: [(URL, Bool)] = []
+        let failSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let failModel = ProviderModel(
+            source: failSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { failDir },
+            openIsolatedInChrome: { _, _, _ in .failed },
+            terminateIsolatedChrome: { _, _ in XCTFail("Failed launch must never terminate.") },
+            cleanupIsolatedDirectory: { dir, _, delayed in failCleanups.append((dir, delayed)) },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        failModel.onShowRequested = {
+            failShows += 1
+            failModel.willOpen()
+        }
+        await failModel.restore().value
+        let failPress = failModel.connect()
+        await settle { failSource.pendingConnects == 1 }
+        failSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await failPress.value
+        await settle { !failModel.waitingForSignIn && !failCleanups.isEmpty }
+
+        let notInstalledDir = URL(fileURLWithPath: "/tmp/isolated-notinstalled-dir", isDirectory: true)
+        var notInstalledShows = 0
+        var notInstalledCleanups: [(URL, Bool)] = []
+        let notInstalledSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let notInstalledModel = ProviderModel(
+            source: notInstalledSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { notInstalledDir },
+            openIsolatedInChrome: { _, _, _ in .notInstalled },
+            terminateIsolatedChrome: { _, _ in XCTFail("Missing Chrome launch must never terminate.") },
+            cleanupIsolatedDirectory: { dir, _, delayed in notInstalledCleanups.append((dir, delayed)) },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        notInstalledModel.onShowRequested = {
+            notInstalledShows += 1
+            notInstalledModel.willOpen()
+        }
+        await notInstalledModel.restore().value
+        let notInstalledPress = notInstalledModel.connect()
+        await settle { notInstalledSource.pendingConnects == 1 }
+        notInstalledSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await notInstalledPress.value
+        await settle { !notInstalledModel.waitingForSignIn && !notInstalledCleanups.isEmpty }
+
+        // Arrange 5: Timeout leaves Chrome open and delays cleanup.
+        let timeoutDir = URL(fileURLWithPath: "/tmp/isolated-timeout-dir", isDirectory: true)
+        var terminatedTimeout = 0
+        var timeoutCleanups: [(URL, Bool)] = []
+        let timeoutSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let timeoutModel = ProviderModel(
+            source: timeoutSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { timeoutDir },
+            openIsolatedInChrome: { _, _, _ in .opened(handle) },
+            terminateIsolatedChrome: { _, _ in terminatedTimeout += 1 },
+            cleanupIsolatedDirectory: { dir, _, delayed in timeoutCleanups.append((dir, delayed)) },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.01, signInWaitLimit: 0.04
+        )
+        await timeoutModel.restore().value
+        let timeoutPress = timeoutModel.connect()
+        await settle { timeoutSource.pendingConnects == 1 }
+        timeoutSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await timeoutPress.value
+        await settle { !timeoutModel.waitingForSignIn && !timeoutCleanups.isEmpty }
+
+        // Arrange 6: .problem(.offline) leaves isolated Chrome open without terminating.
+        let problemDir = URL(fileURLWithPath: "/tmp/isolated-problem-dir", isDirectory: true)
+        var terminatedProblem = 0
+        let problemSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let problemModel = ProviderModel(
+            source: problemSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { problemDir },
+            openIsolatedInChrome: { _, _, _ in .opened(handle) },
+            terminateIsolatedChrome: { _, _ in terminatedProblem += 1 },
+            cleanupIsolatedDirectory: { _, _, _ in },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await problemModel.restore().value
+        let problemPress = problemModel.connect()
+        await settle { problemSource.pendingConnects == 1 }
+        problemSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await problemPress.value
+        await settle { problemModel.waitingForSignIn }
+        problemSource.setIsolatedStamp("stamp-offline", in: problemDir)
+        await settle { problemSource.pendingConnects == 1 }
+        problemSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .problem(.offline)))
+        await settle { !problemModel.waitingForSignIn }
+
+        // Arrange 7: cancelWaiting() AFTER openIsolatedInChrome returned .opened(handle) leaves Chrome open and delays cleanup.
+        let cancelAfterOpenDir = URL(fileURLWithPath: "/tmp/isolated-cancel-after-open-dir", isDirectory: true)
+        var terminatedCancelAfterOpen = 0
+        var cancelAfterOpenLaunched = false
+        var cancelAfterOpenCleanups: [(URL, IsolatedChromeProcess?, Bool)] = []
+        let cancelAfterOpenSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let cancelAfterOpenModel = ProviderModel(
+            source: cancelAfterOpenSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { cancelAfterOpenDir },
+            openIsolatedInChrome: { _, _, _ in
+                cancelAfterOpenLaunched = true
+                return .opened(handle)
+            },
+            terminateIsolatedChrome: { _, _ in terminatedCancelAfterOpen += 1 },
+            cleanupIsolatedDirectory: { cancelAfterOpenCleanups.append(($0, $1, $2)) },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await cancelAfterOpenModel.restore().value
+        let cancelAfterOpenPress = cancelAfterOpenModel.connect()
+        await settle { cancelAfterOpenSource.pendingConnects == 1 }
+        cancelAfterOpenSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await cancelAfterOpenPress.value
+        await settle { cancelAfterOpenModel.waitingForSignIn && cancelAfterOpenLaunched }
+        // Let the post-launch state assignment settle before cancelling.
+        await Task.yield()
+        cancelAfterOpenModel.cancelWaiting()
+        await settle { !cancelAfterOpenModel.waitingForSignIn && !cancelAfterOpenCleanups.isEmpty }
+
+        // Arrange 8: Partial .added(unchecked: 1) and .renewed(unchecked: 1) both close isolated Chrome cleanly
+        // because finishWaiting ends the watch and leaves no unwatched orphan Chrome window in the Dock.
+        let partialDir = URL(fileURLWithPath: "/tmp/isolated-partial-dir", isDirectory: true)
+        var terminatedPartial = 0
+        let partialSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let partialModel = ProviderModel(
+            source: partialSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { partialDir },
+            openIsolatedInChrome: { _, _, _ in .opened(handle) },
+            terminateIsolatedChrome: { _, _ in terminatedPartial += 1 },
+            cleanupIsolatedDirectory: { _, _, _ in },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await partialModel.restore().value
+        let partialPress = partialModel.connect()
+        await settle { partialSource.pendingConnects == 1 }
+        partialSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await partialPress.value
+        await settle { partialModel.waitingForSignIn }
+        partialSource.setIsolatedStamp("stamp-partial", in: partialDir)
+        await settle { partialSource.pendingConnects == 1 }
+        partialSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a", "org-b"]), result: .added(count: 1, overLimit: 0, unchecked: 1)))
+        await settle { !partialModel.waitingForSignIn }
+
+        let partialRenewDir = URL(fileURLWithPath: "/tmp/isolated-partial-renew-dir", isDirectory: true)
+        var terminatedPartialRenew = 0
+        let partialRenewSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let partialRenewModel = ProviderModel(
+            source: partialRenewSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { partialRenewDir },
+            openIsolatedInChrome: { _, _, _ in .opened(handle) },
+            terminateIsolatedChrome: { _, _ in terminatedPartialRenew += 1 },
+            cleanupIsolatedDirectory: { _, _, _ in },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await partialRenewModel.restore().value
+        let partialRenewPress = partialRenewModel.connect()
+        await settle { partialRenewSource.pendingConnects == 1 }
+        partialRenewSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await partialRenewPress.value
+        await settle { partialRenewModel.waitingForSignIn }
+        partialRenewSource.setIsolatedStamp("stamp-partial-renew", in: partialRenewDir)
+        await settle { partialRenewSource.pendingConnects == 1 }
+        partialRenewSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 1)))
+        await settle { !partialRenewModel.waitingForSignIn }
+
+        // Arrange 9: prepareIsolatedDirectory() throwing logs unexpected diagnostic and reopens popover.
+        let prepSink = DiagnosticSink()
+        var prepShows = 0
+        let prepSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let prepModel = ProviderModel(
+            source: prepSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError) },
+            openIsolatedInChrome: { _, _, _ in XCTFail("Must not launch Chrome when directory prep fails."); return .failed },
+            terminateIsolatedChrome: { _, _ in },
+            cleanupIsolatedDirectory: { _, _, _ in },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { prepSink.entries.append($0) },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        prepModel.onShowRequested = {
+            prepShows += 1
+            prepModel.willOpen()
+        }
+        await prepModel.restore().value
+        let prepPress = prepModel.connect()
+        await settle { prepSource.pendingConnects == 1 }
+        prepSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await prepPress.value
+
+        // Assert
+        XCTAssertEqual(terminatedRenew.count, 1)
+        XCTAssertEqual(terminatedRenew.first?.0, handle)
+        XCTAssertEqual(terminatedNoOrg, 0)
+        XCTAssertEqual(terminatedV11, 0)
+        XCTAssertEqual(terminatedProblem, 0)
+        XCTAssertEqual(terminatedCancelAfterOpen, 0)
+        XCTAssertEqual(terminatedPartial, 1, "Captured .added settles the watch and closes isolated Chrome without stranding it.")
+        XCTAssertEqual(terminatedPartialRenew, 1, "Captured .renewed settles the watch and closes isolated Chrome without stranding it.")
+        XCTAssertEqual(cancelAfterOpenCleanups.map(\.0), [cancelAfterOpenDir])
+        XCTAssertEqual(cancelAfterOpenCleanups.map(\.1), [handle])
+        XCTAssertEqual(cancelAfterOpenCleanups.map(\.2), [true])
+        XCTAssertEqual(prepShows, 1)
+        XCTAssertFalse(prepModel.waitingForSignIn)
+        XCTAssertEqual(prepSink.entries.map(\.outcome), [.unexpected])
+        XCTAssertEqual(
+            v11Model.notice,
+            "Chrome encrypted this sign-in with an unsupported format. Update MyUsage to reconnect."
+        )
+        XCTAssertEqual(failShows, 1)
+        XCTAssertEqual(failModel.notice, "Couldn’t open Google Chrome.")
+        XCTAssertEqual(failCleanups.map(\.0), [failDir])
+        XCTAssertEqual(failCleanups.map(\.1), [false])
+        XCTAssertEqual(notInstalledShows, 1)
+        XCTAssertEqual(notInstalledModel.notice, "Google Chrome isn’t installed.")
+        XCTAssertEqual(notInstalledCleanups.map(\.0), [notInstalledDir])
+        XCTAssertEqual(notInstalledCleanups.map(\.1), [false])
+        XCTAssertEqual(terminatedTimeout, 0)
+        XCTAssertEqual(timeoutCleanups.map(\.0), [timeoutDir])
+        XCTAssertEqual(timeoutCleanups.map(\.1), [true])
+    }
+
+    // Value: protects=when a newer isolated Chrome launch supersedes an earlier in-flight openIsolatedInChrome,
+    //   the late completion of the superseded launch never overwrites notice, reopens popover, or terminates Chrome,
+    //   while the newer launch completes and auto-closes only its own verified process handle;
+    //   fails_when=stale launch completion clobbers activeIsolatedProcess or shows an error over the newer watch;
+    //   why_new=Step 8 Plan Completion gap (#85); seam=ControlledSource; no_claim=real NSWorkspace scheduling
+    func testSupersededIsolatedChromeLaunchIgnoresLateFirstLaunchCompletion() async {
+        // Arrange
+        let dir1 = URL(fileURLWithPath: "/tmp/isolated-superseded-1", isDirectory: true)
+        let dir2 = URL(fileURLWithPath: "/tmp/isolated-superseded-2", isDirectory: true)
+        let dir3 = URL(fileURLWithPath: "/tmp/isolated-superseded-3", isDirectory: true)
+        let handle1 = IsolatedChromeProcess(processIdentifier: 8181, startTimeSeconds: 1_797_500_039, startTimeMicroseconds: 1)
+        let handle2 = IsolatedChromeProcess(processIdentifier: 8282, startTimeSeconds: 1_797_500_040, startTimeMicroseconds: 2)
+        let handle3 = IsolatedChromeProcess(processIdentifier: 8383, startTimeSeconds: 1_797_500_041, startTimeMicroseconds: 3)
+        var nextDirs = [dir1, dir2, dir3]
+        var releaseFirstLaunch: CheckedContinuation<IsolatedChromeOpening, Never>?
+        var releaseSecondLaunch: CheckedContinuation<IsolatedChromeOpening, Never>?
+        var launchCalls = 0
+        var terminated: [(IsolatedChromeProcess?, URL)] = []
+        var cleanups: [(URL, IsolatedChromeProcess?, Bool)] = []
+        var shows = 0
+        let source = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let model = ProviderModel(
+            source: source, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { nextDirs.removeFirst() },
+            openIsolatedInChrome: { _, dir, _ in
+                launchCalls += 1
+                if dir == dir1 {
+                    return await withCheckedContinuation { continuation in
+                        releaseFirstLaunch = continuation
+                    }
+                }
+                if dir == dir2 {
+                    return await withCheckedContinuation { continuation in
+                        releaseSecondLaunch = continuation
+                    }
+                }
+                return .opened(handle3)
+            },
+            terminateIsolatedChrome: { terminated.append(($0, $1)) },
+            cleanupIsolatedDirectory: { cleanups.append(($0, $1, $2)) },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        model.onShowRequested = { shows += 1 }
+        await model.restore().value
+
+        // Act 1: Start launch 1 (suspended), cancel, start launch 2 (suspended), cancel, start launch 3 (.opened(handle3)).
+        let press1 = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await press1.value
+        await settle { launchCalls == 1 }
+
+        model.cancelWaiting()
+        let press2 = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await press2.value
+        await settle { launchCalls == 2 }
+
+        model.cancelWaiting()
+        let press3 = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await press3.value
+        await settle { launchCalls == 3 && model.waitingForSignIn }
+
+        // Act 2: Late .failed on launch 1 AND late .opened(handle1) on launch 2 arrive while launch 3 is active.
+        releaseFirstLaunch?.resume(returning: .failed)
+        releaseSecondLaunch?.resume(returning: .opened(handle1))
+        await settle { cleanups.contains(where: { $0.0 == dir1 }) && cleanups.contains(where: { $0.0 == dir2 }) }
+        let showsAfterSuperseded = shows
+        let noticeAfterSuperseded = model.notice
+        let stillWaitingAfterSuperseded = model.waitingForSignIn
+
+        // Act 3: Finish launch 3 with .added -> terminates handle3 (never handle1) and reopens popover once.
+        source.setIsolatedStamp("stamp-3", in: dir3)
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(
+            snapshot: connected(["org-a", "org-b"]),
+            result: .added(count: 1, overLimit: 0, unchecked: 0)
+        ))
+        await settle { !model.waitingForSignIn }
+
+        // Assert
+        XCTAssertTrue(stillWaitingAfterSuperseded)
+        XCTAssertEqual(showsAfterSuperseded, 0)
+        XCTAssertEqual(noticeAfterSuperseded, "")
+        XCTAssertEqual(shows, 1)
+        XCTAssertEqual(terminated.count, 1)
+        XCTAssertEqual(terminated.first?.0, handle3)
+        XCTAssertEqual(terminated.first?.1, dir3)
+        let dir2Cleanup = cleanups.first(where: { $0.0 == dir2 })
+        XCTAssertEqual(dir2Cleanup?.1, handle1, "Superseded .opened cleanup must retain its process handle.")
+        XCTAssertEqual(dir2Cleanup?.2, true)
+        XCTAssertEqual(model.notice, "Added 1 account.")
+        _ = handle2
+    }
+
+    // Value: protects=cancelling isolated sign-in while openIsolatedInChrome is still in flight never terminates
+    //   Chrome, never overwrites notice or reopens popover, and delays directory cleanup so booting Chrome can claim
+    //   SingletonLock cleanly; fails_when=late launch completion clobbers state or deletes dir while Chrome starts;
+    //   why_new=Codex Outside Voice Finding 5 (#85); seam=ControlledSource; no_claim=real NSWorkspace scheduling
+    func testCancelDuringIsolatedChromeLaunchSuppressesTerminateNoticeAndDelaysCleanup() async {
+        // Arrange
+        let dir = URL(fileURLWithPath: "/tmp/isolated-cancel-midlaunch", isDirectory: true)
+        let handle = IsolatedChromeProcess(processIdentifier: 7171, startTimeSeconds: 1_797_500_030, startTimeMicroseconds: 9)
+        var releaseLaunch: CheckedContinuation<IsolatedChromeOpening, Never>?
+        var launchStarted = false
+        var terminated = 0
+        var shows = 0
+        var cleanups: [(URL, IsolatedChromeProcess?, Bool)] = []
+        let source = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let model = ProviderModel(
+            source: source, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { dir },
+            openIsolatedInChrome: { _, _, _ in
+                launchStarted = true
+                return await withCheckedContinuation { continuation in
+                    releaseLaunch = continuation
+                }
+            },
+            terminateIsolatedChrome: { _, _ in terminated += 1 },
+            cleanupIsolatedDirectory: { cleanups.append(($0, $1, $2)) },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        model.onShowRequested = { shows += 1 }
+        await model.restore().value
+
+        // Act: start isolated launch, cancel while openIsolatedInChrome is still suspended, then let launch return.
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await press.value
+        await settle { launchStarted }
+
+        model.cancelWaiting()
+        releaseLaunch?.resume(returning: .opened(handle))
+        await settle { !cleanups.isEmpty }
+
+        // Assert
+        XCTAssertFalse(model.waitingForSignIn)
+        XCTAssertEqual(model.notice, "")
+        XCTAssertEqual(shows, 0)
+        XCTAssertEqual(terminated, 0)
+        XCTAssertEqual(cleanups.map(\.0), [dir])
+        XCTAssertEqual(cleanups.map(\.1), [handle], "Mid-launch cancel must forward the launched handle so cleanup waits for exit.")
+        XCTAssertEqual(cleanups.map(\.2), [true], "Cancelled mid-launch dir must use grace delay so booting Chrome is not raced.")
     }
 
     // Value: protects=when CodeRabbit CLI is missing, Connect CodeRabbit CLI offers Install CodeRabbit CLI and opens

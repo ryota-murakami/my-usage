@@ -55,6 +55,8 @@ struct ChromeCookie: Equatable, Sendable, CustomStringConvertible, CustomDebugSt
     let value: String?
     /// When Chrome drops the cookie; `nil` for a cookie without an expiry.
     let expires: Date?
+    /// Whether the encrypted value carried an unsupported Chrome version prefix (such as `v11`) instead of `v10`.
+    var unsupportedEncryption: Bool = false
 
     var description: String { "ChromeCookie(<redacted>)" }
     var debugDescription: String { description }
@@ -95,6 +97,8 @@ struct ChromeCookieReader: Sendable {
     static let loadFailedCode = "chrome:load_failed"
     /// The log name of a read that found the sign-in's cookies in Chrome and could decrypt none of them.
     static let decryptCode = "chrome:decrypt"
+    /// The log name of a read whose matching sign-in cookies used an unsupported Chrome encryption prefix (e.g. `v11`).
+    static let unsupportedEncryptionCode = "chrome:unsupported_encryption"
     /// Name prefix of the folder a read copies a database into.
     static let copyPrefix = "myusage-chrome-cookies-"
     /// Name prefix of the folder SweetCookieKit copied into. Earlier versions of MyUsage left such folders behind
@@ -547,11 +551,18 @@ struct ChromeCookieReader: Sendable {
             let plain = text(statement, 4)
             let encrypted = blob(statement, 5)
             let value: String?
+            var unsupportedEncryption = false
             if let plain, !plain.isEmpty {
                 value = plain
             } else if let encrypted, !encrypted.isEmpty {
-                // Only a row of the hosts asked for that needs decrypting reads the key.
-                value = try key().flatMap { decrypt(encrypted, key: $0, hostKey: hostKey, databaseVersion: version) }
+                if isUnsupportedEncryptionPrefix(encrypted) {
+                    // Non-`v10` Chrome OS-crypt prefixes (e.g. `v11`) cannot decrypt with `Chrome Safe Storage`.
+                    value = nil
+                    unsupportedEncryption = true
+                } else {
+                    // Only a row of the hosts asked for that needs decrypting reads the key.
+                    value = try key().flatMap { decrypt(encrypted, key: $0, hostKey: hostKey, databaseVersion: version) }
+                }
             } else {
                 // A cookie without a value is no sign-in.
                 continue
@@ -563,7 +574,8 @@ struct ChromeCookieReader: Sendable {
             cookies.append(ChromeCookie(domain: normalizedDomain(hostKey),
                                         scope: stored.hasPrefix(".") ? .domain : .hostOnly,
                                         name: text(statement, 1) ?? "", path: text(statement, 2) ?? "",
-                                        value: value, expires: expires))
+                                        value: value, expires: expires,
+                                        unsupportedEncryption: unsupportedEncryption))
         }
         return cookies
     }
@@ -612,6 +624,21 @@ struct ChromeCookieReader: Sendable {
         let seconds = Double(chromeTime) / 1_000_000 - 11_644_473_600
         guard seconds > 0 else { return nil }
         return Date(timeIntervalSince1970: seconds)
+    }
+
+    /// Whether an `encrypted_value` blob carries a versioned Chrome OS-crypt prefix other than `v10` (such as `v11`).
+    ///
+    /// Chrome 158/159+ writes `v11` cookies in non-default `--user-data-dir` folders when
+    /// `KeychainKeyProviderUserDataDirProtection` is enabled. Recognizing `"v"` followed by two ASCII digits other than
+    /// `"v10"` lets callers report `chrome:unsupported_encryption` instead of a misleading Safe Storage reset error.
+    static func isUnsupportedEncryptionPrefix(_ encrypted: Data) -> Bool {
+        guard encrypted.count > 3 else { return false }
+        let b0 = encrypted[encrypted.startIndex]
+        let b1 = encrypted[encrypted.index(encrypted.startIndex, offsetBy: 1)]
+        let b2 = encrypted[encrypted.index(encrypted.startIndex, offsetBy: 2)]
+        // Match ASCII `v` + two digits (`0`...`9`), excluding `v10`.
+        guard b0 == 0x76, (0x30...0x39).contains(b1), (0x30...0x39).contains(b2) else { return false }
+        return !(b1 == 0x31 && b2 == 0x30)
     }
 
     /// Decrypts one `encrypted_value` as Chrome writes it on macOS.

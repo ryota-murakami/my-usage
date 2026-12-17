@@ -630,6 +630,212 @@ final class ChromeCookieReaderTests: XCTestCase {
         XCTAssertNotNil(isolatedStamp)
     }
 
+    // Value: protects=IsolatedChromeSignIn.launchArguments routes disk cache inside userDataDirectory/Cache and opts
+    //   into --disable-features=KeychainKeyProviderUserDataDirProtection strictly when requested; fails_when=cache
+    //   leaks to ~/Library/Caches, Claude Console lacks the v10 flag, or OpenAI weakens cookie protection;
+    //   why_new=Chrome 159 v11 isolated sign-in fix (#85); seam=none; no_claim=live Chrome flag parsing
+    func testIsolatedChromeLaunchArgumentsContainDiskCacheAndOptInLegacyCookieProtectionFlag() {
+        // Arrange
+        let url = URL(string: "https://platform.claude.com/settings/billing")!
+        let dir = URL(fileURLWithPath: "/tmp/myusage-isolated-args-test", isDirectory: true)
+
+        // Act
+        let cookieArgs = IsolatedChromeSignIn.launchArguments(
+            url: url, userDataDirectory: dir, disableUserDataDirCookieProtection: true
+        )
+        let localStorageArgs = IsolatedChromeSignIn.launchArguments(
+            url: url, userDataDirectory: dir, disableUserDataDirCookieProtection: false
+        )
+
+        // Assert
+        XCTAssertEqual(cookieArgs, [
+            "--user-data-dir=/tmp/myusage-isolated-args-test",
+            "--disk-cache-dir=/tmp/myusage-isolated-args-test/Cache",
+            "--disable-features=KeychainKeyProviderUserDataDirProtection",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "https://platform.claude.com/settings/billing"
+        ])
+        XCTAssertEqual(localStorageArgs, [
+            "--user-data-dir=/tmp/myusage-isolated-args-test",
+            "--disk-cache-dir=/tmp/myusage-isolated-args-test/Cache",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "https://platform.claude.com/settings/billing"
+        ])
+    }
+
+    // Value: protects=IsolatedChromeSignIn.terminateIfOwning fails closed for nil, invalid PID, current PID,
+    //   mismatched SingletonLock, wrong kernel start time (stale lock / PID reuse), and non-Chrome bundle ID;
+    //   fails_when=any missing invariant lets auto-close terminate an unrelated process or main Chrome;
+    //   why_new=verified auto-close safety (#85); seam=none; no_claim=NSRunningApplication.terminate on live Chrome
+    func testIsolatedChromeTerminateIfOwningFailsClosedOnEverySafetyMismatch() throws {
+        // Arrange: spawn a harmless non-Chrome helper process (`/bin/sleep 30`) so we have a real live non-self PID
+        // and real kernel `p_starttime` without ever touching Chrome.
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("MyUsageTerminateSafety-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        helper.arguments = ["30"]
+        try helper.run()
+        addTeardownBlock {
+            if helper.isRunning { helper.terminate(); helper.waitUntilExit() }
+        }
+        let helperPID = helper.processIdentifier
+        let helperStart = try XCTUnwrap(IsolatedChromeSignIn.processStartTime(for: helperPID))
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let selfStart = try XCTUnwrap(IsolatedChromeSignIn.processStartTime(for: selfPID))
+
+        // Lock pointing to selfPID first.
+        let lockPath = dir.appendingPathComponent("SingletonLock").path
+        try fm.createSymbolicLink(atPath: lockPath, withDestinationPath: "fake-host-\(selfPID)")
+
+        // Act & Assert 1: nil, invalid PID, and current process PID are rejected.
+        XCTAssertFalse(IsolatedChromeSignIn.terminateIfOwning(nil, userDataDirectory: dir))
+        XCTAssertFalse(IsolatedChromeSignIn.terminateIfOwning(
+            IsolatedChromeProcess(processIdentifier: 0, startTimeSeconds: 0, startTimeMicroseconds: 0),
+            userDataDirectory: dir
+        ))
+        XCTAssertFalse(IsolatedChromeSignIn.terminateIfOwning(
+            IsolatedChromeProcess(processIdentifier: selfPID, startTimeSeconds: selfStart.seconds,
+                                  startTimeMicroseconds: selfStart.microseconds),
+            userDataDirectory: dir
+        ))
+        // Mismatched SingletonLock (lock holds selfPID, handle names helperPID) is rejected.
+        XCTAssertFalse(IsolatedChromeSignIn.terminateIfOwning(
+            IsolatedChromeProcess(processIdentifier: helperPID, startTimeSeconds: helperStart.seconds,
+                                  startTimeMicroseconds: helperStart.microseconds),
+            userDataDirectory: dir
+        ))
+
+        // Point SingletonLock to helperPID: wrong kernel start time (simulating stale lock + PID reuse) is rejected,
+        // and exact start time on non-Chrome `/bin/sleep` is rejected by bundleIdentifier check.
+        try fm.removeItem(atPath: lockPath)
+        try fm.createSymbolicLink(atPath: lockPath, withDestinationPath: "fake-host-\(helperPID)")
+        XCTAssertEqual(IsolatedChromeSignIn.singletonLockPID(in: dir), helperPID)
+        XCTAssertFalse(IsolatedChromeSignIn.terminateIfOwning(
+            IsolatedChromeProcess(processIdentifier: helperPID, startTimeSeconds: helperStart.seconds - 1,
+                                  startTimeMicroseconds: helperStart.microseconds),
+            userDataDirectory: dir
+        ))
+        XCTAssertFalse(IsolatedChromeSignIn.terminateIfOwning(
+            IsolatedChromeProcess(processIdentifier: helperPID, startTimeSeconds: helperStart.seconds,
+                                  startTimeMicroseconds: helperStart.microseconds == 0 ? 1 : helperStart.microseconds - 1),
+            userDataDirectory: dir
+        ))
+        XCTAssertFalse(IsolatedChromeSignIn.terminateIfOwning(
+            IsolatedChromeProcess(processIdentifier: helperPID, startTimeSeconds: helperStart.seconds,
+                                  startTimeMicroseconds: helperStart.microseconds),
+            userDataDirectory: dir
+        ))
+        // Missing SingletonLock is rejected even with valid PID and start time.
+        try fm.removeItem(atPath: lockPath)
+        XCTAssertNil(IsolatedChromeSignIn.singletonLockPID(in: dir))
+        XCTAssertFalse(IsolatedChromeSignIn.terminateIfOwning(
+            IsolatedChromeProcess(processIdentifier: helperPID, startTimeSeconds: helperStart.seconds,
+                                  startTimeMicroseconds: helperStart.microseconds),
+            userDataDirectory: dir
+        ))
+        XCTAssertTrue(helper.isRunning, "Safety rejections must never signal the non-Chrome helper process.")
+    }
+
+    // Value: protects=pruneStaleDirectories cleans unlocked stale UUID folders in legacy cacheRoot while keeping
+    //   cache folders whose matching user-data dir is active or locked or whose age is below maxAge;
+    //   fails_when=legacy ~/Library/Caches/io.laststance.MyUsage/ChromeSignIn folders leak forever or active cache is deleted;
+    //   why_new=legacy cache cleanup (#85); seam=temp directories; no_claim=real ~/Library/Caches permissions
+    func testPruneStaleDirectoriesRemovesUnlockedStaleLegacyCacheFoldersOnly() throws {
+        // Arrange
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("MyUsageLegacyCache-" + UUID().uuidString, isDirectory: true)
+        let dataRoot = base.appendingPathComponent("Data", isDirectory: true)
+        let cacheRoot = base.appendingPathComponent("Caches", isDirectory: true)
+        try fm.createDirectory(at: dataRoot, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+
+        let lockedUUID = UUID().uuidString
+        let activeUUID = UUID().uuidString
+        let staleOrphanUUID = UUID().uuidString
+        let youngOrphanUUID = UUID().uuidString
+        let twoHoursAgo = now.addingTimeInterval(-7_200)
+
+        let lockedData = dataRoot.appendingPathComponent(lockedUUID, isDirectory: true)
+        let activeData = dataRoot.appendingPathComponent(activeUUID, isDirectory: true)
+        try fm.createDirectory(at: lockedData, withIntermediateDirectories: true)
+        try fm.createDirectory(at: activeData, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            atPath: lockedData.appendingPathComponent("SingletonLock").path,
+            withDestinationPath: "fake-host-\(getpid())"
+        )
+        try fm.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: lockedData.path)
+        try fm.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: activeData.path)
+
+        for (uuid, date) in [(lockedUUID, twoHoursAgo), (activeUUID, twoHoursAgo),
+                             (staleOrphanUUID, twoHoursAgo), (youngOrphanUUID, now)] {
+            let cacheDir = cacheRoot.appendingPathComponent(uuid, isDirectory: true)
+            try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            try fm.setAttributes([.modificationDate: date], ofItemAtPath: cacheDir.path)
+        }
+
+        // Act
+        IsolatedChromeSignIn.pruneStaleDirectories(
+            in: dataRoot, cacheRoot: cacheRoot, keeping: activeData, maxAge: 3_600, now: now
+        )
+        let remainingCache = Set(IsolatedChromeSignIn.existingDirectories(in: cacheRoot).map(\.lastPathComponent))
+
+        // Assert: only stale unlocked orphan cache folder was removed.
+        XCTAssertEqual(remainingCache, [lockedUUID, activeUUID, youngOrphanUUID])
+    }
+
+    // Value: protects=ChromeCookieReader and CodeRabbitSession distinguish Chrome v11 cookies as
+    //   chrome:unsupported_encryption while keeping wrong-key v10 and mixed v10+v11 as chrome:decrypt;
+    //   fails_when=v11 cookies collapse into chrome:decrypt or hide valid v10 sessions in another profile;
+    //   why_new=Chrome 158/159 v11 prefix detection (#85); seam=FakeChrome; no_claim=real Chrome OS-crypt key derivation
+    func testUnsupportedV11CookiesThrowUnsupportedEncryptionWhileMixedOrWrongKeyV10ThrowsDecrypt() async throws {
+        // Arrange 1: Pure v11 prefix checks + CodeRabbit single-profile v11.
+        XCTAssertTrue(ChromeCookieReader.isUnsupportedEncryptionPrefix(Data("v11xxxx".utf8)))
+        XCTAssertTrue(ChromeCookieReader.isUnsupportedEncryptionPrefix(Data("v20xxxx".utf8)))
+        XCTAssertFalse(ChromeCookieReader.isUnsupportedEncryptionPrefix(Data("v10xxxx".utf8)))
+        XCTAssertFalse(ChromeCookieReader.isUnsupportedEncryptionPrefix(Data("v11".utf8)))
+        XCTAssertFalse(ChromeCookieReader.isUnsupportedEncryptionPrefix(Data("rawxxxx".utf8)))
+
+        let v11Chrome = try makeFakeChrome(password: password)
+        try v11Chrome.setCookie(profile: "Default", hostKey: "app.coderabbit.ai", name: "cr-session",
+                                value: "fake-v11-session", expires: inThreeDays, encryptedWith: password,
+                                encryptionPrefix: "v11")
+        // Arrange 2: Mixed v11 + wrong-key v10 -> must fall back to chrome:decrypt (not unsupported_encryption).
+        let mixedChrome = try makeFakeChrome(password: password)
+        try mixedChrome.setCookie(profile: "Default", hostKey: "app.coderabbit.ai", name: "cr-session",
+                                  value: "fake-v11-session", expires: inThreeDays, encryptedWith: password,
+                                  encryptionPrefix: "v11")
+        try mixedChrome.setCookie(profile: "Profile 1", hostKey: "app.coderabbit.ai", name: "cr-session",
+                                  value: "fake-v10-wrong-key", expires: inThreeDays, encryptedWith: "fake-other-password",
+                                  encryptionPrefix: "v10")
+        // Arrange 3: Valid v10 beside v11 -> returns valid v10 session without failing.
+        let validBesideV11Chrome = try makeFakeChrome(password: password)
+        try validBesideV11Chrome.setCookie(profile: "Default", hostKey: "app.coderabbit.ai", name: "cr-session",
+                                           value: "fake-v11-session", expires: inThreeDays, encryptedWith: password,
+                                           encryptionPrefix: "v11")
+        try validBesideV11Chrome.setCookie(profile: "Profile 1", hostKey: "app.coderabbit.ai", name: "cr-session",
+                                           value: "fake-v10-valid", expires: inThreeDays, encryptedWith: password,
+                                           encryptionPrefix: "v10")
+
+        // Act
+        var v11Error: Error?
+        do { _ = try await codeRabbitStore(v11Chrome).sessions(interactive: false, now: now) } catch { v11Error = error }
+        var mixedError: Error?
+        do { _ = try await codeRabbitStore(mixedChrome).sessions(interactive: false, now: now) } catch { mixedError = error }
+        let validSessions = try await codeRabbitStore(validBesideV11Chrome).sessions(interactive: false, now: now)
+
+        // Assert
+        XCTAssertEqual(v11Error as? ChromeStoreError, .unreadable(code: "chrome:unsupported_encryption"))
+        XCTAssertEqual(mixedError as? ChromeStoreError, .unreadable(code: "chrome:decrypt"))
+        XCTAssertEqual(validSessions, [SessionCredential(value: "fake-v10-valid", expires: inThreeDays)])
+    }
+
     // MARK: Helpers
 
     /// The copies of a database the reader had made at the moments it was looked at.

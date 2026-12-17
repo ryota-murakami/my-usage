@@ -580,4 +580,167 @@ final class SiteAccessTests: XCTestCase {
         XCTAssertEqual(scan.sessions.map { $0.header(now: now) }, ["sessionKey=fake-claude-session"])
         XCTAssertTrue(scan.hadPartialFailure)
     }
+
+    // Value: protects=ChromeSiteCookieStore reports chrome:unsupported_encryption only when no valid session exists
+    //   and every matching undecrypted cookie uses a non-v10 prefix, falls back to chrome:decrypt on mixed v10+v11,
+    //   and returns valid v10 sessions beside v11 with hadPartialFailure=true;
+    //   fails_when=v11 collapses into chrome:decrypt or masks a valid v10 profile;
+    //   why_new=Chrome 159 v11 detection (#85); seam=FakeChrome; no_claim=real Chrome OS-crypt
+    func testChromeSiteCookieStoreDistinguishesV11UnsupportedEncryptionFromMixedV10DecryptAndPartialFailure() async throws {
+        // Arrange 1: Only v11 sessionKey -> chrome:unsupported_encryption.
+        let v11Only = try makeFakeChrome(password: password)
+        try v11Only.setCookie(profile: "Default", hostKey: "platform.claude.com", name: "sessionKey",
+                              value: "fake-v11", expires: now.addingTimeInterval(3_600),
+                              encryptedWith: password, encryptionPrefix: "v11")
+
+        // Arrange 2: v11 + wrong-key v10 -> chrome:decrypt.
+        let mixed = try makeFakeChrome(password: password)
+        try mixed.setCookie(profile: "Default", hostKey: "platform.claude.com", name: "sessionKey",
+                            value: "fake-v11", expires: now.addingTimeInterval(3_600),
+                            encryptedWith: password, encryptionPrefix: "v11")
+        try mixed.setCookie(profile: "Profile 1", hostKey: "platform.claude.com", name: "sessionKey",
+                            value: "fake-v10-old", expires: now.addingTimeInterval(3_600),
+                            encryptedWith: "fake-old-password", encryptionPrefix: "v10")
+
+        // Arrange 3: v11 beside a valid v10 profile -> returns valid v10 session + hadPartialFailure=true.
+        let partialValid = try makeFakeChrome(password: password)
+        try partialValid.setCookie(profile: "Default", hostKey: "platform.claude.com", name: "sessionKey",
+                                   value: "fake-v11", expires: now.addingTimeInterval(3_600),
+                                   encryptedWith: password, encryptionPrefix: "v11")
+        try partialValid.setCookie(profile: "Profile 1", hostKey: "platform.claude.com", name: "sessionKey",
+                                   value: "fake-v10-good", expires: now.addingTimeInterval(3_600),
+                                   encryptedWith: password, encryptionPrefix: "v10")
+
+        // Act
+        var v11Error: Error?
+        do {
+            _ = try await store(v11Only).sessions(host: "platform.claude.com", required: "sessionKey",
+                                                  only: ["sessionKey"], interactive: false, now: now)
+        } catch { v11Error = error }
+
+        var mixedError: Error?
+        do {
+            _ = try await store(mixed).sessions(host: "platform.claude.com", required: "sessionKey",
+                                                only: ["sessionKey"], interactive: false, now: now)
+        } catch { mixedError = error }
+
+        let partialScan = try await store(partialValid).sessionsWithStatus(
+            host: "platform.claude.com", required: "sessionKey", only: ["sessionKey"],
+            interactive: false, now: now
+        )
+
+        // Assert
+        XCTAssertEqual(v11Error as? ChromeStoreError, .unreadable(code: "chrome:unsupported_encryption"))
+        XCTAssertEqual(mixedError as? ChromeStoreError, .unreadable(code: "chrome:decrypt"))
+        XCTAssertEqual(partialScan.sessions.map { $0.header(now: now) }, ["sessionKey=fake-v10-good"])
+        XCTAssertTrue(partialScan.hadPartialFailure)
+    }
+
+    // Value: protects=IsolatedChromeSignIn.removeDirectoryWhenUnlocked removes unlocked dirs immediately on zero delay,
+    //   waits for a live SingletonLock to release before background removal, malformed SingletonLock fails closed,
+    //   processStartTime rejects non-positive PIDs, and OpenAIAccounts keeps default Chrome cookie protection;
+    //   fails_when=cleanup deletes a live locked dir, leaks after lock clears, or OpenAI opts into legacy v10 flag;
+    //   why_new=Step 7 coverage gap (#85); seam=none; no_claim=real Chrome SingletonLock creation timing
+    func testIsolatedChromeRemoveDirectoryWhenUnlockedAndMalformedLockHandling() async throws {
+        // Arrange
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("myusage-cleanup-\(UUID().uuidString)", isDirectory: true)
+        let immediateDir = root.appendingPathComponent("immediate", isDirectory: true)
+        let delayedDir = root.appendingPathComponent("delayed", isDirectory: true)
+        let malformedDir = root.appendingPathComponent("malformed", isDirectory: true)
+        try fm.createDirectory(at: immediateDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: delayedDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: malformedDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let liveLock = delayedDir.appendingPathComponent("SingletonLock")
+        try fm.createSymbolicLink(atPath: liveLock.path, withDestinationPath: "localhost-\(getpid())")
+        let malformedLock = malformedDir.appendingPathComponent("SingletonLock")
+        try fm.createSymbolicLink(atPath: malformedLock.path, withDestinationPath: "no-pid-here")
+
+        let openAI = OpenAIAccounts(
+            defaults: isolatedDefaults(),
+            secrets: CountingSecretStore(),
+            localStorage: EmptyOpenAILocalStorageStore(),
+            transport: ScriptedSiteTransport { _ in HTTPReply(status: 200, body: Data()) },
+            userAgent: "MyUsage/9.9.9"
+        )
+
+        // Act 1: Immediate deletion removes unlocked dir synchronously; malformed lock fails closed.
+        IsolatedChromeSignIn.removeDirectoryWhenUnlocked(immediateDir, initialDelay: .zero)
+        let malformedLocked = IsolatedChromeSignIn.isLocked(malformedDir)
+        let malformedPID = IsolatedChromeSignIn.singletonLockPID(in: malformedDir)
+        let zeroStartTime = IsolatedChromeSignIn.processStartTime(for: 0)
+
+        // Act 2: Start delayed removal while live lock is held, confirm dir survives past initialDelay + pollInterval,
+        // then release lock and poll until background removal deletes it. Also verify a live owningProcess prevents
+        // deletion even without SingletonLock.
+        let processProtectedDir = root.appendingPathComponent("process-protected", isDirectory: true)
+        let recycledPIDDir = root.appendingPathComponent("recycled-pid", isDirectory: true)
+        let quitProtectedDir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let unownedStaleDir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: processProtectedDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: recycledPIDDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: quitProtectedDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: unownedStaleDir, withIntermediateDirectories: true)
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let selfStart = try XCTUnwrap(IsolatedChromeSignIn.processStartTime(for: selfPID))
+        let selfHandle = IsolatedChromeProcess(
+            processIdentifier: selfPID,
+            startTimeSeconds: selfStart.seconds,
+            startTimeMicroseconds: selfStart.microseconds
+        )
+        let mismatchedStartHandle = IsolatedChromeProcess(
+            processIdentifier: selfPID,
+            startTimeSeconds: selfStart.seconds - 1,
+            startTimeMicroseconds: selfStart.microseconds
+        )
+        let zeroPIDHandle = IsolatedChromeProcess(
+            processIdentifier: 0,
+            startTimeSeconds: selfStart.seconds,
+            startTimeMicroseconds: selfStart.microseconds
+        )
+        IsolatedChromeSignIn.removeDirectoryIfUnlocked(processProtectedDir, owningProcess: selfHandle)
+        let survivedLiveProcess = fm.fileExists(atPath: processProtectedDir.path)
+        IsolatedChromeSignIn.removeDirectoryIfUnlocked(recycledPIDDir, owningProcess: mismatchedStartHandle)
+        let deletedWithRecycledPID = !fm.fileExists(atPath: recycledPIDDir.path)
+
+        IsolatedChromeSignIn.registerOwner(selfHandle, for: quitProtectedDir)
+        defer { IsolatedChromeSignIn.unregisterOwner(for: quitProtectedDir) }
+        IsolatedChromeSignIn.pruneStaleDirectories(in: root, maxAge: 0)
+        let survivedQuitPruneWithLiveOwner = fm.fileExists(atPath: quitProtectedDir.path)
+        let prunedUnownedSiblingInSameRun = !fm.fileExists(atPath: unownedStaleDir.path)
+
+        IsolatedChromeSignIn.removeDirectoryWhenUnlocked(
+            delayedDir,
+            initialDelay: .milliseconds(20),
+            pollInterval: .milliseconds(20),
+            maxAttempts: 100
+        )
+        // gstack-timing-ok: verifies live SingletonLock prevents premature deletion across initialDelay + pollInterval.
+        try? await Task.sleep(for: .milliseconds(60))
+        let survivedWhileLocked = fm.fileExists(atPath: delayedDir.path)
+        let lockedBeforeRelease = IsolatedChromeSignIn.isLocked(delayedDir)
+        try fm.removeItem(at: liveLock)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while fm.fileExists(atPath: delayedDir.path), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+
+        // Assert
+        XCTAssertFalse(fm.fileExists(atPath: immediateDir.path))
+        XCTAssertTrue(malformedLocked)
+        XCTAssertNil(malformedPID)
+        XCTAssertNil(zeroStartTime)
+        XCTAssertFalse(IsolatedChromeSignIn.isProcessAlive(zeroPIDHandle))
+        XCTAssertFalse(IsolatedChromeSignIn.isProcessAlive(mismatchedStartHandle))
+        XCTAssertTrue(survivedLiveProcess, "Cleanup must not delete a directory while its owning Chrome process is still alive.")
+        XCTAssertTrue(deletedWithRecycledPID, "Mismatched startTime (recycled PID) must allow cleanup to delete unlocked dir.")
+        XCTAssertTrue(survivedQuitPruneWithLiveOwner, "App-quit pruneStaleDirectories(maxAge: 0) must not delete a booting profile owned by a live process.")
+        XCTAssertTrue(prunedUnownedSiblingInSameRun, "App-quit pruneStaleDirectories(maxAge: 0) must remove an unowned stale sibling in the same run.")
+        XCTAssertTrue(survivedWhileLocked, "Cleanup must not delete a directory while SingletonLock is held.")
+        XCTAssertTrue(lockedBeforeRelease)
+        XCTAssertFalse(fm.fileExists(atPath: delayedDir.path))
+        XCTAssertFalse(openAI.needsLegacyCookieEncryptionForIsolatedSignIn)
+    }
 }

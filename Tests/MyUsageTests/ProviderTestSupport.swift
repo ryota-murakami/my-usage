@@ -106,6 +106,9 @@ final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
     func holdIsolated(_ sessions: [SiteCookieSession], in directory: URL) {
         lock.withLock { isolatedAnswers[directory.standardizedFileURL] = .success(sessions) }
     }
+    func failIsolated(_ error: ChromeStoreError, in directory: URL) {
+        lock.withLock { isolatedAnswers[directory.standardizedFileURL] = .failure(error) }
+    }
     func setIsolatedStamp(_ stamp: String?, in directory: URL) {
         lock.withLock { isolatedStamps[directory.standardizedFileURL] = stamp }
     }
@@ -150,6 +153,8 @@ final class CountingSecretStore: SecretStore, @unchecked Sendable {
     private let lock = NSLock()
     private var items: [String: Data] = [:]
     private var counted = 0
+    private var saves = 0
+    private var silentUpdates = 0
     private var saveError: VaultError?
     private var silentUpdateError: VaultError?
     private var loadError: VaultError?
@@ -157,6 +162,8 @@ final class CountingSecretStore: SecretStore, @unchecked Sendable {
 
     /// The number of loads, saves and deletes so far.
     var callCount: Int { lock.withLock { counted } }
+    var saveCount: Int { lock.withLock { saves } }
+    var silentUpdateCount: Int { lock.withLock { silentUpdates } }
 
     /// The names of the items stored now.
     var accounts: [String] { lock.withLock { items.keys.sorted() } }
@@ -182,6 +189,7 @@ final class CountingSecretStore: SecretStore, @unchecked Sendable {
     func save(_ data: Data, account: String, label: String) throws {
         try lock.withLock {
             counted += 1
+            saves += 1
             if let saveError { throw saveError }
             items[account] = data
         }
@@ -190,6 +198,7 @@ final class CountingSecretStore: SecretStore, @unchecked Sendable {
     func updateSilently(_ data: Data, account: String, label: String) throws {
         try lock.withLock {
             counted += 1
+            silentUpdates += 1
             if let silentUpdateError { throw silentUpdateError }
             if let saveError { throw saveError }
             guard items[account] != nil else { throw VaultError.failed(code: "keychain:missing") }
@@ -239,15 +248,19 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
     private var isolatedStamps: [URL: String] = [:]
     private let interactiveSignIn: Bool
     private let tokenSignIn: Bool
+    private let legacyCookieEncryption: Bool
 
     init(_ stored: ProviderSnapshot = ProviderSnapshot(), supportsInteractiveCodeSignIn: Bool = false,
-         supportsTokenSignIn: Bool = false) {
+         supportsTokenSignIn: Bool = false,
+         needsLegacyCookieEncryptionForIsolatedSignIn: Bool = false) {
         self.stored = stored
         self.interactiveSignIn = supportsInteractiveCodeSignIn
         self.tokenSignIn = supportsTokenSignIn
+        self.legacyCookieEncryption = needsLegacyCookieEncryptionForIsolatedSignIn
     }
 
     nonisolated var supportsInteractiveCodeSignIn: Bool { interactiveSignIn }
+    nonisolated var needsLegacyCookieEncryptionForIsolatedSignIn: Bool { legacyCookieEncryption }
     nonisolated var supportsTokenSignIn: Bool { tokenSignIn }
 
     /// Every call so far, in order: `refresh:<trigger>`, `connect`, `connectInteractive`, `connectToken`, `remove:<id>`, `snapshot`.
