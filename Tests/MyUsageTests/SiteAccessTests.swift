@@ -580,4 +580,59 @@ final class SiteAccessTests: XCTestCase {
         XCTAssertEqual(scan.sessions.map { $0.header(now: now) }, ["sessionKey=fake-claude-session"])
         XCTAssertTrue(scan.hadPartialFailure)
     }
+
+    // Value: protects=ChromeSiteCookieStore reports chrome:unsupported_encryption only when no valid session exists
+    //   and every matching undecrypted cookie uses a non-v10 prefix, falls back to chrome:decrypt on mixed v10+v11,
+    //   and returns valid v10 sessions beside v11 with hadPartialFailure=true;
+    //   fails_when=v11 collapses into chrome:decrypt or masks a valid v10 profile;
+    //   why_new=Chrome 159 v11 detection (#85); seam=FakeChrome; no_claim=real Chrome OS-crypt
+    func testChromeSiteCookieStoreDistinguishesV11UnsupportedEncryptionFromMixedV10DecryptAndPartialFailure() async throws {
+        // Arrange 1: Only v11 sessionKey -> chrome:unsupported_encryption.
+        let v11Only = try makeFakeChrome(password: password)
+        try v11Only.setCookie(profile: "Default", hostKey: "platform.claude.com", name: "sessionKey",
+                              value: "fake-v11", expires: now.addingTimeInterval(3_600),
+                              encryptedWith: password, encryptionPrefix: "v11")
+
+        // Arrange 2: v11 + wrong-key v10 -> chrome:decrypt.
+        let mixed = try makeFakeChrome(password: password)
+        try mixed.setCookie(profile: "Default", hostKey: "platform.claude.com", name: "sessionKey",
+                            value: "fake-v11", expires: now.addingTimeInterval(3_600),
+                            encryptedWith: password, encryptionPrefix: "v11")
+        try mixed.setCookie(profile: "Profile 1", hostKey: "platform.claude.com", name: "sessionKey",
+                            value: "fake-v10-old", expires: now.addingTimeInterval(3_600),
+                            encryptedWith: "fake-old-password", encryptionPrefix: "v10")
+
+        // Arrange 3: v11 beside a valid v10 profile -> returns valid v10 session + hadPartialFailure=true.
+        let partialValid = try makeFakeChrome(password: password)
+        try partialValid.setCookie(profile: "Default", hostKey: "platform.claude.com", name: "sessionKey",
+                                   value: "fake-v11", expires: now.addingTimeInterval(3_600),
+                                   encryptedWith: password, encryptionPrefix: "v11")
+        try partialValid.setCookie(profile: "Profile 1", hostKey: "platform.claude.com", name: "sessionKey",
+                                   value: "fake-v10-good", expires: now.addingTimeInterval(3_600),
+                                   encryptedWith: password, encryptionPrefix: "v10")
+
+        // Act
+        var v11Error: Error?
+        do {
+            _ = try await store(v11Only).sessions(host: "platform.claude.com", required: "sessionKey",
+                                                  only: ["sessionKey"], interactive: false, now: now)
+        } catch { v11Error = error }
+
+        var mixedError: Error?
+        do {
+            _ = try await store(mixed).sessions(host: "platform.claude.com", required: "sessionKey",
+                                                only: ["sessionKey"], interactive: false, now: now)
+        } catch { mixedError = error }
+
+        let partialScan = try await store(partialValid).sessionsWithStatus(
+            host: "platform.claude.com", required: "sessionKey", only: ["sessionKey"],
+            interactive: false, now: now
+        )
+
+        // Assert
+        XCTAssertEqual(v11Error as? ChromeStoreError, .unreadable(code: "chrome:unsupported_encryption"))
+        XCTAssertEqual(mixedError as? ChromeStoreError, .unreadable(code: "chrome:decrypt"))
+        XCTAssertEqual(partialScan.sessions.map { $0.header(now: now) }, ["sessionKey=fake-v10-good"])
+        XCTAssertTrue(partialScan.hadPartialFailure)
+    }
 }

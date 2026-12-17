@@ -148,18 +148,73 @@ extension SiteCookieStore {
     func stamp(in directory: URL) -> String? { nil }
 }
 
+/// Exact kernel identity of a launched isolated Google Chrome instance.
+///
+/// Pairs `processIdentifier` with the kernel's `kinfo_proc.kp_proc.p_starttime` (`sysctl(KERN_PROC_PID)`) so
+/// ``IsolatedChromeSignIn/terminateIfOwning(_:userDataDirectory:)`` can defeat PID reuse even if a stale
+/// `SingletonLock` remained on disk.
+struct IsolatedChromeProcess: Equatable, Sendable {
+    let processIdentifier: pid_t
+    let startTimeSeconds: Int
+    let startTimeMicroseconds: Int32
+}
+
+/// Result of launching an isolated Google Chrome instance for multi-account sign-in.
+enum IsolatedChromeOpening: Equatable, Sendable {
+    /// Chrome launched; carries its kernel-verified handle when available (or `nil` to fail closed on auto-close).
+    case opened(IsolatedChromeProcess?)
+    case notInstalled
+    case failed
+}
+
 /// Manages ephemeral isolated Google Chrome `--user-data-dir` directories for multi-account Claude Console sign-in.
 ///
 /// Signing out on `platform.claude.com` inside a shared Chrome profile revokes that `sessionKey` on Anthropic's server
 /// (`403 account_session_invalid`). Launching a separate Chrome instance with `--user-data-dir` lets the owner sign in
 /// to an additional account (with full Google OAuth, Apple Sign-In, and Passkey support) without touching or logging
-/// out any existing Chrome session, while encrypting cookies with the same macOS `Chrome Safe Storage` Keychain entry.
+/// out any existing Chrome session. Cookie-backed sign-in opts into `--disable-features=KeychainKeyProviderUserDataDirProtection`
+/// so Chrome 158/159+ writes `v10` cookies decryptable via `Chrome Safe Storage`.
 enum IsolatedChromeSignIn {
     /// Root folder under Application Support holding ephemeral `<UUID>` Chrome user-data directories.
     static var defaultRoot: URL {
         URL.applicationSupportDirectory
             .appending(path: CodeRabbitSession.installedBundleIdentifier)
             .appending(path: "ChromeSignIn")
+    }
+
+    /// Legacy Caches mirror root created by Chrome runs that predated `--disk-cache-dir=<userDataDirectory>/Cache`.
+    static var defaultCacheRoot: URL {
+        URL.cachesDirectory
+            .appending(path: CodeRabbitSession.installedBundleIdentifier)
+            .appending(path: "ChromeSignIn")
+    }
+
+    /// Builds the command-line arguments passed to a dedicated Google Chrome instance for `userDataDirectory`.
+    ///
+    /// - Parameters:
+    ///   - url: The sign-in page to open.
+    ///   - userDataDirectory: Ephemeral `0700` `--user-data-dir` folder owned by this sign-in attempt.
+    ///   - disableUserDataDirCookieProtection: Pass `true` only for cookie-backed providers (Claude Console) so Chrome
+    ///     158/159+ encrypts isolated cookies as `v10` (`Chrome Safe Storage`) instead of `v11`; Local Storage providers
+    ///     (OpenAI) leave this `false`.
+    static func launchArguments(
+        url: URL,
+        userDataDirectory: URL,
+        disableUserDataDirCookieProtection: Bool = false
+    ) -> [String] {
+        var arguments = [
+            "--user-data-dir=\(userDataDirectory.path)",
+            "--disk-cache-dir=\(userDataDirectory.appendingPathComponent("Cache", isDirectory: true).path)"
+        ]
+        if disableUserDataDirCookieProtection {
+            arguments.append("--disable-features=KeychainKeyProviderUserDataDirProtection")
+        }
+        arguments += [
+            "--no-first-run",
+            "--no-default-browser-check",
+            url.absoluteString
+        ]
+        return arguments
     }
 
     /// Creates a fresh `0700` `<UUID>` directory inside `root` for one isolated sign-in window.
@@ -187,6 +242,30 @@ enum IsolatedChromeSignIn {
         }
     }
 
+    /// Extracts the positive PID recorded in Chromium's `SingletonLock` symlink (`<host>-<pid>`), or `nil` if absent or malformed.
+    static func singletonLockPID(in directory: URL) -> pid_t? {
+        let lockPath = directory.appendingPathComponent("SingletonLock").path
+        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: lockPath),
+              let dash = target.lastIndex(of: "-"),
+              let pid = pid_t(target[target.index(after: dash)...]),
+              pid > 0 else {
+            return nil
+        }
+        return pid
+    }
+
+    /// Reads the kernel process start timestamp (`kinfo_proc.kp_proc.p_starttime`) for `pid` via `sysctl(KERN_PROC_PID)`.
+    static func processStartTime(for pid: pid_t) -> (seconds: Int, microseconds: Int32)? {
+        guard pid > 0 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        let status = sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0)
+        guard status == 0, size == MemoryLayout<kinfo_proc>.size, info.kp_proc.p_pid == pid else { return nil }
+        let start = info.kp_proc.p_starttime
+        return (Int(start.tv_sec), start.tv_usec)
+    }
+
     /// Whether a live Chrome instance currently holds `SingletonLock` inside `directory`.
     ///
     /// On macOS, Chromium creates `SingletonLock` as a symlink whose target ends in `-<pid>` (which appears broken to
@@ -194,13 +273,34 @@ enum IsolatedChromeSignIn {
     static func isLocked(_ directory: URL) -> Bool {
         let lockPath = directory.appendingPathComponent("SingletonLock").path
         guard (try? FileManager.default.attributesOfItem(atPath: lockPath)) != nil else { return false }
-        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: lockPath),
-              let dash = target.lastIndex(of: "-"),
-              let pid = Int32(target[target.index(after: dash)...]),
-              pid > 0 else {
-            return true
-        }
+        guard let pid = singletonLockPID(in: directory) else { return true }
         return kill(pid, 0) == 0 || errno == EPERM
+    }
+
+    /// Gracefully terminates `process` ONLY when it is verified to be the exact Chrome instance owning `userDataDirectory`.
+    ///
+    /// Enforces four fail-closed checks so neither the user's main Google Chrome nor a recycled PID after a stale
+    /// `SingletonLock` can ever be closed: positive non-self PID, exact `SingletonLock` PID match, exact kernel
+    /// `p_starttime` match, and a live `com.google.Chrome` `NSRunningApplication`. Never calls `forceTerminate()`.
+    @discardableResult
+    static func terminateIfOwning(_ process: IsolatedChromeProcess?, userDataDirectory: URL) -> Bool {
+        guard let process,
+              process.processIdentifier > 0,
+              process.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            return false
+        }
+        guard singletonLockPID(in: userDataDirectory) == process.processIdentifier else { return false }
+        guard let liveStart = processStartTime(for: process.processIdentifier),
+              liveStart.seconds == process.startTimeSeconds,
+              liveStart.microseconds == process.startTimeMicroseconds else {
+            return false
+        }
+        guard let app = NSRunningApplication(processIdentifier: process.processIdentifier),
+              app.bundleIdentifier == "com.google.Chrome",
+              !app.isTerminated else {
+            return false
+        }
+        return app.terminate()
     }
 
     /// Deletes `directory` immediately if no live Chrome process holds `SingletonLock`.
@@ -209,13 +309,25 @@ enum IsolatedChromeSignIn {
         try? FileManager.default.removeItem(at: directory)
     }
 
-    /// Deletes `directory` immediately if unlocked, or polls in the background until Chrome closes and releases it.
+    /// Deletes `directory` once unlocked, optionally waiting `initialDelay` first so a booting or terminating Chrome
+    /// instance has time to claim or release `SingletonLock`.
     static func removeDirectoryWhenUnlocked(
-        _ directory: URL, pollInterval: Duration = .seconds(5), maxAttempts: Int = 720
+        _ directory: URL,
+        initialDelay: Duration = .zero,
+        pollInterval: Duration = .seconds(5),
+        maxAttempts: Int = 720
     ) {
-        removeDirectoryIfUnlocked(directory)
-        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        if initialDelay == .zero {
+            removeDirectoryIfUnlocked(directory)
+            guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        }
         Task.detached(priority: .background) {
+            if initialDelay > .zero {
+                try? await Task.sleep(for: initialDelay)
+                guard !Task.isCancelled, FileManager.default.fileExists(atPath: directory.path) else { return }
+                removeDirectoryIfUnlocked(directory)
+                if !FileManager.default.fileExists(atPath: directory.path) { return }
+            }
             for _ in 0..<maxAttempts {
                 try? await Task.sleep(for: pollInterval)
                 guard !Task.isCancelled, FileManager.default.fileExists(atPath: directory.path) else { return }
@@ -225,11 +337,19 @@ enum IsolatedChromeSignIn {
         }
     }
 
-    /// Removes unlocked isolated sign-in directories older than `maxAge`, leaving active or newly created ones intact.
+    /// Removes unlocked isolated sign-in directories (and any orphaned legacy cache mirrors) older than `maxAge`.
+    ///
+    /// When `cacheRoot` is `nil` and `root` is ``defaultRoot``, also prunes ``defaultCacheRoot`` so legacy cache
+    /// directories left before `--disk-cache-dir` are cleaned up without touching real caches during custom-root tests.
     static func pruneStaleDirectories(
-        in root: URL = defaultRoot, keeping active: URL? = nil, maxAge: TimeInterval = 600, now: Date = Date()
+        in root: URL = defaultRoot,
+        cacheRoot: URL? = nil,
+        keeping active: URL? = nil,
+        maxAge: TimeInterval = 600,
+        now: Date = Date()
     ) {
         let fm = FileManager.default
+        let activeUUID = active?.standardizedFileURL.lastPathComponent
         for directory in existingDirectories(in: root) {
             if let active, directory.standardizedFileURL == active.standardizedFileURL { continue }
             guard !isLocked(directory) else { continue }
@@ -237,25 +357,52 @@ enum IsolatedChromeSignIn {
             guard now.timeIntervalSince(modified) >= maxAge else { continue }
             try? fm.removeItem(at: directory)
         }
+        let resolvedCacheRoot = cacheRoot ?? (root.standardizedFileURL == defaultRoot.standardizedFileURL ? defaultCacheRoot : nil)
+        guard let resolvedCacheRoot else { return }
+        for cacheDir in existingDirectories(in: resolvedCacheRoot) {
+            let uuid = cacheDir.lastPathComponent
+            if let activeUUID, uuid == activeUUID { continue }
+            // Never delete a cache folder if its matching user-data directory is still locked by a live Chrome instance.
+            let matchingDataDir = root.appendingPathComponent(uuid, isDirectory: true)
+            guard !isLocked(matchingDataDir) else { continue }
+            let modified = (try? cacheDir.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            guard now.timeIntervalSince(modified) >= maxAge else { continue }
+            try? fm.removeItem(at: cacheDir)
+        }
     }
 
     /// Launches a separate Google Chrome instance pointed at `userDataDirectory` opening `url`.
-    static func open(_ url: URL, userDataDirectory: URL) async -> ChromeOpening {
+    static func open(
+        _ url: URL,
+        userDataDirectory: URL,
+        disableUserDataDirCookieProtection: Bool = false
+    ) async -> IsolatedChromeOpening {
         guard let chrome = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") else {
             return .notInstalled
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
         configuration.activates = true
-        configuration.arguments = [
-            "--user-data-dir=\(userDataDirectory.path)",
-            "--no-first-run",
-            "--no-default-browser-check",
-            url.absoluteString
-        ]
+        configuration.arguments = launchArguments(
+            url: url,
+            userDataDirectory: userDataDirectory,
+            disableUserDataDirCookieProtection: disableUserDataDirCookieProtection
+        )
         return await withCheckedContinuation { continuation in
-            NSWorkspace.shared.openApplication(at: chrome, configuration: configuration) { _, error in
-                continuation.resume(returning: error == nil ? .opened : .failed)
+            NSWorkspace.shared.openApplication(at: chrome, configuration: configuration) { app, error in
+                guard error == nil else {
+                    continuation.resume(returning: .failed)
+                    return
+                }
+                if let pid = app?.processIdentifier, pid > 0, let start = processStartTime(for: pid) {
+                    continuation.resume(returning: .opened(IsolatedChromeProcess(
+                        processIdentifier: pid,
+                        startTimeSeconds: start.seconds,
+                        startTimeMicroseconds: start.microseconds
+                    )))
+                } else {
+                    continuation.resume(returning: .opened(nil))
+                }
             }
         }
     }
@@ -343,13 +490,18 @@ struct ChromeSiteCookieStore: SiteCookieStore {
         }
         // Chrome holds a cookie of the sign-in and the key of this read decrypts none of it: not a missing sign-in.
         let lowercased = host.lowercased()
-        let undecrypted = read.profiles.flatMap(\.cookies).contains { cookie in
+        let matchingUndecrypted = read.profiles.flatMap(\.cookies).filter { cookie in
             cookie.value == nil && carries(cookie, to: lowercased, only: only, now: now)
                 && (required.map { cookie.name == $0 } ?? true)
         }
-        if sessions.isEmpty, undecrypted { throw ChromeStoreError.unreadable(code: ChromeCookieReader.decryptCode) }
+        if sessions.isEmpty, !matchingUndecrypted.isEmpty {
+            let code = matchingUndecrypted.allSatisfy(\.unsupportedEncryption)
+                ? ChromeCookieReader.unsupportedEncryptionCode
+                : ChromeCookieReader.decryptCode
+            throw ChromeStoreError.unreadable(code: code)
+        }
         return SiteCookieScan(sessions: sessions,
-                              hadPartialFailure: scan.hadUnreadableFolder || read.unreadable || undecrypted)
+                              hadPartialFailure: scan.hadUnreadableFolder || read.unreadable || !matchingUndecrypted.isEmpty)
     }
 
     /// The host and its parent domains, the names a cookie for that host can be stored under.

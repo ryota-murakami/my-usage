@@ -1016,8 +1016,12 @@ struct ChromeCookieStore: ChromeSessionStore {
             throw ChromeStoreError.unreadable(code: ChromeCookieReader.loadFailedCode)
         }
         // Chrome holds the cookie and the key of this read decrypts none of it, which is not a missing sign-in.
-        if found.isEmpty, rows.contains(where: { $0.value == nil }) {
-            throw ChromeStoreError.unreadable(code: ChromeCookieReader.decryptCode)
+        let undecryptedRows = rows.filter { $0.value == nil }
+        if found.isEmpty, !undecryptedRows.isEmpty {
+            let code = undecryptedRows.allSatisfy(\.unsupportedEncryption)
+                ? ChromeCookieReader.unsupportedEncryptionCode
+                : ChromeCookieReader.decryptCode
+            throw ChromeStoreError.unreadable(code: code)
         }
         // The cookie lives exactly 72 hours, so the latest expiry is the newest session.
         return found.sorted { ($0.expires ?? .distantPast) > ($1.expires ?? .distantPast) }

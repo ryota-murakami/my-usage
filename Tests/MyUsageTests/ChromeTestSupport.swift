@@ -139,12 +139,15 @@ final class FakeChrome: @unchecked Sendable {
     ///     the database is opened for this write.
     func setCookie(profile: String = "Default", network: Bool = false, hostKey: String, name: String, value: String,
                    path: String = "/", expires: Date?, encryptedWith password: String?,
+                   encryptionPrefix: String = "v10",
                    connection: OpaquePointer? = nil) throws {
         let url = try database(profile, network: network)
         let database = try connection ?? Self.open(url)
         defer { if connection == nil { sqlite3_close(database) } }
         let version = try Self.version(of: database)
-        let encrypted = password.map { Self.chromeEncrypted(value, hostKey: hostKey, password: $0, version: version) }
+        let encrypted = password.map {
+            Self.chromeEncrypted(value, hostKey: hostKey, password: $0, version: version, prefix: encryptionPrefix)
+        }
         var statement: OpaquePointer?
         let sql = """
             INSERT OR REPLACE INTO cookies (creation_utc, host_key, top_frame_site_key, name, value, encrypted_value,
@@ -206,7 +209,8 @@ final class FakeChrome: @unchecked Sendable {
 
     /// A value as Chrome writes it on macOS: `v10`, then AES-128-CBC with an IV of 16 spaces and PKCS#7 padding,
     /// over SHA-256 of the cookie's `host_key` and the value from database version 24 on, over the value before.
-    static func chromeEncrypted(_ value: String, hostKey: String, password: String, version: Int) -> Data {
+    static func chromeEncrypted(_ value: String, hostKey: String, password: String, version: Int,
+                                prefix: String = "v10") -> Data {
         var clear = Array(value.utf8)
         if version >= 24 { clear = Array(SHA256.hash(data: Data(hostKey.utf8))) + clear }
         let key = Array(chromeKey(for: password))
@@ -217,7 +221,7 @@ final class FakeChrome: @unchecked Sendable {
         let status = CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionPKCS7Padding),
                              key, key.count, iv, clear, clear.count, &cipher, capacity, &length)
         precondition(status == kCCSuccess)
-        return Data("v10".utf8) + Data(cipher.prefix(length))
+        return Data(prefix.utf8) + Data(cipher.prefix(length))
     }
 
     /// Chrome's `expires_utc` for a moment: microseconds since 1601; zero for a cookie without an expiry.
