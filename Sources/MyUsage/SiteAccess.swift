@@ -303,35 +303,53 @@ enum IsolatedChromeSignIn {
         return app.terminate()
     }
 
-    /// Deletes `directory` immediately if no live Chrome process holds `SingletonLock`.
-    static func removeDirectoryIfUnlocked(_ directory: URL) {
-        guard !isLocked(directory) else { return }
-        try? FileManager.default.removeItem(at: directory)
+    /// Returns `true` when `process` still refers to the same live OS process (matching kernel `p_starttime`).
+    static func isProcessAlive(_ process: IsolatedChromeProcess) -> Bool {
+        guard process.processIdentifier > 0,
+              let liveStart = processStartTime(for: process.processIdentifier) else {
+            return false
+        }
+        return liveStart.seconds == process.startTimeSeconds
+            && liveStart.microseconds == process.startTimeMicroseconds
     }
 
-    /// Deletes `directory` once unlocked, optionally waiting `initialDelay` first so a booting or terminating Chrome
-    /// instance has time to claim or release `SingletonLock`.
+    /// Deletes `directory` (and any matching legacy cache mirror under ``defaultCacheRoot``) immediately if no live
+    /// Chrome process holds `SingletonLock` and `owningProcess` (when supplied) has exited.
+    static func removeDirectoryIfUnlocked(_ directory: URL, owningProcess: IsolatedChromeProcess? = nil) {
+        guard !isLocked(directory) else { return }
+        if let owningProcess, isProcessAlive(owningProcess) { return }
+        let fm = FileManager.default
+        try? fm.removeItem(at: directory)
+        if directory.deletingLastPathComponent().standardizedFileURL == defaultRoot.standardizedFileURL {
+            let cacheMirror = defaultCacheRoot.appendingPathComponent(directory.lastPathComponent, isDirectory: true)
+            try? fm.removeItem(at: cacheMirror)
+        }
+    }
+
+    /// Deletes `directory` once unlocked (and once `owningProcess` exits, if supplied), optionally waiting
+    /// `initialDelay` first so a booting or terminating Chrome instance has time to claim or release `SingletonLock`.
     static func removeDirectoryWhenUnlocked(
         _ directory: URL,
+        owningProcess: IsolatedChromeProcess? = nil,
         initialDelay: Duration = .zero,
         pollInterval: Duration = .seconds(5),
         maxAttempts: Int = 720
     ) {
         if initialDelay == .zero {
-            removeDirectoryIfUnlocked(directory)
+            removeDirectoryIfUnlocked(directory, owningProcess: owningProcess)
             guard FileManager.default.fileExists(atPath: directory.path) else { return }
         }
         Task.detached(priority: .background) {
             if initialDelay > .zero {
                 try? await Task.sleep(for: initialDelay)
                 guard !Task.isCancelled, FileManager.default.fileExists(atPath: directory.path) else { return }
-                removeDirectoryIfUnlocked(directory)
+                removeDirectoryIfUnlocked(directory, owningProcess: owningProcess)
                 if !FileManager.default.fileExists(atPath: directory.path) { return }
             }
             for _ in 0..<maxAttempts {
                 try? await Task.sleep(for: pollInterval)
                 guard !Task.isCancelled, FileManager.default.fileExists(atPath: directory.path) else { return }
-                removeDirectoryIfUnlocked(directory)
+                removeDirectoryIfUnlocked(directory, owningProcess: owningProcess)
                 if !FileManager.default.fileExists(atPath: directory.path) { return }
             }
         }

@@ -1502,7 +1502,7 @@ private final class DiagnosticSink {
                 return .opened(handle)
             },
             terminateIsolatedChrome: { process, dir in terminated.append((process, dir)) },
-            cleanupIsolatedDirectory: { dir, delayed in cleanedUp.append((dir, delayed)) },
+            cleanupIsolatedDirectory: { dir, _, delayed in cleanedUp.append((dir, delayed)) },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
@@ -1572,7 +1572,7 @@ private final class DiagnosticSink {
                 return .opened(handle)
             },
             terminateIsolatedChrome: { process, dir in terminated.append((process, dir)) },
-            cleanupIsolatedDirectory: { _, _ in },
+            cleanupIsolatedDirectory: { _, _, _ in },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
@@ -1634,7 +1634,7 @@ private final class DiagnosticSink {
             prepareIsolatedDirectory: { renewDir },
             openIsolatedInChrome: { _, _, _ in .opened(handle) },
             terminateIsolatedChrome: { terminatedRenew.append(($0, $1)) },
-            cleanupIsolatedDirectory: { _, _ in },
+            cleanupIsolatedDirectory: { _, _, _ in },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
@@ -1658,7 +1658,7 @@ private final class DiagnosticSink {
             prepareIsolatedDirectory: { noOrgDir },
             openIsolatedInChrome: { _, _, _ in .opened(handle) },
             terminateIsolatedChrome: { _, _ in terminatedNoOrg += 1 },
-            cleanupIsolatedDirectory: { _, _ in },
+            cleanupIsolatedDirectory: { _, _, _ in },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
@@ -1682,7 +1682,7 @@ private final class DiagnosticSink {
             prepareIsolatedDirectory: { v11Dir },
             openIsolatedInChrome: { _, _, _ in .opened(handle) },
             terminateIsolatedChrome: { _, _ in terminatedV11 += 1 },
-            cleanupIsolatedDirectory: { _, _ in },
+            cleanupIsolatedDirectory: { _, _, _ in },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
@@ -1710,7 +1710,7 @@ private final class DiagnosticSink {
             prepareIsolatedDirectory: { failDir },
             openIsolatedInChrome: { _, _, _ in .failed },
             terminateIsolatedChrome: { _, _ in XCTFail("Failed launch must never terminate.") },
-            cleanupIsolatedDirectory: { failCleanups.append(($0, $1)) },
+            cleanupIsolatedDirectory: { dir, _, delayed in failCleanups.append((dir, delayed)) },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
@@ -1731,7 +1731,7 @@ private final class DiagnosticSink {
             prepareIsolatedDirectory: { notInstalledDir },
             openIsolatedInChrome: { _, _, _ in .notInstalled },
             terminateIsolatedChrome: { _, _ in XCTFail("Missing Chrome launch must never terminate.") },
-            cleanupIsolatedDirectory: { notInstalledCleanups.append(($0, $1)) },
+            cleanupIsolatedDirectory: { dir, _, delayed in notInstalledCleanups.append((dir, delayed)) },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
@@ -1753,7 +1753,7 @@ private final class DiagnosticSink {
             prepareIsolatedDirectory: { timeoutDir },
             openIsolatedInChrome: { _, _, _ in .opened(handle) },
             terminateIsolatedChrome: { _, _ in terminatedTimeout += 1 },
-            cleanupIsolatedDirectory: { timeoutCleanups.append(($0, $1)) },
+            cleanupIsolatedDirectory: { dir, _, delayed in timeoutCleanups.append((dir, delayed)) },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.01, signInWaitLimit: 0.04
         )
@@ -1773,7 +1773,7 @@ private final class DiagnosticSink {
             prepareIsolatedDirectory: { problemDir },
             openIsolatedInChrome: { _, _, _ in .opened(handle) },
             terminateIsolatedChrome: { _, _ in terminatedProblem += 1 },
-            cleanupIsolatedDirectory: { _, _ in },
+            cleanupIsolatedDirectory: { _, _, _ in },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
@@ -1791,14 +1791,18 @@ private final class DiagnosticSink {
         // Arrange 7: cancelWaiting() AFTER openIsolatedInChrome returned .opened(handle) leaves Chrome open and delays cleanup.
         let cancelAfterOpenDir = URL(fileURLWithPath: "/tmp/isolated-cancel-after-open-dir", isDirectory: true)
         var terminatedCancelAfterOpen = 0
-        var cancelAfterOpenCleanups: [(URL, Bool)] = []
+        var cancelAfterOpenLaunched = false
+        var cancelAfterOpenCleanups: [(URL, IsolatedChromeProcess?, Bool)] = []
         let cancelAfterOpenSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
         let cancelAfterOpenModel = ProviderModel(
             source: cancelAfterOpenSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
             prepareIsolatedDirectory: { cancelAfterOpenDir },
-            openIsolatedInChrome: { _, _, _ in .opened(handle) },
+            openIsolatedInChrome: { _, _, _ in
+                cancelAfterOpenLaunched = true
+                return .opened(handle)
+            },
             terminateIsolatedChrome: { _, _ in terminatedCancelAfterOpen += 1 },
-            cleanupIsolatedDirectory: { cancelAfterOpenCleanups.append(($0, $1)) },
+            cleanupIsolatedDirectory: { cancelAfterOpenCleanups.append(($0, $1, $2)) },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
@@ -1807,9 +1811,55 @@ private final class DiagnosticSink {
         await settle { cancelAfterOpenSource.pendingConnects == 1 }
         cancelAfterOpenSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
         await cancelAfterOpenPress.value
-        await settle { cancelAfterOpenModel.waitingForSignIn }
+        await settle { cancelAfterOpenModel.waitingForSignIn && cancelAfterOpenLaunched }
+        // Let the post-launch state assignment settle before cancelling.
+        await Task.yield()
         cancelAfterOpenModel.cancelWaiting()
         await settle { !cancelAfterOpenModel.waitingForSignIn && !cancelAfterOpenCleanups.isEmpty }
+
+        // Arrange 8: Partial import (.added with unchecked > 0) leaves isolated Chrome open so unchecked orgs can retry.
+        let partialDir = URL(fileURLWithPath: "/tmp/isolated-partial-dir", isDirectory: true)
+        var terminatedPartial = 0
+        let partialSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let partialModel = ProviderModel(
+            source: partialSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { partialDir },
+            openIsolatedInChrome: { _, _, _ in .opened(handle) },
+            terminateIsolatedChrome: { _, _ in terminatedPartial += 1 },
+            cleanupIsolatedDirectory: { _, _, _ in },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await partialModel.restore().value
+        let partialPress = partialModel.connect()
+        await settle { partialSource.pendingConnects == 1 }
+        partialSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await partialPress.value
+        await settle { partialModel.waitingForSignIn }
+        partialSource.setIsolatedStamp("stamp-partial", in: partialDir)
+        await settle { partialSource.pendingConnects == 1 }
+        partialSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a", "org-b"]), result: .added(count: 1, overLimit: 0, unchecked: 1)))
+        await settle { !partialModel.waitingForSignIn }
+
+        // Arrange 9: prepareIsolatedDirectory() throwing logs unexpected diagnostic and reopens popover.
+        let prepSink = DiagnosticSink()
+        var prepShows = 0
+        let prepSource = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
+        let prepModel = ProviderModel(
+            source: prepSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            prepareIsolatedDirectory: { throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError) },
+            openIsolatedInChrome: { _, _, _ in XCTFail("Must not launch Chrome when directory prep fails."); return .failed },
+            terminateIsolatedChrome: { _, _ in },
+            cleanupIsolatedDirectory: { _, _, _ in },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { prepSink.entries.append($0) },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        prepModel.onShowRequested = { prepShows += 1 }
+        await prepModel.restore().value
+        let prepPress = prepModel.connect()
+        await settle { prepSource.pendingConnects == 1 }
+        prepSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await prepPress.value
 
         // Assert
         XCTAssertEqual(terminatedRenew.count, 1)
@@ -1818,8 +1868,13 @@ private final class DiagnosticSink {
         XCTAssertEqual(terminatedV11, 0)
         XCTAssertEqual(terminatedProblem, 0)
         XCTAssertEqual(terminatedCancelAfterOpen, 0)
+        XCTAssertEqual(terminatedPartial, 0, "Partial import with unchecked > 0 must leave isolated Chrome open.")
         XCTAssertEqual(cancelAfterOpenCleanups.map(\.0), [cancelAfterOpenDir])
-        XCTAssertEqual(cancelAfterOpenCleanups.map(\.1), [true])
+        XCTAssertEqual(cancelAfterOpenCleanups.map(\.1), [handle])
+        XCTAssertEqual(cancelAfterOpenCleanups.map(\.2), [true])
+        XCTAssertEqual(prepShows, 1)
+        XCTAssertFalse(prepModel.waitingForSignIn)
+        XCTAssertEqual(prepSink.entries.map(\.outcome), [.unexpected])
         XCTAssertEqual(
             v11Model.notice,
             "Chrome encrypted this sign-in with an unsupported format. Update MyUsage, or sign in using a separate Chrome profile (without signing out) and press Add Account."
@@ -1846,12 +1901,16 @@ private final class DiagnosticSink {
         // Arrange
         let dir1 = URL(fileURLWithPath: "/tmp/isolated-superseded-1", isDirectory: true)
         let dir2 = URL(fileURLWithPath: "/tmp/isolated-superseded-2", isDirectory: true)
+        let dir3 = URL(fileURLWithPath: "/tmp/isolated-superseded-3", isDirectory: true)
+        let handle1 = IsolatedChromeProcess(processIdentifier: 8181, startTimeSeconds: 1_797_500_039, startTimeMicroseconds: 1)
         let handle2 = IsolatedChromeProcess(processIdentifier: 8282, startTimeSeconds: 1_797_500_040, startTimeMicroseconds: 2)
-        var nextDirs = [dir1, dir2]
+        let handle3 = IsolatedChromeProcess(processIdentifier: 8383, startTimeSeconds: 1_797_500_041, startTimeMicroseconds: 3)
+        var nextDirs = [dir1, dir2, dir3]
         var releaseFirstLaunch: CheckedContinuation<IsolatedChromeOpening, Never>?
+        var releaseSecondLaunch: CheckedContinuation<IsolatedChromeOpening, Never>?
         var launchCalls = 0
         var terminated: [(IsolatedChromeProcess?, URL)] = []
-        var cleanups: [(URL, Bool)] = []
+        var cleanups: [(URL, IsolatedChromeProcess?, Bool)] = []
         var shows = 0
         let source = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
         let model = ProviderModel(
@@ -1864,17 +1923,22 @@ private final class DiagnosticSink {
                         releaseFirstLaunch = continuation
                     }
                 }
-                return .opened(handle2)
+                if dir == dir2 {
+                    return await withCheckedContinuation { continuation in
+                        releaseSecondLaunch = continuation
+                    }
+                }
+                return .opened(handle3)
             },
             terminateIsolatedChrome: { terminated.append(($0, $1)) },
-            cleanupIsolatedDirectory: { cleanups.append(($0, $1)) },
+            cleanupIsolatedDirectory: { cleanups.append(($0, $1, $2)) },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
         model.onShowRequested = { shows += 1 }
         await model.restore().value
 
-        // Act 1: Start launch 1 (suspends in openIsolatedInChrome), cancel, and start launch 2 immediately.
+        // Act 1: Start launch 1 (suspended), cancel, start launch 2 (suspended), cancel, start launch 3 (.opened(handle3)).
         let press1 = model.connect()
         await settle { source.pendingConnects == 1 }
         source.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
@@ -1886,17 +1950,25 @@ private final class DiagnosticSink {
         await settle { source.pendingConnects == 1 }
         source.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
         await press2.value
-        await settle { launchCalls == 2 && model.waitingForSignIn }
+        await settle { launchCalls == 2 }
 
-        // Act 2: Late completion of launch 1 (.failed) arrives while launch 2 is active -> must be completely ignored.
+        model.cancelWaiting()
+        let press3 = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .renewed(count: 1, unchecked: 0), launchIsolatedSignIn: true))
+        await press3.value
+        await settle { launchCalls == 3 && model.waitingForSignIn }
+
+        // Act 2: Late .failed on launch 1 AND late .opened(handle1) on launch 2 arrive while launch 3 is active.
         releaseFirstLaunch?.resume(returning: .failed)
-        await settle { cleanups.contains(where: { $0.0 == dir1 }) }
-        let showsAfterSupersededFail = shows
-        let noticeAfterSupersededFail = model.notice
-        let stillWaitingAfterSupersededFail = model.waitingForSignIn
+        releaseSecondLaunch?.resume(returning: .opened(handle1))
+        await settle { cleanups.contains(where: { $0.0 == dir1 }) && cleanups.contains(where: { $0.0 == dir2 }) }
+        let showsAfterSuperseded = shows
+        let noticeAfterSuperseded = model.notice
+        let stillWaitingAfterSuperseded = model.waitingForSignIn
 
-        // Act 3: Finish launch 2 with .added -> terminates handle2 and reopens popover once.
-        source.setIsolatedStamp("stamp-2", in: dir2)
+        // Act 3: Finish launch 3 with .added -> terminates handle3 (never handle1) and reopens popover once.
+        source.setIsolatedStamp("stamp-3", in: dir3)
         await settle { source.pendingConnects == 1 }
         source.finishConnect(ProviderOutcome(
             snapshot: connected(["org-a", "org-b"]),
@@ -1905,14 +1977,18 @@ private final class DiagnosticSink {
         await settle { !model.waitingForSignIn }
 
         // Assert
-        XCTAssertTrue(stillWaitingAfterSupersededFail)
-        XCTAssertEqual(showsAfterSupersededFail, 0)
-        XCTAssertEqual(noticeAfterSupersededFail, "")
+        XCTAssertTrue(stillWaitingAfterSuperseded)
+        XCTAssertEqual(showsAfterSuperseded, 0)
+        XCTAssertEqual(noticeAfterSuperseded, "")
         XCTAssertEqual(shows, 1)
         XCTAssertEqual(terminated.count, 1)
-        XCTAssertEqual(terminated.first?.0, handle2)
-        XCTAssertEqual(terminated.first?.1, dir2)
+        XCTAssertEqual(terminated.first?.0, handle3)
+        XCTAssertEqual(terminated.first?.1, dir3)
+        let dir2Cleanup = cleanups.first(where: { $0.0 == dir2 })
+        XCTAssertEqual(dir2Cleanup?.1, handle1, "Superseded .opened cleanup must retain its process handle.")
+        XCTAssertEqual(dir2Cleanup?.2, true)
         XCTAssertEqual(model.notice, "Added 1 account.")
+        _ = handle2
     }
 
     // Value: protects=cancelling isolated sign-in while openIsolatedInChrome is still in flight never terminates
@@ -1927,7 +2003,7 @@ private final class DiagnosticSink {
         var launchStarted = false
         var terminated = 0
         var shows = 0
-        var cleanups: [(URL, Bool)] = []
+        var cleanups: [(URL, IsolatedChromeProcess?, Bool)] = []
         let source = ControlledSource(connected(["org-a"]), needsLegacyCookieEncryptionForIsolatedSignIn: true)
         let model = ProviderModel(
             source: source, text: ClaudeConsole.text, openInChrome: { _ in .opened },
@@ -1939,7 +2015,7 @@ private final class DiagnosticSink {
                 }
             },
             terminateIsolatedChrome: { _, _ in terminated += 1 },
-            cleanupIsolatedDirectory: { cleanups.append(($0, $1)) },
+            cleanupIsolatedDirectory: { cleanups.append(($0, $1, $2)) },
             openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
             signInPollInterval: 0.02, signInWaitLimit: 2
         )
@@ -1963,7 +2039,8 @@ private final class DiagnosticSink {
         XCTAssertEqual(shows, 0)
         XCTAssertEqual(terminated, 0)
         XCTAssertEqual(cleanups.map(\.0), [dir])
-        XCTAssertEqual(cleanups.map(\.1), [true], "Cancelled mid-launch dir must use grace delay so booting Chrome is not raced.")
+        XCTAssertEqual(cleanups.map(\.1), [handle], "Mid-launch cancel must forward the launched handle so cleanup waits for exit.")
+        XCTAssertEqual(cleanups.map(\.2), [true], "Cancelled mid-launch dir must use grace delay so booting Chrome is not raced.")
     }
 
     // Value: protects=when CodeRabbit CLI is missing, Connect CodeRabbit CLI offers Install CodeRabbit CLI and opens

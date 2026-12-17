@@ -672,17 +672,34 @@ final class SiteAccessTests: XCTestCase {
         let malformedPID = IsolatedChromeSignIn.singletonLockPID(in: malformedDir)
         let zeroStartTime = IsolatedChromeSignIn.processStartTime(for: 0)
 
-        // Act 2: Start delayed removal while live lock is held, confirm dir still exists, then release lock and poll.
+        // Act 2: Start delayed removal while live lock is held, confirm dir survives past initialDelay + pollInterval,
+        // then release lock and poll until background removal deletes it. Also verify a live owningProcess prevents
+        // deletion even without SingletonLock.
+        let processProtectedDir = root.appendingPathComponent("process-protected", isDirectory: true)
+        try fm.createDirectory(at: processProtectedDir, withIntermediateDirectories: true)
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let selfStart = try XCTUnwrap(IsolatedChromeSignIn.processStartTime(for: selfPID))
+        let selfHandle = IsolatedChromeProcess(
+            processIdentifier: selfPID,
+            startTimeSeconds: selfStart.seconds,
+            startTimeMicroseconds: selfStart.microseconds
+        )
+        IsolatedChromeSignIn.removeDirectoryIfUnlocked(processProtectedDir, owningProcess: selfHandle)
+        let survivedLiveProcess = fm.fileExists(atPath: processProtectedDir.path)
+
         IsolatedChromeSignIn.removeDirectoryWhenUnlocked(
             delayedDir,
             initialDelay: .milliseconds(20),
             pollInterval: .milliseconds(20),
             maxAttempts: 100
         )
+        // gstack-timing-ok: verifies live SingletonLock prevents premature deletion across initialDelay + pollInterval.
+        try? await Task.sleep(for: .milliseconds(60))
+        let survivedWhileLocked = fm.fileExists(atPath: delayedDir.path)
         let lockedBeforeRelease = IsolatedChromeSignIn.isLocked(delayedDir)
         try fm.removeItem(at: liveLock)
-        let deadline = Date().addingTimeInterval(2.0)
-        while fm.fileExists(atPath: delayedDir.path), Date() < deadline {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while fm.fileExists(atPath: delayedDir.path), ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(15))
         }
 
@@ -691,6 +708,8 @@ final class SiteAccessTests: XCTestCase {
         XCTAssertTrue(malformedLocked)
         XCTAssertNil(malformedPID)
         XCTAssertNil(zeroStartTime)
+        XCTAssertTrue(survivedLiveProcess, "Cleanup must not delete a directory while its owning Chrome process is still alive.")
+        XCTAssertTrue(survivedWhileLocked, "Cleanup must not delete a directory while SingletonLock is held.")
         XCTAssertTrue(lockedBeforeRelease)
         XCTAssertFalse(fm.fileExists(atPath: delayedDir.path))
         XCTAssertFalse(openAI.needsLegacyCookieEncryptionForIsolatedSignIn)
