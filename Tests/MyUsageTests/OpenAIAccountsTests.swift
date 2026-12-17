@@ -616,4 +616,45 @@ final class OpenAIAccountsTests: XCTestCase {
         XCTAssertEqual(readsAfterSecond, readsAfterFirst)
         XCTAssertEqual(readsAfterManual, readsAfterSecond + 1)
     }
+
+    // Value: protects=transient subscription 503 during refresh preserves the existing Tier badge without flicker,
+    //   while a valid 200 response with no tier/plan clears it cleanly; fails_when=a 503 on subscription blanks the
+    //   card badge; no_claim=live OpenAI subscription responses (ScriptedSiteTransport seam)
+    func testTransientSubscriptionErrorOnRefreshPreservesExistingTierBadge() async {
+        // Arrange
+        let tok = OpenAIChromeToken(accessToken: "tok-1", expiresAt: nil, profileName: "Default")
+        let login = loginBody(sess: "sess-1", orgs: [("org-badge111", "Badge")])
+        let credits = creditsBody(totalAvailable: 40.0, remaining: 40.0, granted: 100.0)
+        let subTier4 = subscriptionBody(tier: "tier4")
+        let fx = makeFixture(tokens: [tok]) { req in
+            switch req.url?.path {
+            case "/v1/dashboard/onboarding/login": return HTTPReply(status: 200, body: login)
+            case "/v1/dashboard/billing/credit_grants": return HTTPReply(status: 200, body: credits)
+            case "/v1/dashboard/billing/subscription": return HTTPReply(status: 200, body: subTier4)
+            default: return HTTPReply(status: 404)
+            }
+        }
+        let connected = await fx.accounts.connect(now: moment)
+        XCTAssertEqual(connected.snapshot.cards.first?.badge, "Tier 4")
+
+        // Act 1: subscription returns transient 503 during refresh -> Tier 4 badge stays.
+        fx.transport.answer { req in
+            req.url?.path == "/v1/dashboard/billing/credit_grants"
+                ? HTTPReply(status: 200, body: credits)
+                : HTTPReply(status: 503)
+        }
+        let after503 = await fx.accounts.refresh(.refresh, now: moment)
+
+        // Act 2: subscription returns 200 with empty object -> badge legitimately clears to nil.
+        fx.transport.answer { req in
+            req.url?.path == "/v1/dashboard/billing/credit_grants"
+                ? HTTPReply(status: 200, body: credits)
+                : HTTPReply(status: 200, body: Data("{}".utf8))
+        }
+        let afterEmpty200 = await fx.accounts.refresh(.refresh, now: moment)
+
+        // Assert
+        XCTAssertEqual(after503.snapshot.cards.first?.badge, "Tier 4")
+        XCTAssertNil(afterEmpty200.snapshot.cards.first?.badge)
+    }
 }

@@ -402,7 +402,8 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
     }
 
     private func loadManifestSnapshot(leveldb: URL, currentURL: URL) -> ManifestLoad {
-        guard let manifestName = Self.readCurrentManifestName(at: currentURL) else { return .failed }
+        // Treat transiently empty/missing CURRENT during Chrome rename/rewrite as retryable up to maxSnapshotRetries.
+        guard let manifestName = Self.readCurrentManifestName(at: currentURL) else { return .retry }
         let manifestURL = leveldb.appendingPathComponent(manifestName)
         guard let stat = Self.fileSizeAndMtime(at: manifestURL) else {
             return FileManager.default.fileExists(atPath: manifestURL.path) ? .failed : .retry

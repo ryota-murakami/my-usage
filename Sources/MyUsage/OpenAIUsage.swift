@@ -630,9 +630,11 @@ actor OpenAIAccounts: QuotaSource {
                 guard orgBudget > 0 else { tokenUnchecked = true; break }
                 let orgLimit = min(Self.pressRequestLimit, orgBudget)
 
-                let (creditsOutcome, badge) = await fetchBilling(
+                let (creditsOutcome, badgeFetch) = await fetchBilling(
                     session: login.session, organization: organization.id, limit: orgLimit, account: nil
                 )
+                let badge: String?
+                if case .loaded(let value) = badgeFetch { badge = value } else { badge = nil }
                 let reading: OpenAIUsage.Credits
                 switch creditsOutcome {
                 case .forbidden:
@@ -855,7 +857,7 @@ actor OpenAIAccounts: QuotaSource {
                         let orgBudget = deadline.timeIntervalSince(clock())
                         guard orgBudget > 0 else { hadTransientFailure = true; break }
 
-                        let (creditsOutcome, badge) = await fetchBilling(
+                        let (creditsOutcome, badgeFetch) = await fetchBilling(
                             session: login.session,
                             organization: organization.id,
                             limit: min(Self.pressRequestLimit, orgBudget),
@@ -909,7 +911,12 @@ actor OpenAIAccounts: QuotaSource {
                             let latestAccount = list().first(where: { $0.id == organization.id }) ?? target.account
                             let resolvedEmail = login.email ?? latestAccount.email
                             let title = resolvedEmail ?? organization.title ?? latestAccount.name ?? OpenAIUsage.text.name
-                            let card = OpenAIUsage.card(id: organization.id, title: title, badge: badge,
+                            let resolvedBadge: String?
+                            switch badgeFetch {
+                            case .loaded(let fresh): resolvedBadge = fresh
+                            case .failed: resolvedBadge = latestAccount.card?.badge
+                            }
+                            let card = OpenAIUsage.card(id: organization.id, title: title, badge: resolvedBadge,
                                                         credits: reading, now: clock())
                             update { accounts in
                                 guard let index = accounts.firstIndex(where: { $0.id == organization.id }) else { return }
@@ -996,7 +1003,7 @@ actor OpenAIAccounts: QuotaSource {
             return .signInEnded
         }
 
-        let (creditsOutcome, badge) = await fetchBilling(
+        let (creditsOutcome, badgeFetch) = await fetchBilling(
             session: session, organization: account.id, limit: Self.requestLimit, account: account.id
         )
         guard storedGeneration(of: account.id) == generation else { return nil }
@@ -1014,31 +1021,44 @@ actor OpenAIAccounts: QuotaSource {
             catch { return .problem(.formatChanged(rule: Self.rule(of: error, fallback: .openaiCredits))) }
             retryAfter[account.id] = nil
             let title = account.email ?? account.name ?? OpenAIUsage.text.name
-            return .card(OpenAIUsage.card(id: account.id, title: title, badge: badge, credits: credits, now: clock()))
+            let resolvedBadge: String?
+            switch badgeFetch {
+            case .loaded(let fresh): resolvedBadge = fresh
+            case .failed: resolvedBadge = account.card?.badge
+            }
+            return .card(OpenAIUsage.card(id: account.id, title: title, badge: resolvedBadge, credits: credits, now: clock()))
         }
     }
 
+    private enum BadgeFetch {
+        case loaded(String?)
+        case failed
+    }
+
     /// Concurrently fetches mandatory `credit_grants` and best-effort `subscription` metadata for one organization.
+    ///
+    /// Cancels the best-effort `subscription` task immediately when `credit_grants` fails (e.g. `401`) so a slow
+    /// subscription endpoint never delays error handling or silent recovery.
     private func fetchBilling(
         session: OpenAIUsage.Session,
         organization: String,
         limit: TimeInterval,
         account: String?
-    ) async -> (credits: Fetch, badge: String?) {
+    ) async -> (credits: Fetch, badge: BadgeFetch) {
         let creditsReq = OpenAIUsage.creditGrantsRequest(session: session, organization: organization, userAgent: userAgent)
         let subscriptionReq = OpenAIUsage.subscriptionRequest(session: session, organization: organization, userAgent: userAgent)
-        async let creditsFetch = send(creditsReq, limit: limit, account: account)
-        async let subscriptionFetch = send(subscriptionReq, limit: limit, account: nil)
+        let subscriptionTask = Task { await self.send(subscriptionReq, limit: limit, account: nil) }
+        let creditsOutcome = await send(creditsReq, limit: limit, account: account)
 
-        let creditsOutcome = await creditsFetch
-        let subOutcome = await subscriptionFetch
-        let badge: String?
-        if case .body(let subBody) = subOutcome {
-            badge = OpenAIUsage.subscription(from: subBody).badge
-        } else {
-            badge = nil
+        guard case .body = creditsOutcome else {
+            subscriptionTask.cancel()
+            return (creditsOutcome, .failed)
         }
-        return (creditsOutcome, badge)
+        let subOutcome = await subscriptionTask.value
+        if case .body(let subBody) = subOutcome {
+            return (creditsOutcome, .loaded(OpenAIUsage.subscription(from: subBody).badge))
+        }
+        return (creditsOutcome, .failed)
     }
 
     // MARK: HTTP Transport Classification
