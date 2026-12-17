@@ -67,6 +67,17 @@ private final class ScriptedOpenAILocalStorageStore: OpenAILocalStorageStore, @u
     func stamp(in directory: URL) -> String? { lock.withLock { isolatedStamps[directory.standardizedFileURL] } }
 }
 
+/// Thread-safe mutable box for Swift 6 `@Sendable` closures in tests without compiler warnings.
+private final class LockedTestValue<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+
+    init(_ value: Value) { self.storage = value }
+    func get() -> Value { lock.withLock { storage } }
+    func set(_ value: Value) { lock.withLock { storage = value } }
+    func mutate(_ body: (inout Value) -> Void) { lock.withLock { body(&storage) } }
+}
+
 /// Integration tests for ``OpenAIAccounts``: multi-account import, isolated Chrome sign-in, concurrent billing +
 /// best-effort subscription fetch, post-`org-` subtitle disambiguation, HTTP error mapping, deduplicated silent
 /// recovery, ABA remove/re-add race protection, locked Keychain silent updates, and removal safety.
@@ -75,13 +86,14 @@ final class OpenAIAccountsTests: XCTestCase {
 
     private func loginBody(
         sess: String,
-        email: String = "owner@example.invalid",
+        email: String? = "owner@example.invalid",
         userID: String? = nil,
         orgs: [(id: String, title: String)]
     ) -> Data {
         let orgJSON = orgs.map { "{\"id\":\"\($0.id)\",\"title\":\"\($0.title)\",\"is_default\":false}" }.joined(separator: ",")
         let idPart = userID.map { "\"id\":\"\($0)\"," } ?? ""
-        return Data("{\"user\":{\(idPart)\"email\":\"\(email)\",\"session\":{\"sensitive_id\":\"\(sess)\",\"expires_at\":null},\"orgs\":{\"data\":[\(orgJSON)]}}}".utf8)
+        let emailPart = email.map { "\"email\":\"\($0)\"," } ?? ""
+        return Data("{\"user\":{\(idPart)\(emailPart)\"session\":{\"sensitive_id\":\"\(sess)\",\"expires_at\":null},\"orgs\":{\"data\":[\(orgJSON)]}}}".utf8)
     }
 
     private func creditsBody(totalAvailable: Double, grantID: String = "chatgpt_api_credits_promo_1", remaining: Double = 80.0, granted: Double = 100.0) -> Data {
@@ -391,15 +403,24 @@ final class OpenAIAccountsTests: XCTestCase {
         _ = await fx.accounts.refresh(.scheduled, now: moment)
         XCTAssertEqual(fx.transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count, loginsAfterBob)
 
-        // Act 3: New token hits 429 on onboarding/login -> next scheduled refresh respects Retry-After with zero login calls.
+        // Act 3: New token hits 429 on onboarding/login -> first scheduled attempt gets 429 with that token,
+        // and next scheduled refresh respects Retry-After with zero login calls.
         fx.storage.hold([OpenAIChromeToken(accessToken: "tok-rate-limited", expiresAt: nil, profileName: "Default")])
         fx.storage.setStamp("stamp-3")
+        let rateLimitedTokenCalls = LockedTestValue(0)
         fx.transport.answer { req in
-            if req.url?.path == "/v1/dashboard/onboarding/login" { return HTTPReply(status: 429, headers: ["Retry-After": "120"]) }
+            if req.url?.path == "/v1/dashboard/onboarding/login" {
+                if req.value(forHTTPHeaderField: "Authorization") == "Bearer tok-rate-limited" {
+                    rateLimitedTokenCalls.mutate { $0 += 1 }
+                }
+                return HTTPReply(status: 429, headers: ["Retry-After": "120"])
+            }
             return HTTPReply(status: 401)
         }
         _ = await fx.accounts.refresh(.scheduled, now: moment)
+        XCTAssertEqual(rateLimitedTokenCalls.get(), 1)
         let loginsAfter429 = fx.transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count
+        XCTAssertEqual(loginsAfter429, loginsAfterBob + 1)
         fx.storage.setStamp("stamp-4")
         _ = await fx.accounts.refresh(.scheduled, now: moment)
         XCTAssertEqual(fx.transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count, loginsAfter429)
@@ -1034,5 +1055,155 @@ final class OpenAIAccountsTests: XCTestCase {
         // Assert
         XCTAssertEqual(after503.snapshot.cards.first?.badge, "Tier 4")
         XCTAssertNil(afterEmpty200.snapshot.cards.first?.badge)
+    }
+
+    // Value: protects=reconnecting a shared org with neither userID nor email clears the previous user's stored
+    //   identity so the prior user's Chrome token cannot silently hijack recovery after session expiry;
+    //   fails_when=keep() retains known?.userID/known?.email when replacement login carries no identity;
+    //   seam=none; no_claim=live OpenAI API responses
+    func testReconnectWithoutIdentityClearsPreviousUserIdentity() async throws {
+        // Arrange: Alice connects org-shared1111 with userID + email, then Bob reconnects with neither.
+        let tokAlice = OpenAIChromeToken(accessToken: "tok-alice", expiresAt: nil, profileName: "Default")
+        let tokBob = OpenAIChromeToken(accessToken: "tok-bob", expiresAt: nil, profileName: "Profile 1")
+        let loginAlice = loginBody(sess: "sess-alice", email: "alice@example.invalid", userID: "user-alice",
+                                   orgs: [("org-shared1111", "SharedOrg")])
+        let loginBobNoIdentity = loginBody(sess: "sess-bob-anon", email: nil, userID: nil,
+                                           orgs: [("org-shared1111", "SharedOrg")])
+        let credits = creditsBody(totalAvailable: 50.0, remaining: 50.0, granted: 100.0)
+        let fx = makeFixture(tokens: [tokAlice]) { req in
+            switch req.url?.path {
+            case "/v1/dashboard/onboarding/login": return HTTPReply(status: 200, body: loginAlice)
+            case "/v1/dashboard/billing/credit_grants": return HTTPReply(status: 200, body: credits)
+            default: return HTTPReply(status: 200, body: Data("{}".utf8))
+            }
+        }
+        _ = await fx.accounts.connect(now: moment)
+
+        // Act 1: Replacement session has neither userID nor email.
+        fx.storage.hold([tokBob])
+        fx.transport.answer { req in
+            switch req.url?.path {
+            case "/v1/dashboard/onboarding/login": return HTTPReply(status: 200, body: loginBobNoIdentity)
+            case "/v1/dashboard/billing/credit_grants": return HTTPReply(status: 200, body: credits)
+            default: return HTTPReply(status: 200, body: Data("{}".utf8))
+            }
+        }
+        let replaced = await fx.accounts.connect(now: moment)
+
+        // Act 2: Replacement session expires while Chrome holds Alice's token -> Alice must NOT silently replace it.
+        fx.storage.hold([tokAlice])
+        fx.storage.setStamp("stamp-alice")
+        fx.transport.answer { req in
+            if req.url?.path == "/v1/dashboard/onboarding/login" { return HTTPReply(status: 200, body: loginAlice) }
+            return HTTPReply(status: 401)
+        }
+        let afterExpiry = await fx.accounts.refresh(.scheduled, now: moment)
+        let stored = try XCTUnwrap(try fx.secrets.load("openai:org-shared1111"))
+        let savedSession = try JSONDecoder().decode(OpenAIUsage.Session.self, from: stored)
+
+        // Assert
+        XCTAssertEqual(replaced.snapshot.cards.first?.title, "SharedOrg")
+        XCTAssertEqual(afterExpiry.snapshot.problems["org-shared1111"], .signInEnded)
+        XCTAssertEqual(savedSession.sensitiveID, "sess-bob-anon")
+    }
+
+    // Value: protects=when billing rejects a freshly minted onboarding/login session during silent recovery,
+    //   recovery backs off briefly instead of poisoning recoveryFailedTokens/recoveryIdle so a later scheduled
+    //   refresh retries the same unchanged Chrome token and recovers; fails_when=fresh-session 401 permanently
+    //   sticks the card in .signInEnded until manual intervention; seam=clock; no_claim=live OpenAI propagation lag
+    func testSilentRecoveryRetriesFreshSessionRejectionAfterBackoffWithoutChromeChange() async throws {
+        // Arrange: Injectable clock so we can advance past freshSessionRejectionBackoff.
+        let currentTime = LockedTestValue(moment)
+        let nowClock: @Sendable () -> Date = { currentTime.get() }
+
+        let defaults = UserDefaults(suiteName: "OpenAIAccountsTests.\(UUID().uuidString)")!
+        let secrets = MemorySecretStore()
+        let tok = OpenAIChromeToken(accessToken: "tok-same", expiresAt: nil, profileName: "Default")
+        let storage = ScriptedOpenAILocalStorageStore(tokens: [tok])
+        storage.setStamp("stamp-static")
+        let login1 = loginBody(sess: "sess-1", email: "owner@example.invalid", userID: "user-1",
+                               orgs: [("org-retry1111", "RetryOrg")])
+        let login2 = loginBody(sess: "sess-2", email: "owner@example.invalid", userID: "user-1",
+                               orgs: [("org-retry1111", "RetryOrg")])
+        let login3 = loginBody(sess: "sess-3", email: "owner@example.invalid", userID: "user-1",
+                               orgs: [("org-retry1111", "RetryOrg")])
+        let credits = creditsBody(totalAvailable: 60.0, remaining: 60.0, granted: 100.0)
+        let transport = ScriptedSiteTransport { req in
+            switch req.url?.path {
+            case "/v1/dashboard/onboarding/login": return HTTPReply(status: 200, body: login1)
+            case "/v1/dashboard/billing/credit_grants": return HTTPReply(status: 200, body: credits)
+            default: return HTTPReply(status: 200, body: Data("{}".utf8))
+            }
+        }
+        let accounts = OpenAIAccounts(defaults: defaults, secrets: secrets, localStorage: storage,
+                                      transport: transport, clock: nowClock)
+        _ = await accounts.connect(now: nowClock())
+
+        // Act 1: Stored sess-1 expires; onboarding/login returns sess-2, but credit_grants rejects sess-2 (401).
+        transport.answer { req in
+            if req.url?.path == "/v1/dashboard/onboarding/login" { return HTTPReply(status: 200, body: login2) }
+            return HTTPReply(status: 401)
+        }
+        let rejected = await accounts.refresh(.scheduled, now: nowClock())
+        let loginsAfterReject = transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count
+
+        // Act 2: 10s later (inside 60s backoff) with unchanged Chrome token & stamp -> skipped (0 new login calls).
+        currentTime.set(moment.addingTimeInterval(10))
+        _ = await accounts.refresh(.scheduled, now: nowClock())
+        let loginsDuringBackoff = transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count
+
+        // Act 3: 61s later (after backoff) with SAME unchanged Chrome token & stamp -> retries login and recovers!
+        currentTime.set(moment.addingTimeInterval(61))
+        transport.answer { req in
+            if req.url?.path == "/v1/dashboard/onboarding/login" { return HTTPReply(status: 200, body: login3) }
+            if req.value(forHTTPHeaderField: "Authorization") == "Bearer sess-3" {
+                return req.url?.path == "/v1/dashboard/billing/credit_grants"
+                    ? HTTPReply(status: 200, body: credits)
+                    : HTTPReply(status: 200, body: Data("{}".utf8))
+            }
+            return HTTPReply(status: 401)
+        }
+        let recovered = await accounts.refresh(.scheduled, now: nowClock())
+        let loginsAfterRecovery = transport.paths.filter { $0 == "/v1/dashboard/onboarding/login" }.count
+
+        // Assert
+        XCTAssertEqual(rejected.snapshot.problems["org-retry1111"], .signInEnded)
+        XCTAssertEqual(loginsDuringBackoff, loginsAfterReject)
+        XCTAssertEqual(loginsAfterRecovery, loginsAfterReject + 1)
+        XCTAssertTrue(recovered.snapshot.problems.isEmpty)
+        XCTAssertEqual(recovered.snapshot.cards.first?.id, "org-retry1111")
+    }
+
+    // Value: protects=same-title organization cards whose stripped IDs share a 4-character prefix receive the shortest
+    //   unique prefix so subtitles remain distinct in both shortID and "<name> · <shortID>" branches;
+    //   fails_when=two orgs org-abcd1111 and org-abcd2222 collapse to identical "abcd" / "Personal · abcd" subtitles;
+    //   seam=none; no_claim=visual layout width
+    func testSameTitleOrganizationSubtitlesExtendPrefixPastFourCharsOnCollision() async {
+        // Arrange: Two pairs of colliding org IDs under one email (same org name "Personal" + prefix-of-another).
+        let tok = OpenAIChromeToken(accessToken: "tok-1", expiresAt: nil, profileName: "Default")
+        let login = loginBody(sess: "sess-1", email: "owner@example.invalid", orgs: [
+            ("org-abcd1111", "Personal"),
+            ("org-abcd2222", "Personal"),
+            ("org-wxyz", "owner@example.invalid"),
+            ("org-wxyz9", "owner@example.invalid")
+        ])
+        let credits = creditsBody(totalAvailable: 10.0, remaining: 10.0, granted: 10.0)
+        let fx = makeFixture(tokens: [tok]) { req in
+            switch req.url?.path {
+            case "/v1/dashboard/onboarding/login": return HTTPReply(status: 200, body: login)
+            case "/v1/dashboard/billing/credit_grants": return HTTPReply(status: 200, body: credits)
+            default: return HTTPReply(status: 200, body: Data("{}".utf8))
+            }
+        }
+
+        // Act
+        let outcome = await fx.accounts.connect(now: moment)
+        let subtitles = Dictionary(uniqueKeysWithValues: outcome.snapshot.cards.map { ($0.id, $0.subtitle) })
+
+        // Assert: Colliding prefixes extend to shortest unique length; non-colliding fallback uses full stripped ID.
+        XCTAssertEqual(subtitles["org-abcd1111"], "Personal · abcd1")
+        XCTAssertEqual(subtitles["org-abcd2222"], "Personal · abcd2")
+        XCTAssertEqual(subtitles["org-wxyz"], "wxyz")
+        XCTAssertEqual(subtitles["org-wxyz9"], "wxyz9")
     }
 }

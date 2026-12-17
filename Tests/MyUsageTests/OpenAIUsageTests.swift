@@ -294,6 +294,22 @@ final class OpenAIUsageTests: XCTestCase {
         XCTAssertThrowsError(try OpenAIUsage.credits(from: wrongGrantsType, now: now)) { error in
             XCTAssertEqual(error as? OpenAIUsage.FormatError, OpenAIUsage.FormatError(rule: .openaiCredits))
         }
+        // A present grants object missing `data` (e.g. schema drift `{"items":[...]}` or `{}`) must throw openai_credits,
+        // while omitted `grants`, `grants: null`, `grants: {"data": null}`, and `grants: {"data": []}` remain valid.
+        for missingDataGrants in [#"{"total_available":10.0,"grants":{}}"#,
+                                  #"{"total_available":10.0,"grants":{"items":[{"id":"in_1","grant_amount":10.0,"used_amount":0.0}]}}"#] {
+            XCTAssertThrowsError(try OpenAIUsage.credits(from: Data(missingDataGrants.utf8), now: now)) { error in
+                XCTAssertEqual(error as? OpenAIUsage.FormatError, OpenAIUsage.FormatError(rule: .openaiCredits))
+            }
+        }
+        for validEmptyGrants in [#"{"total_available":10.0}"#,
+                                 #"{"total_available":10.0,"grants":null}"#,
+                                 #"{"total_available":10.0,"grants":{"data":null}}"#,
+                                 #"{"total_available":10.0,"grants":{"data":[]}}"#] {
+            let empty = try OpenAIUsage.credits(from: Data(validEmptyGrants.utf8), now: now)
+            XCTAssertEqual(empty.totalAvailableCents, 1000)
+            XCTAssertTrue(empty.grants.isEmpty)
+        }
         // Embedded control characters in sensitive_id are rejected.
         let badControlSess = Data(#"{"user":{"id":"user-1","session":{"sensitive_id":"sess-abc\u0007def"},"orgs":{"data":[]}}}"#.utf8)
         XCTAssertThrowsError(try OpenAIUsage.login(from: badControlSess)) { error in

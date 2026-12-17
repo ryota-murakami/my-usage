@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// One OpenAI Platform OAuth access token read from a Chrome profile's Local Storage LevelDB store.
@@ -310,11 +311,20 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
 
     /// Reads one profile's `leveldb` folder with up to ``maxSnapshotRetries`` consistency retries against compaction.
     private func readProfile(leveldb: URL, targets: [Data]) -> ProfileRead {
-        let manager = FileManager.default
-        var isDirectory: ObjCBool = false
-        guard manager.fileExists(atPath: leveldb.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+        // Distinguish a genuinely absent LevelDB folder (ENOENT/ENOTDIR) from permission/IO errors (EACCES/EPERM)
+        // that FileManager.fileExists collapses into `false`.
+        var leveldbStat = stat()
+        if stat(leveldb.path, &leveldbStat) != 0 {
+            let err = errno
+            if err == ENOENT || err == ENOTDIR {
+                return ProfileRead(entry: nil, hadPartialFailure: false)
+            }
+            return ProfileRead(entry: nil, hadPartialFailure: true)
+        }
+        guard (leveldbStat.st_mode & S_IFMT) == S_IFDIR else {
             return ProfileRead(entry: nil, hadPartialFailure: false)
         }
+        let manager = FileManager.default
 
         for attempt in 0..<Self.maxSnapshotRetries {
             var best: ResolvedEntry?
@@ -323,7 +333,8 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
             let manifest: ManifestSnapshot?
 
             let currentURL = leveldb.appendingPathComponent("CURRENT")
-            if manager.fileExists(atPath: currentURL.path) {
+            var currentStat = stat()
+            if stat(currentURL.path, &currentStat) == 0 {
                 switch loadManifestSnapshot(leveldb: leveldb, currentURL: currentURL) {
                 case .loaded(let snap):
                     manifest = snap
@@ -335,6 +346,10 @@ struct ChromeLocalStorageReader: OpenAILocalStorageStore {
                     return ProfileRead(entry: nil, hadPartialFailure: true)
                 }
             } else {
+                let err = errno
+                guard err == ENOENT || err == ENOTDIR else {
+                    return ProfileRead(entry: nil, hadPartialFailure: true)
+                }
                 // Freshly created profile without CURRENT/MANIFEST yet: only allow fallback if no .ldb/.sst exists.
                 manifest = nil
             }

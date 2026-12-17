@@ -273,7 +273,10 @@ enum OpenAIUsage {
             } catch {
                 throw FormatError(rule: .openaiCredits)
             }
-            guard container.contains(.data), (try? container.decodeNil(forKey: .data)) != true else {
+            guard container.contains(.data) else {
+                throw FormatError(rule: .openaiCredits)
+            }
+            if (try? container.decodeNil(forKey: .data)) == true {
                 self.data = nil
                 return
             }
@@ -544,6 +547,8 @@ actor OpenAIAccounts: QuotaSource {
 
     /// Maximum extra grace period for best-effort `subscription` metadata after mandatory `credit_grants` completes.
     private static let subscriptionGraceLimit: TimeInterval = 2.5
+    /// Backoff window before silently retrying the same Chrome access token after billing rejects a newly minted session.
+    private static let freshSessionRejectionBackoff: TimeInterval = 60
 
     private let defaults: UserDefaults
     private let secrets: SecretStore
@@ -734,8 +739,9 @@ actor OpenAIAccounts: QuotaSource {
                 }
                 return storeErrorCode(error)
             }
-            // Update (userID, email) atomically as an identity pair: if a different user reconnects a shared org
-            // with email only (no userID), never retain the previous user's userID alongside the new email.
+            // Update (userID, email) atomically as an identity pair: preserve a stored email only when the new login
+            // confirms the exact same userID, and clear both fields when the replacement login carries no identity so
+            // a prior user's Chrome token can never silently hijack a shared org.
             let nextUserID: String?
             let nextEmail: String?
             if let userID {
@@ -745,8 +751,8 @@ actor OpenAIAccounts: QuotaSource {
                 nextUserID = nil
                 nextEmail = email
             } else {
-                nextUserID = known?.userID
-                nextEmail = known?.email
+                nextUserID = nil
+                nextEmail = nil
             }
             let title = nextEmail ?? organization.title ?? known?.name ?? OpenAIUsage.text.name
             let resolvedBadge: String?
@@ -1015,6 +1021,7 @@ actor OpenAIAccounts: QuotaSource {
                 let deadline = clock().addingTimeInterval(Self.pressLimit)
                 var seenTokens: Set<String> = []
                 let uniqueTokens = chromeTokens.filter { seenTokens.insert($0.accessToken).inserted }
+                var hitFreshSessionRejection = false
 
                 for chromeToken in uniqueTokens {
                     guard !remaining.isEmpty else { break }
@@ -1080,6 +1087,12 @@ actor OpenAIAccounts: QuotaSource {
                         let reading: OpenAIUsage.Credits
                         switch creditsOutcome {
                         case .rejected:
+                            // Login succeeded but billing rejected the newly minted session (e.g. propagation lag);
+                            // treat as transient with backoff so a later refresh can retry the same token without
+                            // waiting for Chrome Local Storage to change.
+                            hadTransientFailure = true
+                            tokenHadTransientFailure = true
+                            hitFreshSessionRejection = true
                             break
                         case .forbidden:
                             continue
@@ -1171,6 +1184,10 @@ actor OpenAIAccounts: QuotaSource {
                     if !tokenHadTransientFailure, !remaining.isEmpty {
                         recoveryFailedTokens[tokenDigest, default: []].formUnion(remaining.keys)
                     }
+                }
+                if hitFreshSessionRejection, !remaining.isEmpty {
+                    let backoffUntil = clock().addingTimeInterval(Self.freshSessionRejectionBackoff)
+                    loginRetryAfter = max(loginRetryAfter ?? .distantPast, backoffUntil)
                 }
             }
 
@@ -1484,20 +1501,42 @@ actor OpenAIAccounts: QuotaSource {
                      forKey: Self.listKey)
     }
 
+    /// Returns the shortest prefix (starting at 4 characters) that uniquely identifies each stripped org ID within
+    /// a same-title card group, falling back to the full stripped ID when no shorter prefix is unique.
+    private static func uniqueShortIDs(for strippedIDs: [String]) -> [String] {
+        strippedIDs.enumerated().map { position, id in
+            let maxLen = id.count
+            let startLen = min(4, maxLen)
+            if startLen == maxLen { return id }
+            for len in startLen...maxLen {
+                let candidate = String(id.prefix(len))
+                let collides = strippedIDs.enumerated().contains { otherPosition, otherID in
+                    otherPosition != position && String(otherID.prefix(len)) == candidate
+                }
+                if !collides { return candidate }
+            }
+            return id
+        }
+    }
+
     /// Builds the current ``ProviderSnapshot``, adding organization subtitles when multiple cards share one title.
     ///
-    /// Strips OpenAI's ubiquitous `"org-"` prefix before taking 4 disambiguating ID characters so two organizations
-    /// sharing a title never collapse to `"org-"`.
+    /// Strips OpenAI's ubiquitous `"org-"` prefix and selects the shortest unique ID prefix (at least 4 characters)
+    /// within each same-title group so cards sharing a title and org name never collapse to identical subtitles.
     private func current() -> ProviderSnapshot {
         let accounts = list()
         var cards = accounts.compactMap(\.card)
         let names = Dictionary(accounts.map { ($0.id, $0.name ?? "") }, uniquingKeysWith: { first, _ in first })
         for (title, group) in Dictionary(grouping: cards.indices, by: { cards[$0].title }) where group.count > 1 {
             let groupNames = group.map { names[cards[$0].id] ?? "" }
+            let strippedIDs = group.map { index -> String in
+                let rawID = cards[index].id
+                return rawID.hasPrefix("org-") ? String(rawID.dropFirst(4)) : rawID
+            }
+            let shortIDs = Self.uniqueShortIDs(for: strippedIDs)
             for (position, index) in group.enumerated() {
                 let name = groupNames[position]
-                let rawID = cards[index].id
-                let shortID = rawID.hasPrefix("org-") ? String(rawID.dropFirst(4).prefix(4)) : String(rawID.prefix(4))
+                let shortID = shortIDs[position]
                 if name.isEmpty || name == title {
                     cards[index].subtitle = shortID
                 } else if groupNames.filter({ $0 == name }).count > 1 {

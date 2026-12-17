@@ -133,14 +133,15 @@ final class ChromeLocalStorageTests: XCTestCase {
         return out
     }
 
-    /// Builds a valid `.ldb` SSTable with explicit data blocks (allowing multi-block same-key tests).
+    /// Builds a valid `.ldb` SSTable with explicit data blocks and optional custom index separators.
     private func buildSSTable(
-        blocks: [(entries: [(key: Data, value: Data)], compression: UInt8, corruptCRC: Bool)]
+        blocks: [(entries: [(key: Data, value: Data)], compression: UInt8, corruptCRC: Bool)],
+        separators: [Data?] = []
     ) -> Data {
         var file = Data()
         var indexEntries: [(key: Data, value: Data)] = []
 
-        for block in blocks {
+        for (index, block) in blocks.enumerated() {
             let rawBlock = encodeBlock(entries: block.entries)
             let offset = UInt64(file.count)
             let encoded = encodeSSTableBlock(rawBlock, compression: block.compression, corruptCRC: block.corruptCRC)
@@ -150,7 +151,8 @@ final class ChromeLocalStorageTests: XCTestCase {
             var handle = Data()
             appendVarint(offset, to: &handle)
             appendVarint(size, to: &handle)
-            let separator = block.entries.last?.key ?? Data()
+            let customSeparator = index < separators.count ? separators[index] : nil
+            let separator = customSeparator ?? block.entries.last?.key ?? Data()
             indexEntries.append((key: separator, value: handle))
         }
 
@@ -514,16 +516,21 @@ final class ChromeLocalStorageTests: XCTestCase {
         let beforeKey = Data("_https://a.example.invalid\u{00}\u{01}k".utf8)
         let afterKey = Data("_https://z.example.invalid\u{00}\u{01}k".utf8)
 
-        // Block 0: unrelated beforeKey; Block 1: target key seq 20 (ends with target key);
-        // Block 2: target key seq 10 + afterKey (same user key spans blocks 1 and 2).
-        let sstable = buildSSTable(blocks: [
-            (entries: [(encodeInternalKey(userKey: beforeKey, seq: 1, valueType: 1), Data([0x01]))], compression: 1, corruptCRC: false),
-            (entries: [(encodeInternalKey(userKey: keyUTF8, seq: 20, valueType: 1), localStorageValueUTF8(accessToken: newerToken))], compression: 1, corruptCRC: false),
-            (entries: [
-                (encodeInternalKey(userKey: keyUTF8, seq: 10, valueType: 1), localStorageValueUTF8(accessToken: olderToken)),
-                (encodeInternalKey(userKey: afterKey, seq: 2, valueType: 1), Data([0x01]))
-            ], compression: 1, corruptCRC: false)
-        ])
+        // Block 0: unrelated beforeKey with index separator (keyUTF8, seq 99) — valid LevelDB internal-key order
+        //   (beforeKey, 1) < (keyUTF8, 99) < (keyUTF8, 20), routing the seek to Block 0 first with zero matches;
+        // Block 1: first actual match (keyUTF8, seq 20);
+        // Block 2: older Put (keyUTF8, seq 10) + afterKey. Stopping after Block 0 returns [] and fails this test.
+        let sstable = buildSSTable(
+            blocks: [
+                (entries: [(encodeInternalKey(userKey: beforeKey, seq: 1, valueType: 1), Data([0x01]))], compression: 1, corruptCRC: false),
+                (entries: [(encodeInternalKey(userKey: keyUTF8, seq: 20, valueType: 1), localStorageValueUTF8(accessToken: newerToken))], compression: 1, corruptCRC: false),
+                (entries: [
+                    (encodeInternalKey(userKey: keyUTF8, seq: 10, valueType: 1), localStorageValueUTF8(accessToken: olderToken)),
+                    (encodeInternalKey(userKey: afterKey, seq: 2, valueType: 1), Data([0x01]))
+                ], compression: 1, corruptCRC: false)
+            ],
+            separators: [encodeInternalKey(userKey: keyUTF8, seq: 99, valueType: 1), nil, nil]
+        )
         try sstable.write(to: leveldb.appendingPathComponent("000001.ldb"))
         try writeManifest(in: leveldb, edits: [
             buildVersionEdit(logNumber: 2, newFiles: [(0, 1, UInt64(sstable.count))])
@@ -1141,5 +1148,26 @@ final class ChromeLocalStorageTests: XCTestCase {
         } catch let error as ChromeStoreError {
             XCTAssertEqual(error, .dataBlocked)
         }
+    }
+
+    // Value: protects=an unreadable/non-traversable Local Storage directory inside a visible profile reports
+    //   hadPartialFailure=true instead of collapsing into a clean miss via FileManager.fileExists;
+    //   fails_when=chmod 000 on Local Storage silently returns empty tokens with hadPartialFailure=false;
+    //   seam=none; no_claim=real macOS TCC denial on parent root
+    func testNonTraversableLocalStorageDirectoryReportsPartialFailure() async throws {
+        // Arrange
+        let root = try makeTempRoot()
+        let leveldb = try makeProfileLevelDB(root: root, name: "Default")
+        let localStorageDir = leveldb.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: localStorageDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: localStorageDir.path) }
+        let reader = ChromeLocalStorageReader(homes: [], extraDataFolders: { [root] })
+
+        // Act
+        let scan = try await reader.tokens(origin: origin, key: storageKey, now: now)
+
+        // Assert
+        XCTAssertEqual(scan.tokens, [])
+        XCTAssertTrue(scan.hadPartialFailure)
     }
 }
