@@ -231,6 +231,12 @@ enum ProviderRule: String, CaseIterable {
     case vercelCredits = "vercel_credits"
     /// CodeRabbit CLI's `usage --agent` output did not contain a valid `status`/`usage` JSON payload.
     case codeRabbitCLIResponse = "coderabbit_cli_response"
+    /// OpenAI's `onboarding/login` reply did not contain a valid `sess-...` token and organization list.
+    case openaiLogin = "openai_login"
+    /// OpenAI's `credit_grants` reply did not contain a valid `total_available` balance or grant list container.
+    case openaiCredits = "openai_credits"
+    /// An OpenAI credit grant's `grant_amount` or `used_amount` is missing, negative, non-finite, or out of bounds.
+    case openaiGrantAmount = "openai_grant_amount"
 }
 
 /// Formats and colour rules shared by every provider card.

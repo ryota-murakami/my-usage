@@ -1537,6 +1537,60 @@ private final class DiagnosticSink {
         XCTAssertEqual(cleanedUp, [isolatedDir])
     }
 
+    // Value: protects=isolated Chrome watch leaves `seen` unlatched on a retryable partial read (.unexpected with
+    //   launchIsolatedSignIn == true) so the next poll retries the exact same stamp without stalling for 5 minutes;
+    //   fails_when=watchIsolatedSignIn latches `seen` before connectIsolated returns and never retries a settled stamp;
+    //   seam=ControlledSource; no_claim=NSWorkspace Chrome launch
+    func testIsolatedWatchRetriesSameStampAfterTransientPartialReadUntilSettled() async {
+        // Arrange
+        let source = ControlledSource(connected(["org-a"]))
+        let isolatedDir = URL(fileURLWithPath: "/tmp/isolated-retry-dir")
+        let model = ProviderModel(
+            source: source, text: OpenAIUsage.text, openInChrome: { _ in .notInstalled },
+            prepareIsolatedDirectory: { isolatedDir },
+            openIsolatedInChrome: { _, _ in .opened },
+            cleanupIsolatedDirectory: { _ in },
+            openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await model.restore().value
+
+        // Act 1: Press Add Account -> opens isolated Chrome watch.
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(
+            snapshot: connected(["org-a"]),
+            result: .renewed(count: 1, unchecked: 0),
+            launchIsolatedSignIn: true
+        ))
+        await press.value
+        await settle { model.waitingForSignIn }
+
+        // Act 2: Isolated stamp settles once -> first connectIsolated returns retryable partial read (launchIsolatedSignIn: true).
+        source.setIsolatedStamp("stamp-settled", in: isolatedDir)
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(
+            snapshot: connected(["org-a"]),
+            result: .unexpected(code: ChromeCookieReader.loadFailedCode),
+            launchIsolatedSignIn: true
+        ))
+
+        // Act 3: Without changing the stamp, watcher MUST poll connectIsolated a second time and finish on .added.
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(
+            snapshot: connected(["org-a", "org-b"]),
+            result: .added(count: 1, overLimit: 0, unchecked: 0)
+        ))
+        await settle { !model.waitingForSignIn }
+
+        // Assert
+        XCTAssertEqual(source.calls, [
+            "snapshot", "connect", "connectIsolated:isolated-retry-dir", "connectIsolated:isolated-retry-dir"
+        ])
+        XCTAssertEqual(model.cards.map(\.id), ["org-a", "org-b"])
+        XCTAssertEqual(model.notice, "Added 1 account.")
+    }
+
     // Value: protects=when CodeRabbit CLI is missing, Connect CodeRabbit CLI offers Install CodeRabbit CLI and opens
     //   docs.coderabbit.ai/cli/overview in the system default browser even when Google Chrome is absent;
     //   fails_when=cliMissing shows a generic unavailability error or requires Chrome; why_new=CodeRabbit CLI (#69);
@@ -1769,6 +1823,56 @@ private final class DiagnosticSink {
 
         // Assert
         XCTAssertEqual(source.calls, ["snapshot", "refresh:popover"])
+    }
+
+    // Value: protects=OpenAI noReadableOrganization notice names OpenAI and platform.openai.com (while Claude Console
+    //   keeps platform.claude.com), OpenAI signInEnded caption guides isolated re-sign-in, and OpenAI removal titles
+    //   read "Remove OpenAI (<title>)"; fails_when=OpenAI shows Claude Console wording or collides in the ... menu;
+    //   no_claim=AppKit menu rendering (model & caption contracts only)
+    func testOpenAINoticeCaptionAndDistinctRemovalTitles() async {
+        // Arrange
+        let openAISource = ControlledSource(ProviderSnapshot(
+            cards: [QuotaCard(id: "shared-id", title: "owner@example.invalid", badge: "Tier 4", lines: [], retrieved: Date())],
+            problems: [:],
+            connected: true
+        ))
+        let consoleSource = ControlledSource(ProviderSnapshot(
+            cards: [QuotaCard(id: "shared-id", title: "owner@example.invalid", badge: nil, lines: [], retrieved: Date())],
+            problems: [:],
+            connected: true
+        ))
+        let openAIModel = ProviderModel(source: openAISource, text: OpenAIUsage.text, openInChrome: { _ in .opened },
+                                        openSettings: { _ in true }, version: "1.12.5", recordDiagnostic: { _ in })
+        let consoleModel = ProviderModel(source: consoleSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+                                         openSettings: { _ in true }, version: "1.12.5", recordDiagnostic: { _ in })
+        await openAIModel.restore().value
+        await consoleModel.restore().value
+        let openAIRemovals = openAIModel.removals.map(\.title)
+        let consoleRemovals = consoleModel.removals.map(\.title)
+
+        // Act
+        let openAIPress = openAIModel.connect()
+        await settle { openAISource.pendingConnects == 1 }
+        openAISource.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noReadableOrganization))
+        await openAIPress.value
+
+        let consolePress = consoleModel.connect()
+        await settle { consoleSource.pendingConnects == 1 }
+        consoleSource.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noReadableOrganization))
+        await consolePress.value
+
+        let openAICaption = ProviderModel.caption(for: .signInEnded, provider: OpenAIUsage.text.name,
+                                                  button: OpenAIUsage.text.button)
+
+        // Assert
+        XCTAssertEqual(openAIModel.notice,
+                       "This sign-in has no OpenAI organization whose billing it can read. Create one at platform.openai.com, or sign in to the account that has one.")
+        XCTAssertEqual(consoleModel.notice,
+                       "This sign-in has no Claude Console organization whose billing it can read. Create one at platform.claude.com, or sign in to the account that has one.")
+        XCTAssertEqual(openAICaption,
+                       "Sign-in ended (signing out on platform.openai.com ends that session). Press Add Account to sign in again in a separate Chrome window.")
+        XCTAssertEqual(openAIRemovals, ["Remove OpenAI (owner@example.invalid)"])
+        XCTAssertEqual(consoleRemovals, ["Remove owner@example.invalid"])
     }
 
     /// Lays the popover out off screen and returns the height it settles at.

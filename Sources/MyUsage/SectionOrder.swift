@@ -19,7 +19,8 @@ enum SectionOrder {
         ClaudeConsole.text.logName,
         MuseUsage.text.logName,
         AntigravityUsage.text.logName,
-        VercelUsage.text.logName
+        VercelUsage.text.logName,
+        OpenAIUsage.text.logName
     ]
 
     /// Reconciles a persisted section order against the currently available section IDs.

@@ -434,6 +434,14 @@ protocol SecretStore: Sendable {
     func load(_ account: String) throws -> Data?
     /// Stores the data under `account`, replacing an item of that name.
     func save(_ data: Data, account: String, label: String) throws
+    /// Updates an existing item in place without prompting macOS, never deleting or creating an item.
+    ///
+    /// Used by background silent recovery so a locked login keychain or an item written by another signature is
+    /// preserved intact instead of triggering a prompt or a delete+add fallback.
+    ///
+    /// - Throws: ``VaultError/locked`` when macOS would have to ask, or ``VaultError/failed(code:)`` when the item
+    ///   is missing (`keychain:missing`) or update fails otherwise.
+    func updateSilently(_ data: Data, account: String, label: String) throws
     func delete(_ account: String) throws
 }
 
@@ -444,6 +452,12 @@ final class MemorySecretStore: SecretStore, @unchecked Sendable {
 
     func load(_ account: String) throws -> Data? { lock.withLock { items[account] } }
     func save(_ data: Data, account: String, label: String) throws { lock.withLock { items[account] = data } }
+    func updateSilently(_ data: Data, account: String, label: String) throws {
+        try lock.withLock {
+            guard items[account] != nil else { throw VaultError.failed(code: "keychain:missing") }
+            items[account] = data
+        }
+    }
     func delete(_ account: String) throws { lock.withLock { items[account] = nil } }
 }
 
@@ -552,6 +566,31 @@ struct KeychainSecretStore: SecretStore {
             if status != errSecItemNotFound { try delete(account) }
         }
         try add(data, account: account, label: label)
+    }
+
+    /// Updates an existing Keychain item in place with macOS prompts forbidden.
+    ///
+    /// Unlike ``save(_:account:label:)``, this never falls back to `delete` + `add`, so a background silent recovery
+    /// pass can neither prompt macOS nor destroy an item belonging to a locked keychain or another build.
+    ///
+    /// - Parameters:
+    ///   - data: New opaque credential bytes to store.
+    ///   - account: The Keychain account identifier to update.
+    ///   - label: Human-readable Keychain label.
+    /// - Throws: ``VaultError/locked`` when macOS forbids silent update, `keychain:missing` when no item exists, or
+    ///   `keychain:update:<status>` for any other Security framework status.
+    func updateSilently(_ data: Data, account: String, label: String) throws {
+        let status = keychain.update(silent(account), [kSecValueData as String: data, kSecAttrLabel as String: label])
+        switch status {
+        case errSecSuccess:
+            return
+        case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
+            throw VaultError.locked
+        case errSecItemNotFound:
+            throw VaultError.failed(code: "keychain:missing")
+        default:
+            throw VaultError.failed(code: "keychain:update:\(status)")
+        }
     }
 
     private func add(_ data: Data, account: String, label: String) throws {

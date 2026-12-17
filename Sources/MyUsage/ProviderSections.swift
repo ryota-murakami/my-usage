@@ -405,7 +405,19 @@ extension ProviderAccent {
         case .green: return .green
         case .teal: return .teal
         case .orange: return .orange
+        case .mint: return .mint
         }
+    }
+
+    /// Foreground color for small 10pt badge text inside tinted capsules.
+    ///
+    /// System `.mint` is bright on macOS Light appearance (~2.1:1 against light surfaces), so Light mode deepens
+    /// `.mint` text to an accessible emerald-mint (~5.0:1) while keeping Dark mode vibrant.
+    func badgeForeground(for colorScheme: ColorScheme) -> Color {
+        if self == .mint, colorScheme == .light {
+            return Color(red: 0.0, green: 0.49, blue: 0.46)
+        }
+        return color
     }
 }
 
@@ -423,6 +435,7 @@ struct QuotaCardView: View {
     var gaugeMode: PopoverAppearance.GaugeMode = .used
     /// Passed through to spend charts so each popover open resets hover selection to peak spend.
     var visitID: Int = 0
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -445,7 +458,7 @@ struct QuotaCardView: View {
                     Spacer(minLength: 4)
                     if let badge = card.badge, !badge.isEmpty {
                         Text(badge)
-                            .font(.system(size: 10, weight: .semibold)).foregroundStyle(accent.color)
+                            .font(.system(size: 10, weight: .semibold)).foregroundStyle(accent.badgeForeground(for: colorScheme))
                             .lineLimit(1)
                             .padding(.horizontal, 6).padding(.vertical, 1)
                             .background(Capsule().fill(accent.color.opacity(0.14)))

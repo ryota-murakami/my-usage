@@ -665,8 +665,66 @@ import XCTest
         try snapshot(quiet, hub: cliExpiredHub, named: "65-coderabbit-cli-signin-ended-classic-light", in: folder,
                      theme: .classic)
 
+        // OpenAI API credit & grant balance tracking (#83): multi-grant mint card (including 72h urgent expiry),
+        // Used/Remaining & Light/Dark & Classic/Liquid Glass, sign-in-ended stale card, and full 7-section popover.
+        let openAICredits = OpenAIUsage.Credits(totalAvailableCents: 19_690, grants: [
+            OpenAIUsage.Grant(
+                id: "chatgpt_api_credits_promo_1", label: "ChatGPT credit",
+                grantAmountCents: 10_000, remainingCents: 8_240, usedPercent: 17.6,
+                effectiveAt: moment.addingTimeInterval(-7 * 86_400),
+                expiresAt: moment.addingTimeInterval(36 * 3_600), // < 72h orange expiry warning
+                promotional: true
+            ),
+            OpenAIUsage.Grant(
+                id: "chatgpt_api_credits_promo_2", label: "ChatGPT credit",
+                grantAmountCents: 10_000, remainingCents: 10_000, usedPercent: 0,
+                effectiveAt: moment.addingTimeInterval(-2 * 86_400),
+                expiresAt: moment.addingTimeInterval(27 * 86_400 + 11 * 3_600),
+                promotional: true
+            ),
+            OpenAIUsage.Grant(
+                id: "in_purchased_1", label: "Purchased credit",
+                grantAmountCents: 3_000, remainingCents: 1_450, usedPercent: 51.67,
+                effectiveAt: moment.addingTimeInterval(-30 * 86_400),
+                expiresAt: moment.addingTimeInterval(163 * 86_400),
+                promotional: false
+            )
+        ])
+        let openAICard = OpenAIUsage.card(id: "org-fake1234", title: "owner@example.invalid",
+                                          badge: "Tier 4", credits: openAICredits, now: moment)
+        let openAIConnectedHub = ProviderHub(models: [
+            await makeProvider(OpenAIUsage.text, ControlledSource(
+                ProviderSnapshot(cards: [openAICard], problems: [:], connected: true)
+            ))
+        ])
+        openAIConnectedHub.visibleHeight = nil
+        try snapshot(quiet, hub: openAIConnectedHub, named: "66-openai-connected-used-liquid-glass-dark", in: folder,
+                     dark: true, theme: .liquidGlass, gaugeMode: .used)
+        try snapshot(quiet, hub: openAIConnectedHub, named: "67-openai-connected-remaining-liquid-glass-light", in: folder,
+                     theme: .liquidGlass, gaugeMode: .remaining)
+        try snapshot(quiet, hub: openAIConnectedHub, named: "68-openai-connected-classic-dark", in: folder,
+                     dark: true, theme: .classic, gaugeMode: .used)
+
+        let openAIExpiredHub = ProviderHub(models: [
+            await makeProvider(OpenAIUsage.text, ControlledSource(
+                ProviderSnapshot(cards: [openAICard], problems: ["org-fake1234": .signInEnded], connected: true)
+            ))
+        ])
+        openAIExpiredHub.visibleHeight = nil
+        try snapshot(quiet, hub: openAIExpiredHub, named: "69-openai-signin-ended-liquid-glass-dark", in: folder,
+                     dark: true, theme: .liquidGlass)
+
+        let fullSevenHub = ProviderHub(models: fullSixHub.models + [
+            await makeProvider(OpenAIUsage.text, ControlledSource(
+                ProviderSnapshot(cards: [openAICard], problems: [:], connected: true)
+            ))
+        ])
+        fullSevenHub.visibleHeight = nil
+        try snapshot(quiet, hub: fullSevenHub, named: "70-all-seven-providers-liquid-glass-dark", in: folder,
+                     dark: true, theme: .liquidGlass, gaugeMode: .used)
+
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 65)
+        XCTAssertEqual(written.count, 70)
     }
 }
