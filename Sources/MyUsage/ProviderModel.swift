@@ -75,6 +75,21 @@ struct ProviderEvent: Equatable, Sendable {
     var detail: String?
 }
 
+/// How an isolated Chrome sign-in directory is prepared, watched, and retired for a ``QuotaSource``.
+enum IsolatedSignInMode: Equatable, Sendable {
+    /// Creates a fresh ephemeral `<UUID>` directory per press and deletes it once unlocked (OpenAI).
+    case ephemeral
+    /// Reuses one named persistent directory across presses, clears only `clearCookieHosts` from its SQLite cookie
+    /// stores while unlocked before launch, syncs 1Password Native Messaging, and never deletes the directory
+    /// (Claude Console).
+    case persistent(name: String, clearCookieHosts: [String], waitLimit: TimeInterval)
+
+    var isPersistent: Bool {
+        if case .persistent = self { return true }
+        return false
+    }
+}
+
 /// What a press or a refresh returns: the state to show and the events to log.
 struct ProviderOutcome: Sendable {
     var snapshot: ProviderSnapshot
@@ -131,6 +146,9 @@ protocol QuotaSource: Sendable {
     /// opt in; Local Storage providers (OpenAI) leave Chrome's default cookie protection enabled.
     nonisolated var needsLegacyCookieEncryptionForIsolatedSignIn: Bool { get }
 
+    /// Whether isolated Chrome sign-in uses an ephemeral `<UUID>` folder or a persistent named profile.
+    nonisolated var isolatedSignInMode: IsolatedSignInMode { get }
+
     /// Whether the provider's Connect press uses an interactive browser + pasted-code CLI login (Antigravity) rather
     /// than reading Chrome's cookie store.
     nonisolated var supportsInteractiveCodeSignIn: Bool { get }
@@ -167,6 +185,8 @@ extension QuotaSource {
     }
 
     nonisolated var needsLegacyCookieEncryptionForIsolatedSignIn: Bool { false }
+
+    nonisolated var isolatedSignInMode: IsolatedSignInMode { .ephemeral }
 
     nonisolated var supportsInteractiveCodeSignIn: Bool { false }
 
@@ -321,6 +341,7 @@ enum ProviderOffer: Equatable {
     private let now: () -> Date
     private let openInChrome: (URL) async -> ChromeOpening
     private let prepareIsolatedDirectory: () throws -> URL
+    private let preparePersistentDirectory: (String, [String]) async throws -> URL
     private let openIsolatedInChrome: (URL, URL, Bool) async -> IsolatedChromeOpening
     private let terminateIsolatedChrome: (IsolatedChromeProcess?, URL) -> Void
     private let cleanupIsolatedDirectory: (URL, IsolatedChromeProcess?, Bool) -> Void
@@ -331,8 +352,11 @@ enum ProviderOffer: Equatable {
     private let recordDiagnostic: (UsageReadDiagnostic) -> Void
     /// How often the sign-in watch reads Chrome's cookie-file token.
     private let signInPollInterval: TimeInterval
-    /// How long the sign-in watch waits for the owner before it gives up and shows the old step.
-    private let signInWaitLimit: TimeInterval
+    /// Explicit wait limit override (used by tests); `nil` lets persistent profiles use their own wait limit and
+    /// defaults all other watches to 5 minutes.
+    private let signInWaitLimitOverride: TimeInterval?
+    /// Standard wait limit for non-persistent sign-in watches.
+    private var signInWaitLimit: TimeInterval { signInWaitLimitOverride ?? 5 * 60 }
 
     private var task: Task<Void, Never>?
     private var refreshGeneration = 0
@@ -352,8 +376,15 @@ enum ProviderOffer: Equatable {
     private var reopening = false
     /// The watch that waits for the owner's sign-in after a press found none; `nil` when none runs.
     private var signInWatch: Task<Void, Never>?
-    /// Isolated Chrome `--user-data-dir` currently watched by ``signInWatch``, cleaned up once unlocked.
+    /// Cancelled sign-in watch still draining (for example an in-flight persistent profile preparation holding `flock`),
+    /// awaited before a subsequent persistent prepare starts.
+    private var drainingSignInWatch: Task<Void, Never>?
+    /// Monotonic token distinguishing isolated watch generations even when a persistent profile reuses one path.
+    private var isolatedWatchGeneration: UInt64 = 0
+    /// Isolated Chrome `--user-data-dir` currently watched by ``signInWatch``.
     private var activeIsolatedDirectory: URL?
+    /// Whether ``activeIsolatedDirectory`` is a persistent named profile (never deleted on finish/cancel/timeout).
+    private var activeIsolatedIsPersistent = false
     /// Kernel-verified handle of the isolated Chrome instance currently launched for ``activeIsolatedDirectory``.
     private var activeIsolatedProcess: IsolatedChromeProcess?
     /// Continuation feeding the pasted OAuth code/URL to an active interactive CLI sign-in.
@@ -381,13 +412,14 @@ enum ProviderOffer: Equatable {
              IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 60)
              return try IsolatedChromeSignIn.createDirectory()
          },
-         openIsolatedInChrome: @escaping (URL, URL, Bool) async -> IsolatedChromeOpening = { url, dir, disableProtection in
-             await IsolatedChromeSignIn.open(
-                 url,
-                 userDataDirectory: dir,
-                 disableUserDataDirCookieProtection: disableProtection
+         preparePersistentDirectory: @escaping (String, [String]) async throws -> URL = { name, clearCookieHosts in
+             IsolatedChromeSignIn.pruneStaleDirectories(maxAge: 60)
+             return try await IsolatedChromeSignIn.preparePersistentDirectory(
+                 named: name,
+                 clearCookieHosts: clearCookieHosts
              )
          },
+         openIsolatedInChrome: ((URL, URL, Bool) async -> IsolatedChromeOpening)? = nil,
          terminateIsolatedChrome: @escaping (IsolatedChromeProcess?, URL) -> Void = { process, dir in
              _ = IsolatedChromeSignIn.terminateIfOwning(process, userDataDirectory: dir)
          },
@@ -408,14 +440,23 @@ enum ProviderOffer: Equatable {
          version: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
          recordDiagnostic: @escaping (UsageReadDiagnostic) -> Void = { $0.log() },
          signInPollInterval: TimeInterval = 2,
-         signInWaitLimit: TimeInterval = 5 * 60) {
+         signInWaitLimit: TimeInterval? = nil) {
         self.id = text.logName
         self.source = source
         self.text = text
         self.now = now
         self.openInChrome = openInChrome
         self.prepareIsolatedDirectory = prepareIsolatedDirectory
-        self.openIsolatedInChrome = openIsolatedInChrome
+        self.preparePersistentDirectory = preparePersistentDirectory
+        let disableSessionRestore = source.isolatedSignInMode.isPersistent
+        self.openIsolatedInChrome = openIsolatedInChrome ?? { url, dir, disableProtection in
+            await IsolatedChromeSignIn.open(
+                url,
+                userDataDirectory: dir,
+                disableUserDataDirCookieProtection: disableProtection,
+                disableSessionRestore: disableSessionRestore
+            )
+        }
         self.terminateIsolatedChrome = terminateIsolatedChrome
         self.cleanupIsolatedDirectory = cleanupIsolatedDirectory
         self.openSettings = openSettings
@@ -424,7 +465,7 @@ enum ProviderOffer: Equatable {
         self.version = version
         self.recordDiagnostic = recordDiagnostic
         self.signInPollInterval = signInPollInterval
-        self.signInWaitLimit = signInWaitLimit
+        self.signInWaitLimitOverride = signInWaitLimit
         clock = now()
     }
 
@@ -794,7 +835,9 @@ enum ProviderOffer: Equatable {
             // The watch's baseline is taken before the read, so a sign-in Chrome saves while the read runs still
             // changes the token the watch compares against. The watch takes its own token before each of its reads.
             var baseline: String?
-            if !forWatch { baseline = await source.signInStamp() }
+            // Persistent isolated profiles take their own post-clear stamp baseline inside the dedicated profile, so
+            // skip scanning main Chrome's cookie-file metadata on Add Account.
+            if !forWatch, !self.source.isolatedSignInMode.isPersistent { baseline = await source.signInStamp() }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.connect(now: self.now())
             self.show(outcome.snapshot)
@@ -813,18 +856,34 @@ enum ProviderOffer: Equatable {
                 return
             }
             if outcome.launchIsolatedSignIn {
-                do {
-                    let isolatedDir = try self.prepareIsolatedDirectory()
-                    // Leave macOS focus with the launching isolated Chrome window instead of reactivating MyUsage.
-                    self.beginWaitingForIsolatedSignIn(in: isolatedDir)
-                } catch {
-                    let code = storeErrorCode(error)
-                    self.log([ProviderEvent(account: nil, code: .unexpected, detail: "error=\(code)")],
-                             trigger: .signIn, since: begun)
-                    self.settle(.unexpected(code: code))
-                    self.reopening = true
-                    self.onShowRequested?()
-                    self.reopening = false
+                switch self.source.isolatedSignInMode {
+                case .ephemeral:
+                    do {
+                        let isolatedDir = try self.prepareIsolatedDirectory()
+                        // Leave macOS focus with the launching isolated Chrome window instead of reactivating MyUsage.
+                        self.beginWaitingForIsolatedSignIn(
+                            in: isolatedDir,
+                            waitLimit: self.signInWaitLimit,
+                            isPersistent: false,
+                            initialStamp: nil
+                        )
+                    } catch {
+                        let code = storeErrorCode(error)
+                        self.log([ProviderEvent(account: nil, code: .unexpected, detail: "error=\(code)")],
+                                 trigger: .signIn, since: begun)
+                        self.settle(.unexpected(code: code))
+                        self.reopening = true
+                        self.onShowRequested?()
+                        self.reopening = false
+                    }
+                case .persistent(let name, let clearCookieHosts, let persistentWaitLimit):
+                    let effectiveWaitLimit = self.signInWaitLimitOverride ?? persistentWaitLimit
+                    self.beginWaitingForPersistentIsolatedSignIn(
+                        name: name,
+                        clearCookieHosts: clearCookieHosts,
+                        waitLimit: effectiveWaitLimit,
+                        begun: begun
+                    )
                 }
                 return
             }
@@ -890,12 +949,14 @@ enum ProviderOffer: Equatable {
 
     /// Ends the wait with a read's result: the section shows what the press came to, as after an ordinary press.
     private func finishWaiting(settling result: ConnectResult?) {
+        isolatedWatchGeneration &+= 1
         waitingForSignIn = false
         signInWatch = nil
         // Clear isolated ownership immediately so a Cancel call between here and `watchIsolatedSignIn`'s defer cannot
         // invoke a second `cleanupIsolatedDirectory` with `owningProcess: nil`.
         activeIsolatedDirectory = nil
         activeIsolatedProcess = nil
+        activeIsolatedIsPersistent = false
         settle(result)
         reopening = true
         onShowRequested?()
@@ -904,36 +965,126 @@ enum ProviderOffer: Equatable {
 
     /// Ends the wait after the limit: the section shows the old step, so a later press still works.
     private func finishWaitingTimedOut() {
+        isolatedWatchGeneration &+= 1
         waitingForSignIn = false
         signInWatch = nil
-        notice = "MyUsage didn’t find a \(text.name) sign-in in Chrome. Sign in there, then press \(text.button)."
-        offer = .signIn
+        activeIsolatedDirectory = nil
+        activeIsolatedProcess = nil
+        activeIsolatedIsPersistent = false
+        if source.isolatedSignInMode.isPersistent {
+            notice = "MyUsage didn’t find a \(text.name) sign-in in its dedicated Chrome profile. Press \(text.button) to try again."
+            offer = nil
+        } else {
+            notice = "MyUsage didn’t find a \(text.name) sign-in in Chrome. Sign in there, then press \(text.button)."
+            offer = .signIn
+        }
     }
 
-    /// Launches an isolated Chrome `--user-data-dir` window and watches ONLY that directory's cookie database so the
-    /// owner can sign in to an additional account without logging out existing Chrome sessions.
-    private func beginWaitingForIsolatedSignIn(in directory: URL) {
+    /// Launches an ephemeral isolated Chrome `--user-data-dir` window and watches ONLY that directory's cookie
+    /// database so the owner can sign in to an additional account without logging out existing Chrome sessions.
+    private func beginWaitingForIsolatedSignIn(
+        in directory: URL,
+        waitLimit: TimeInterval,
+        isPersistent: Bool,
+        initialStamp: String?
+    ) {
+        isolatedWatchGeneration &+= 1
+        let watchToken = isolatedWatchGeneration
         waitingForSignIn = true
         activeIsolatedDirectory = directory
         activeIsolatedProcess = nil
+        activeIsolatedIsPersistent = isPersistent
         notice = ""
         offer = nil
         signInWatch = Task { [weak self] in
-            await self?.watchIsolatedSignIn(in: directory)
+            await self?.watchIsolatedSignIn(
+                in: directory,
+                watchToken: watchToken,
+                waitLimit: waitLimit,
+                isPersistent: isPersistent,
+                initialStamp: initialStamp
+            )
         }
     }
 
-    private func watchIsolatedSignIn(in directory: URL) async {
+    /// Prepares a named persistent Chrome profile off the main actor (awaiting any draining watch, terminating any
+    /// lingering dedicated Chrome, clearing only target site cookies, and syncing 1Password Native Messaging), then
+    /// captures the post-clear stamp baseline and launches the persistent Chrome window.
+    private func beginWaitingForPersistentIsolatedSignIn(
+        name: String,
+        clearCookieHosts: [String],
+        waitLimit: TimeInterval,
+        begun: UInt64
+    ) {
+        let priorWatch = drainingSignInWatch
+        drainingSignInWatch = nil
+        isolatedWatchGeneration &+= 1
+        let watchToken = isolatedWatchGeneration
+        waitingForSignIn = true
+        activeIsolatedDirectory = nil
+        activeIsolatedProcess = nil
+        activeIsolatedIsPersistent = true
+        notice = ""
+        offer = nil
+        signInWatch = Task { [weak self] in
+            await priorWatch?.value
+            guard let self, !Task.isCancelled, self.waitingForSignIn, self.isolatedWatchGeneration == watchToken else {
+                return
+            }
+            let isolatedDir: URL
+            do {
+                isolatedDir = try await self.preparePersistentDirectory(name, clearCookieHosts)
+            } catch {
+                guard !Task.isCancelled, self.isolatedWatchGeneration == watchToken else { return }
+                let code = storeErrorCode(error)
+                self.isolatedWatchGeneration &+= 1
+                self.waitingForSignIn = false
+                self.signInWatch = nil
+                self.activeIsolatedDirectory = nil
+                self.activeIsolatedProcess = nil
+                self.activeIsolatedIsPersistent = false
+                self.log([ProviderEvent(account: nil, code: .unexpected, detail: "error=\(code)")],
+                         trigger: .signIn, since: begun)
+                self.settle(.unexpected(code: code))
+                self.reopening = true
+                self.onShowRequested?()
+                self.reopening = false
+                return
+            }
+            guard !Task.isCancelled, self.waitingForSignIn, self.isolatedWatchGeneration == watchToken else { return }
+            self.activeIsolatedDirectory = isolatedDir
+            let initialStamp = await self.source.isolatedSignInStamp(in: isolatedDir)
+            guard !Task.isCancelled, self.waitingForSignIn, self.isolatedWatchGeneration == watchToken else { return }
+            await self.watchIsolatedSignIn(
+                in: isolatedDir,
+                watchToken: watchToken,
+                waitLimit: waitLimit,
+                isPersistent: true,
+                initialStamp: initialStamp
+            )
+        }
+    }
+
+    private func watchIsolatedSignIn(
+        in directory: URL,
+        watchToken: UInt64,
+        waitLimit: TimeInterval,
+        isPersistent: Bool,
+        initialStamp: String?
+    ) async {
         var delayCleanup = false
         var launchedProcess: IsolatedChromeProcess? = nil
         defer {
-            if activeIsolatedDirectory == directory {
+            if isolatedWatchGeneration == watchToken {
                 activeIsolatedDirectory = nil
                 activeIsolatedProcess = nil
+                activeIsolatedIsPersistent = false
             }
-            cleanupIsolatedDirectory(directory, launchedProcess, delayCleanup)
+            if !isPersistent {
+                cleanupIsolatedDirectory(directory, launchedProcess, delayCleanup)
+            }
         }
-        guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
+        guard !Task.isCancelled, waitingForSignIn, isolatedWatchGeneration == watchToken else { return }
         // Delay cleanup if Chrome begins booting (including cancel mid-launch) so Chrome can claim/release SingletonLock.
         delayCleanup = true
         let launchResult = await openIsolatedInChrome(
@@ -949,47 +1100,55 @@ enum ProviderOffer: Equatable {
             // while a slow cold-boot Chrome process is still alive before creating `SingletonLock`.
             launchedProcess = process
         }
-        guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
+        guard !Task.isCancelled, waitingForSignIn, isolatedWatchGeneration == watchToken else { return }
         switch launchResult {
         case .opened(let process):
             activeIsolatedProcess = process
         case .notInstalled:
+            isolatedWatchGeneration &+= 1
             waitingForSignIn = false
             signInWatch = nil
+            activeIsolatedDirectory = nil
+            activeIsolatedProcess = nil
+            activeIsolatedIsPersistent = false
             notice = "Google Chrome isn’t installed."
             reopening = true
             onShowRequested?()
             reopening = false
             return
         case .failed:
+            isolatedWatchGeneration &+= 1
             waitingForSignIn = false
             signInWatch = nil
+            activeIsolatedDirectory = nil
+            activeIsolatedProcess = nil
+            activeIsolatedIsPersistent = false
             notice = "Couldn’t open Google Chrome."
             reopening = true
             onShowRequested?()
             reopening = false
             return
         }
-        var seen: String? = nil
-        let deadline = ContinuousClock.now + .seconds(signInWaitLimit)
+        var seen: String? = initialStamp
+        let deadline = ContinuousClock.now + .seconds(waitLimit)
         while !Task.isCancelled, ContinuousClock.now < deadline {
             try? await Task.sleep(nanoseconds: UInt64(signInPollInterval * 1_000_000_000))
-            guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
+            guard !Task.isCancelled, waitingForSignIn, isolatedWatchGeneration == watchToken else { return }
             let current = await source.isolatedSignInStamp(in: directory)
-            guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
+            guard !Task.isCancelled, waitingForSignIn, isolatedWatchGeneration == watchToken else { return }
             guard current != nil, current != seen else { continue }
-            let latched = await startIsolatedWatchPress(in: directory).value
+            let latched = await startIsolatedWatchPress(in: directory, watchToken: watchToken).value
             if latched { seen = current }
-            guard !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory else { return }
+            guard !Task.isCancelled, waitingForSignIn, isolatedWatchGeneration == watchToken else { return }
         }
-        if !Task.isCancelled, waitingForSignIn, activeIsolatedDirectory == directory { finishWaitingTimedOut() }
+        if !Task.isCancelled, waitingForSignIn, isolatedWatchGeneration == watchToken { finishWaitingTimedOut() }
     }
 
-    /// Performs one serialized sign-in check inside `directory` for ``watchIsolatedSignIn(in:)``.
+    /// Performs one serialized sign-in check inside `directory` for ``watchIsolatedSignIn(in:watchToken:waitLimit:isPersistent:initialStamp:)``.
     ///
     /// Returns `true` when the observed stamp settled (clean empty or completed sign-in) and `false` when a
     /// transient read failure asked the watcher to retry the same stamp on the next poll.
-    private func startIsolatedWatchPress(in directory: URL) -> Task<Bool, Never> {
+    private func startIsolatedWatchPress(in directory: URL, watchToken: UInt64) -> Task<Bool, Never> {
         let running = task
         let pendingRemoval = removal
         let priorPress = press
@@ -1013,8 +1172,9 @@ enum ProviderOffer: Equatable {
                     self.busy = self.task != nil
                 }
             }
-            // Recheck watch ownership after queued waits so Cancel never lets a queued child read the isolated directory.
-            guard self.waitingForSignIn, self.activeIsolatedDirectory == directory, !Task.isCancelled else { return true }
+            // Recheck watch generation after queued waits so Cancel or a newer persistent launch never lets a
+            // superseded child read the profile or terminate the newer launch's Chrome instance.
+            guard self.waitingForSignIn, self.isolatedWatchGeneration == watchToken, !Task.isCancelled else { return true }
             if self.pressGeneration == token { self.pressWaits = false }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.connectIsolated(in: directory, now: self.now())
@@ -1025,7 +1185,7 @@ enum ProviderOffer: Equatable {
                 self.pressing = false
                 self.busy = self.task != nil
             }
-            guard self.waitingForSignIn, self.activeIsolatedDirectory == directory else { return true }
+            guard self.waitingForSignIn, self.isolatedWatchGeneration == watchToken else { return true }
             if case .noSignIn = outcome.result { return true }
             if outcome.launchIsolatedSignIn {
                 // Retryable transient partial read: do not latch `seen` so the next poll retries the settled directory.
@@ -1053,18 +1213,24 @@ enum ProviderOffer: Equatable {
     /// Stops waiting for a sign-in and clears the waiting line. Called by the section's Cancel button.
     func cancelWaiting() {
         let activeWatch = signInWatch
+        let wasPersistent = activeIsolatedIsPersistent
+        isolatedWatchGeneration &+= 1
         signInWatch?.cancel()
+        if wasPersistent, let activeWatch {
+            drainingSignInWatch = activeWatch
+        }
         signInWatch = nil
         // Clear ownership immediately so queued watch presses exit before touching Chrome; let `watchIsolatedSignIn`
-        // clean up `dir` in its defer once any in-flight isolated read finishes (or clean up now if no watch runs).
+        // clean up ephemeral `dir` in its defer once any in-flight isolated read finishes (or clean up now if no watch runs).
         if let dir = activeIsolatedDirectory {
             let process = activeIsolatedProcess
             activeIsolatedDirectory = nil
             activeIsolatedProcess = nil
-            if activeWatch == nil {
+            if !wasPersistent, activeWatch == nil {
                 cleanupIsolatedDirectory(dir, process, false)
             }
         }
+        activeIsolatedIsPersistent = false
         waitingForSignIn = false
         notice = ""
         offer = nil
@@ -1303,14 +1469,22 @@ enum ProviderOffer: Equatable {
                 offer = .signIn
             }
         case .signInEnded:
-            notice = "The \(text.name) sign-in in Chrome has ended. Sign in again in Chrome, then press \(text.button)."
-            offer = .signIn
+            if source.isolatedSignInMode.isPersistent {
+                notice = "Sign-in ended. Press \(text.button) to sign in again in MyUsage’s dedicated Chrome profile."
+            } else {
+                notice = "The \(text.name) sign-in in Chrome has ended. Sign in again in Chrome, then press \(text.button)."
+                offer = .signIn
+            }
         case .noReadableOrganization:
             let host = text.signInURL.host ?? text.signInURL.absoluteString
             notice = "This sign-in has no \(text.name) organization whose billing it can read. Create one at \(host), or sign in to the account that has one."
         case .noSignIn:
-            notice = "No \(text.name) sign-in was found in Chrome. Sign in there, then press \(text.button)."
-            offer = .signIn
+            if source.isolatedSignInMode.isPersistent {
+                notice = "No \(text.name) sign-in was found in MyUsage’s dedicated Chrome profile. Press \(text.button) to try again."
+            } else {
+                notice = "No \(text.name) sign-in was found in Chrome. Sign in there, then press \(text.button)."
+                offer = .signIn
+            }
         case .permissionNeeded:
             notice = "MyUsage needs your permission to read the \(text.name) sign-in from Chrome. Press \(text.button) and choose Always Allow."
         case .chromeDataBlocked:
