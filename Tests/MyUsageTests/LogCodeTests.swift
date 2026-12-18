@@ -88,6 +88,7 @@ final class LogCodeTests: XCTestCase {
                        QuotaProblem.unavailable(status: AntigravityUsage.cliMissing).logDetail,
                        QuotaProblem.unavailable(status: AntigravityUsage.cliFailed).logDetail,
                        QuotaProblem.unavailable(status: VercelUsage.tooLargeStatus).logDetail]
+            + ClaudeConsoleAccounts.ExpiryReason.allCases.map(\.logDetail)
 
         // Act
         let missing = written.compactMap { $0 }.filter { detail in
@@ -97,7 +98,8 @@ final class LogCodeTests: XCTestCase {
         // Assert
         XCTAssertEqual(written, ["status=billing_denied", "status=no_api_organization", "status=account_limit",
                                  "status=challenge", "status=429", "status=cli_missing", "status=cli_failed",
-                                 "status=too_large"])
+                                 "status=too_large", "status=http_401", "status=session_invalid",
+                                 "status=session_forbidden", "status=expired_locally", "status=missing_secret"])
         XCTAssertEqual(missing, [], "README.md has no table row for these statuses")
     }
 

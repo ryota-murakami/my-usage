@@ -81,6 +81,8 @@ final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
     private var isolatedAnswers: [URL: Result<[SiteCookieSession], ChromeStoreError>] = [:]
     private var isolatedStamps: [URL: String] = [:]
     private var isolatedCalls: [(URL, Bool)] = []
+    private var safeStorageChecks = 0
+    private var safeStorageError: ChromeStoreError?
     private var partialFailure = false
 
     init(_ sessions: [SiteCookieSession] = [], supportsIsolatedSignIn: Bool = false) {
@@ -98,8 +100,11 @@ final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
 
     /// Every isolated directory read `(directory, interactive)` so far.
     var isolatedReads: [(URL, Bool)] { lock.withLock { isolatedCalls } }
+    /// Number of interactive `ensureSafeStorageAccess()` calls so far.
+    var safeStorageCheckCount: Int { lock.withLock { safeStorageChecks } }
 
     func enableIsolatedSignIn(_ enabled: Bool = true) { lock.withLock { isolatedEnabled = enabled } }
+    func failSafeStorageAccess(_ error: ChromeStoreError?) { lock.withLock { safeStorageError = error } }
     func hold(_ sessions: [SiteCookieSession]) { lock.withLock { answer = .success(sessions) } }
     func fail(_ error: ChromeStoreError) { lock.withLock { answer = .failure(error) } }
     func setPartialFailure(_ failed: Bool) { lock.withLock { partialFailure = failed } }
@@ -146,6 +151,13 @@ final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
 
     func stamp() -> String? { lock.withLock { currentStamp } }
     func stamp(in directory: URL) -> String? { lock.withLock { isolatedStamps[directory.standardizedFileURL] } }
+
+    func ensureSafeStorageAccess() async throws {
+        try lock.withLock {
+            safeStorageChecks += 1
+            if let safeStorageError { throw safeStorageError }
+        }
+    }
 }
 
 /// A secret store in memory that counts its calls and can be made to fail, in place of the Keychain.
@@ -245,22 +257,27 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
     private var log: [String] = []
     private var keptSignIn: ProviderEvent?
     private var currentStamp: String?
+    private var stampReads = 0
     private var isolatedStamps: [URL: String] = [:]
     private let interactiveSignIn: Bool
     private let tokenSignIn: Bool
     private let legacyCookieEncryption: Bool
+    private let signInMode: IsolatedSignInMode
 
     init(_ stored: ProviderSnapshot = ProviderSnapshot(), supportsInteractiveCodeSignIn: Bool = false,
          supportsTokenSignIn: Bool = false,
-         needsLegacyCookieEncryptionForIsolatedSignIn: Bool = false) {
+         needsLegacyCookieEncryptionForIsolatedSignIn: Bool = false,
+         isolatedSignInMode: IsolatedSignInMode = .ephemeral) {
         self.stored = stored
         self.interactiveSignIn = supportsInteractiveCodeSignIn
         self.tokenSignIn = supportsTokenSignIn
         self.legacyCookieEncryption = needsLegacyCookieEncryptionForIsolatedSignIn
+        self.signInMode = isolatedSignInMode
     }
 
     nonisolated var supportsInteractiveCodeSignIn: Bool { interactiveSignIn }
     nonisolated var needsLegacyCookieEncryptionForIsolatedSignIn: Bool { legacyCookieEncryption }
+    nonisolated var isolatedSignInMode: IsolatedSignInMode { signInMode }
     nonisolated var supportsTokenSignIn: Bool { tokenSignIn }
 
     /// Every call so far, in order: `refresh:<trigger>`, `connect`, `connectInteractive`, `connectToken`, `remove:<id>`, `snapshot`.
@@ -282,7 +299,15 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
         lock.withLock { isolatedStamps[directory.standardizedFileURL] = stamp }
     }
 
-    func signInStamp() async -> String? { lock.withLock { currentStamp } }
+    /// How many times ``signInStamp()`` was called on the unscoped main Chrome store.
+    var signInStampCallCount: Int { lock.withLock { stampReads } }
+
+    func signInStamp() async -> String? {
+        lock.withLock {
+            stampReads += 1
+            return currentStamp
+        }
+    }
     func isolatedSignInStamp(in directory: URL) async -> String? {
         lock.withLock { isolatedStamps[directory.standardizedFileURL] }
     }

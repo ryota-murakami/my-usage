@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import MyUsage
 
@@ -742,5 +743,332 @@ final class SiteAccessTests: XCTestCase {
         XCTAssertTrue(lockedBeforeRelease)
         XCTAssertFalse(fm.fileExists(atPath: delayedDir.path))
         XCTAssertFalse(openAI.needsLegacyCookieEncryptionForIsolatedSignIn)
+    }
+
+    // Value: protects=IsolatedChromeSignIn.clearCookies deletes only target base domains & subdomains from SQLite WAL
+    //   databases, truncates Cookies-wal, removes Chrome session-restore folders, preserves unrelated cookies and
+    //   extensions, no-ops on brand-new profiles, refuses locked profiles with .profileInUse, and
+    //   ChromeSiteCookieStore.ensureSafeStorageAccess checks Safe Storage key access off-pool;
+    //   fails_when=Claude session cookies survive via WAL, Google/extension data is wiped, or a locked DB is mutated;
+    //   why_new=Issue #88 persistent Claude Console profile; seam=SQLite3/FakeChrome; no_claim=real Chrome OS-crypt
+    func testClearCookiesDeletesOnlyClaudeDomainsTruncatesWALClearsSessionsAndRefusesLockedProfile() async throws {
+        // Arrange: create a persistent-style profile with WAL-mode Network/Cookies + legacy Cookies, session folders,
+        // an extension file, and mixed Claude + Google + suffix-collision cookies.
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("myusage-clear-cookies-\(UUID().uuidString)", isDirectory: true)
+        let profileDir = root.appendingPathComponent("ClaudeConsole", isDirectory: true)
+        let defaultDir = profileDir.appendingPathComponent("Default", isDirectory: true)
+        let networkDir = defaultDir.appendingPathComponent("Network", isDirectory: true)
+        let sessionsDir = defaultDir.appendingPathComponent("Sessions", isDirectory: true)
+        let sessionStorageDir = defaultDir.appendingPathComponent("Session Storage", isDirectory: true)
+        let extensionDir = defaultDir.appendingPathComponent("Extensions/1password", isDirectory: true)
+        try fm.createDirectory(at: networkDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sessionStorageDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: extensionDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        try Data("tab-state".utf8).write(to: sessionsDir.appendingPathComponent("Session_1"))
+        try Data("ldb-state".utf8).write(to: sessionStorageDir.appendingPathComponent("000001.ldb"))
+        let extManifest = extensionDir.appendingPathComponent("manifest.json")
+        try Data(#"{"name":"1Password"}"#.utf8).write(to: extManifest)
+
+        let hostKeys = [
+            "claude.com",
+            ".claude.com",
+            "platform.claude.com",
+            "claude.ai",
+            "api.anthropic.com",
+            "accounts.google.com",
+            ".google.com",
+            "notclaude.com",
+            "evil-anthropic.com"
+        ]
+        let networkCookiesDB = networkDir.appendingPathComponent("Cookies")
+        let legacyCookiesDB = defaultDir.appendingPathComponent("Cookies")
+        try writeTestCookiesDatabase(at: networkCookiesDB, hostKeys: hostKeys, enableWAL: true)
+        try writeTestCookiesDatabase(at: legacyCookiesDB, hostKeys: hostKeys, enableWAL: false)
+
+        // Brand-new empty profile directory (no Default/ folder yet).
+        let freshDir = root.appendingPathComponent("FreshProfile", isDirectory: true)
+        try fm.createDirectory(at: freshDir, withIntermediateDirectories: true)
+
+        // Locked profile directory held by this live process PID via SingletonLock.
+        let lockedDir = root.appendingPathComponent("LockedProfile", isDirectory: true)
+        let lockedDefault = lockedDir.appendingPathComponent("Default", isDirectory: true)
+        let lockedNetwork = lockedDefault.appendingPathComponent("Network", isDirectory: true)
+        let lockedSessions = lockedDefault.appendingPathComponent("Sessions", isDirectory: true)
+        try fm.createDirectory(at: lockedNetwork, withIntermediateDirectories: true)
+        try fm.createDirectory(at: lockedSessions, withIntermediateDirectories: true)
+        let lockedCookiesDB = lockedNetwork.appendingPathComponent("Cookies")
+        try writeTestCookiesDatabase(at: lockedCookiesDB, hostKeys: ["platform.claude.com", "accounts.google.com"], enableWAL: false)
+        try fm.createSymbolicLink(
+            atPath: lockedDir.appendingPathComponent("SingletonLock").path,
+            withDestinationPath: "localhost-\(getpid())"
+        )
+
+        // Corrupt SQLite file (not a valid DB) -> throws .cookieClearFailed instead of silently skipping cleanup.
+        let corruptDir = root.appendingPathComponent("CorruptProfile", isDirectory: true)
+        let corruptNetwork = corruptDir.appendingPathComponent("Default/Network", isDirectory: true)
+        try fm.createDirectory(at: corruptNetwork, withIntermediateDirectories: true)
+        try Data("not-a-sqlite-database".utf8).write(to: corruptNetwork.appendingPathComponent("Cookies"))
+
+        // Safe Storage access check (allowed vs denied).
+        let allowedChrome = try makeFakeChrome(password: password)
+        let deniedChrome = try makeFakeChrome(password: password)
+        deniedChrome.keychain.answerPrompt(with: errSecAuthFailed)
+
+        // Act
+        try IsolatedChromeSignIn.clearCookies(
+            forBaseDomains: ClaudeConsoleAccounts.persistentCookieClearDomains,
+            in: profileDir
+        )
+        try IsolatedChromeSignIn.clearCookies(
+            forBaseDomains: ClaudeConsoleAccounts.persistentCookieClearDomains,
+            in: freshDir
+        )
+        var lockedError: Error?
+        do {
+            try IsolatedChromeSignIn.clearCookies(
+                forBaseDomains: ClaudeConsoleAccounts.persistentCookieClearDomains,
+                in: lockedDir
+            )
+        } catch {
+            lockedError = error
+        }
+
+        var corruptError: Error?
+        do {
+            try IsolatedChromeSignIn.clearCookies(
+                forBaseDomains: ClaudeConsoleAccounts.persistentCookieClearDomains,
+                in: corruptDir
+            )
+        } catch {
+            corruptError = error
+        }
+
+        try await store(allowedChrome).ensureSafeStorageAccess()
+        var deniedError: Error?
+        do {
+            try await store(deniedChrome).ensureSafeStorageAccess()
+        } catch {
+            deniedError = error
+        }
+
+        // Assert
+        let expectedRemaining = [".google.com", "accounts.google.com", "evil-anthropic.com", "notclaude.com"]
+        XCTAssertEqual(try readHostKeys(from: networkCookiesDB), expectedRemaining)
+        XCTAssertEqual(try readHostKeys(from: legacyCookiesDB), expectedRemaining)
+        let walURL = URL(fileURLWithPath: networkCookiesDB.path + "-wal")
+        let walSize = (try? fm.attributesOfItem(atPath: walURL.path)[.size] as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(walSize, 0, "WAL file must be truncated after clearing cookies so stale frames cannot resurrect them.")
+        XCTAssertFalse(fm.fileExists(atPath: sessionsDir.path))
+        XCTAssertFalse(fm.fileExists(atPath: sessionStorageDir.path))
+        XCTAssertTrue(fm.fileExists(atPath: extManifest.path))
+        XCTAssertEqual(lockedError as? IsolatedSignInError, .profileInUse)
+        XCTAssertEqual(corruptError as? IsolatedSignInError, .cookieClearFailed)
+        XCTAssertEqual(try readHostKeys(from: lockedCookiesDB), ["accounts.google.com", "platform.claude.com"])
+        XCTAssertTrue(fm.fileExists(atPath: lockedSessions.path))
+        XCTAssertEqual(deniedError as? ChromeStoreError, .permissionNeeded)
+    }
+
+    // Value: protects=persistent Chrome profile preparation copies/updates 1Password's Native Messaging manifest,
+    //   survives stale ephemeral directory pruning, and fails closed with .profileInUse when another preparation holds
+    //   its advisory flock lock; fails_when=1Password cannot unlock inside persistent Chrome, pruning deletes
+    //   ClaudeConsole, or two concurrent preparations corrupt the same SQLite database;
+    //   why_new=Issue #88 persistent Claude Console profile; seam=FileManager/flock; no_claim=real 1Password IPC
+    func testPersistentProfileSyncsOnePasswordNativeMessagingSurvivesPruningAndSerializesWithFlock() async throws {
+        // Arrange
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("myusage-persistent-prep-\(UUID().uuidString)", isDirectory: true)
+        let chromeRoot = root.appendingPathComponent("MainChrome", isDirectory: true)
+        let emptyChromeRoot = root.appendingPathComponent("EmptyChrome", isDirectory: true)
+        let sourceHosts = chromeRoot.appendingPathComponent("NativeMessagingHosts", isDirectory: true)
+        let profileRoot = root.appendingPathComponent("ChromeSignIn", isDirectory: true)
+        try fm.createDirectory(at: sourceHosts, withIntermediateDirectories: true)
+        try fm.createDirectory(at: emptyChromeRoot, withIntermediateDirectories: true)
+        try fm.createDirectory(at: profileRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let manifestV1 = Data(#"{"name":"com.1password.1password","path":"/Applications/1Password.app/v1"}"#.utf8)
+        let manifestV2 = Data(#"{"name":"com.1password.1password","path":"/Applications/1Password.app/v2"}"#.utf8)
+        let sourceManifest = sourceHosts.appendingPathComponent(IsolatedChromeSignIn.onePasswordManifestName)
+        try manifestV1.write(to: sourceManifest)
+
+        let staleUUIDDir = profileRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: staleUUIDDir, withIntermediateDirectories: true)
+
+        // Act 1: Prepare persistent profile via preparePersistentDirectory (creates 0700 dir, clears Claude cookies, syncs manifest).
+        let persistentDir = try await IsolatedChromeSignIn.preparePersistentDirectory(
+            named: IsolatedChromeSignIn.claudeConsoleProfileName,
+            clearCookieHosts: ClaudeConsoleAccounts.persistentCookieClearDomains,
+            in: profileRoot,
+            chromeRoot: chromeRoot
+        )
+        let targetManifest = persistentDir
+            .appendingPathComponent("NativeMessagingHosts", isDirectory: true)
+            .appendingPathComponent(IsolatedChromeSignIn.onePasswordManifestName)
+        let syncedV1 = try Data(contentsOf: targetManifest)
+        let manifestPerms = (try fm.attributesOfItem(atPath: targetManifest.path)[.posixPermissions] as? NSNumber)?.intValue
+        let dirPerms = (try fm.attributesOfItem(atPath: persistentDir.path)[.posixPermissions] as? NSNumber)?.intValue
+
+        // Act 2: Update source manifest -> re-sync updates target; absent source is a safe no-op.
+        try manifestV2.write(to: sourceManifest)
+        IsolatedChromeSignIn.syncOnePasswordNativeMessagingHost(into: persistentDir, chromeRoot: chromeRoot)
+        let syncedV2 = try Data(contentsOf: targetManifest)
+
+        let noOpDir = root.appendingPathComponent("NoOpTarget", isDirectory: true)
+        try fm.createDirectory(at: noOpDir, withIntermediateDirectories: true)
+        IsolatedChromeSignIn.syncOnePasswordNativeMessagingHost(into: noOpDir, chromeRoot: emptyChromeRoot)
+
+        // Act 3: Prune stale directories with maxAge: 0 -> ephemeral UUID removed, persistent ClaudeConsole kept.
+        IsolatedChromeSignIn.pruneStaleDirectories(in: profileRoot, maxAge: 0)
+
+        // Act 4: Hold advisory flock on .ClaudeConsole-prepare.lock -> concurrent preparePersistentDirectory throws .profileInUse.
+        let lockPath = profileRoot.appendingPathComponent(".\(IsolatedChromeSignIn.claudeConsoleProfileName)-prepare.lock").path
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
+        var flockError: Error?
+        do {
+            _ = try await IsolatedChromeSignIn.preparePersistentDirectory(
+                named: IsolatedChromeSignIn.claudeConsoleProfileName,
+                clearCookieHosts: ClaudeConsoleAccounts.persistentCookieClearDomains,
+                in: profileRoot,
+                chromeRoot: chromeRoot
+            )
+        } catch {
+            flockError = error
+        }
+        flock(fd, LOCK_UN)
+        close(fd)
+
+        // Act 5: Cancelling preparePersistentDirectory while waiting for a locked profile cancels promptly and releases flock.
+        let lockLink = persistentDir.appendingPathComponent("SingletonLock")
+        try fm.createSymbolicLink(atPath: lockLink.path, withDestinationPath: "localhost-\(getpid())")
+        let start = ContinuousClock.now
+        let cancelTask = Task {
+            try await IsolatedChromeSignIn.preparePersistentDirectory(
+                named: IsolatedChromeSignIn.claudeConsoleProfileName,
+                clearCookieHosts: ClaudeConsoleAccounts.persistentCookieClearDomains,
+                in: profileRoot,
+                chromeRoot: chromeRoot,
+                unlockTimeout: .seconds(10),
+                unlockPollInterval: .milliseconds(50)
+            )
+        }
+        try? await Task.sleep(for: .milliseconds(80))
+        cancelTask.cancel()
+        var cancelError: Error?
+        do {
+            _ = try await cancelTask.value
+        } catch {
+            cancelError = error
+        }
+        let cancelElapsed = ContinuousClock.now - start
+        try? fm.removeItem(at: lockLink)
+
+        // Assert
+        XCTAssertEqual(persistentDir.lastPathComponent, "ClaudeConsole")
+        XCTAssertEqual(dirPerms, 0o700)
+        XCTAssertEqual(syncedV1, manifestV1)
+        XCTAssertEqual(manifestPerms, 0o600)
+        XCTAssertEqual(syncedV2, manifestV2)
+        XCTAssertFalse(fm.fileExists(atPath: noOpDir.appendingPathComponent("NativeMessagingHosts").path))
+        XCTAssertFalse(fm.fileExists(atPath: staleUUIDDir.path))
+        XCTAssertTrue(fm.fileExists(atPath: persistentDir.path))
+        XCTAssertEqual(flockError as? IsolatedSignInError, .profileInUse)
+        XCTAssertTrue(cancelError is CancellationError, "Cancelling preparePersistentDirectory must cancel the detached worker promptly.")
+        XCTAssertLessThan(cancelElapsed, .seconds(2))
+        XCTAssertEqual(storeErrorCode(IsolatedSignInError.profileInUse), "chrome:profile_in_use")
+        XCTAssertEqual(storeErrorCode(IsolatedSignInError.cookieClearFailed), "chrome:cookie_clear_failed")
+    }
+
+    // Value: protects=IsolatedChromeSignIn.launchArguments adds --no-restore-session-state only when requested, and
+    //   processCommandLineHasArgument inspects kernel KERN_PROCARGS2 argv[0..<argc] with exact equality (ignoring
+    //   envp and rejecting prefix collisions such as ClaudeConsole-Backup);
+    //   fails_when=session restore flag leaks to OpenAI or prefix/envp matches terminate an unrelated Chrome instance;
+    //   why_new=Issue #88 persistent Claude Console profile; seam=Process(/bin/sleep); no_claim=real Chrome argv
+    func testLaunchArgumentsDisableSessionRestoreAndProcessCommandLineHasArgumentMatchesExactArgvOnly() throws {
+        // Arrange
+        let url = URL(string: "https://platform.claude.com/settings/billing")!
+        let dir = URL(fileURLWithPath: "/tmp/myusage-argv-test/ClaudeConsole", isDirectory: true)
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        helper.arguments = ["30"]
+        helper.environment = ["MYUSAGE_ENV_ONLY": "--user-data-dir=/env-only-spoof"]
+        try helper.run()
+        defer {
+            if helper.isRunning { helper.terminate() }
+            helper.waitUntilExit()
+        }
+
+        // Act
+        let persistentArgs = IsolatedChromeSignIn.launchArguments(
+            url: url, userDataDirectory: dir, disableUserDataDirCookieProtection: true, disableSessionRestore: true
+        )
+        let ephemeralArgs = IsolatedChromeSignIn.launchArguments(
+            url: url, userDataDirectory: dir, disableUserDataDirCookieProtection: false, disableSessionRestore: false
+        )
+        let matchesExactArg = IsolatedChromeSignIn.processCommandLineHasArgument(helper.processIdentifier, exactArgument: "30")
+        let rejectsPrefixArg = !IsolatedChromeSignIn.processCommandLineHasArgument(helper.processIdentifier, exactArgument: "3")
+        let rejectsEnvSpoof = !IsolatedChromeSignIn.processCommandLineHasArgument(
+            helper.processIdentifier, exactArgument: "--user-data-dir=/env-only-spoof"
+        )
+        let rejectsUnknownArg = !IsolatedChromeSignIn.processCommandLineHasArgument(
+            helper.processIdentifier, exactArgument: "definitely-not-an-arg"
+        )
+        let rejectsZeroPID = !IsolatedChromeSignIn.processCommandLineHasArgument(0, exactArgument: "30")
+
+        // Assert
+        XCTAssertTrue(persistentArgs.contains("--no-restore-session-state"))
+        XCTAssertTrue(persistentArgs.contains("--disable-features=KeychainKeyProviderUserDataDirProtection"))
+        XCTAssertFalse(ephemeralArgs.contains("--no-restore-session-state"))
+        XCTAssertFalse(ephemeralArgs.contains("--disable-features=KeychainKeyProviderUserDataDirProtection"))
+        XCTAssertTrue(matchesExactArg)
+        XCTAssertTrue(rejectsPrefixArg, "Argument match must be exact so prefix siblings like ClaudeConsole-Backup never match.")
+        XCTAssertTrue(rejectsEnvSpoof, "KERN_PROCARGS2 parser must inspect argv[0..<argc] only and ignore envp.")
+        XCTAssertTrue(rejectsUnknownArg)
+        XCTAssertTrue(rejectsZeroPID)
+    }
+
+    private func writeTestCookiesDatabase(at url: URL, hostKeys: [String], enableWAL: Bool) throws {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        if enableWAL {
+            XCTAssertEqual(sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;", nil, nil, nil), SQLITE_OK)
+        }
+        let createSQL = """
+        CREATE TABLE cookies (
+            host_key TEXT NOT NULL,
+            name TEXT NOT NULL,
+            value TEXT NOT NULL
+        );
+        """
+        XCTAssertEqual(sqlite3_exec(db, createSQL, nil, nil, nil), SQLITE_OK)
+        for host in hostKeys {
+            let escaped = host.replacingOccurrences(of: "'", with: "''")
+            XCTAssertEqual(
+                sqlite3_exec(db, "INSERT INTO cookies (host_key, name, value) VALUES ('\(escaped)', 'sessionKey', 'fake');", nil, nil, nil),
+                SQLITE_OK
+            )
+        }
+    }
+
+    private func readHostKeys(from url: URL) throws -> [String] {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT host_key FROM cookies ORDER BY host_key;", -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+        var hosts: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let cString = sqlite3_column_text(stmt, 0) {
+                hosts.append(String(cString: cString))
+            }
+        }
+        return hosts
     }
 }

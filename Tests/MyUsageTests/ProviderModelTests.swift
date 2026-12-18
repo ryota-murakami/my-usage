@@ -2364,6 +2364,310 @@ private final class DiagnosticSink {
         XCTAssertEqual(consoleRemovals, ["Remove owner@example.invalid"])
     }
 
+    // Value: protects=persistent isolated sign-in prepares the named profile before capturing initialStamp (ignoring
+    //   pre-existing cookies until Chrome writes a new sign-in), closes Chrome on capture without ever deleting the
+    //   persistent directory across success, cancel, and timeout; fails_when=stale stamp fires immediate connectIsolated
+    //   or cleanupIsolatedDirectory wipes the user's 1Password/Google persistent profile;
+    //   why_new=Issue #88 persistent Claude Console profile; seam=ControlledSource; no_claim=real Chrome process
+    func testPersistentIsolatedSignInPreparesProfileCapturesPostClearStampAndPreservesDirectory() async {
+        // Arrange 1: Success flow — pre-existing stamp changes during preparePersistentDirectory, watch waits for a NEW
+        // post-launch stamp, adds account, terminates dedicated Chrome, and never calls cleanupIsolatedDirectory.
+        let persistentDir = URL(fileURLWithPath: "/tmp/myusage-persistent-claude-console", isDirectory: true)
+        let handle = IsolatedChromeProcess(processIdentifier: 9091, startTimeSeconds: 1_797_600_001, startTimeMicroseconds: 1)
+        var preparedArgs: [(String, [String])] = []
+        var openedDirs: [(URL, Bool)] = []
+        var terminated: [(IsolatedChromeProcess?, URL)] = []
+        var cleanups: [URL] = []
+        var shows = 0
+        let source = ControlledSource(
+            connected(["org-a"]),
+            needsLegacyCookieEncryptionForIsolatedSignIn: true,
+            isolatedSignInMode: .persistent(
+                name: IsolatedChromeSignIn.claudeConsoleProfileName,
+                clearCookieHosts: ClaudeConsoleAccounts.persistentCookieClearDomains,
+                waitLimit: ClaudeConsoleAccounts.persistentWaitLimit
+            )
+        )
+        source.setIsolatedStamp("pre-clear-stamp", in: persistentDir)
+        let model = ProviderModel(
+            source: source, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            preparePersistentDirectory: { name, hosts in
+                preparedArgs.append((name, hosts))
+                // Simulate clearCookies() mutating Default/Network/Cookies during preparation.
+                source.setIsolatedStamp("post-clear-stamp", in: persistentDir)
+                return persistentDir
+            },
+            openIsolatedInChrome: { _, dir, disableProtection in
+                openedDirs.append((dir, disableProtection))
+                return .opened(handle)
+            },
+            terminateIsolatedChrome: { terminated.append(($0, $1)) },
+            cleanupIsolatedDirectory: { dir, _, _ in cleanups.append(dir) },
+            openSettings: { _ in true }, version: "1.14.0", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        model.onShowRequested = { shows += 1 }
+        await model.restore().value
+
+        // Act 1: Press Add Account -> launches persistent profile and waits without firing on post-clear-stamp.
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), launchIsolatedSignIn: true))
+        await press.value
+        await settle { model.waitingForSignIn && openedDirs.count == 1 }
+        // gstack-timing-ok: verifies one poll cycle against unchanged post-clear-stamp does not trigger connectIsolated.
+        try? await Task.sleep(for: .milliseconds(50))
+        let connectsBeforeNewSignIn = source.pendingConnects
+
+        source.setIsolatedStamp("new-signin-stamp", in: persistentDir)
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(
+            snapshot: connected(["org-a", "org-b"]),
+            result: .added(count: 1, overLimit: 0, unchecked: 0)
+        ))
+        await settle { !model.waitingForSignIn }
+
+        // Arrange 2 & Act 2: Cancel leaves persistent directory untouched (0 cleanupIsolatedDirectory calls, 0 terminates).
+        var cancelCleanups = 0
+        var cancelTerminates = 0
+        let cancelSource = ControlledSource(
+            connected(["org-a"]),
+            needsLegacyCookieEncryptionForIsolatedSignIn: true,
+            isolatedSignInMode: .persistent(
+                name: IsolatedChromeSignIn.claudeConsoleProfileName,
+                clearCookieHosts: ClaudeConsoleAccounts.persistentCookieClearDomains,
+                waitLimit: ClaudeConsoleAccounts.persistentWaitLimit
+            )
+        )
+        let cancelModel = ProviderModel(
+            source: cancelSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            preparePersistentDirectory: { _, _ in persistentDir },
+            openIsolatedInChrome: { _, _, _ in .opened(handle) },
+            terminateIsolatedChrome: { _, _ in cancelTerminates += 1 },
+            cleanupIsolatedDirectory: { _, _, _ in cancelCleanups += 1 },
+            openSettings: { _ in true }, version: "1.14.0", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await cancelModel.restore().value
+        let cancelPress = cancelModel.connect()
+        await settle { cancelSource.pendingConnects == 1 }
+        cancelSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), launchIsolatedSignIn: true))
+        await cancelPress.value
+        await settle { cancelModel.waitingForSignIn }
+        await Task.yield()
+        cancelModel.cancelWaiting()
+        await settle { !cancelModel.waitingForSignIn }
+
+        // Arrange 3 & Act 3: Timeout leaves persistent directory untouched (0 cleanupIsolatedDirectory calls, 0 terminates).
+        var timeoutCleanups = 0
+        var timeoutTerminates = 0
+        let timeoutSource = ControlledSource(
+            connected(["org-a"]),
+            needsLegacyCookieEncryptionForIsolatedSignIn: true,
+            isolatedSignInMode: .persistent(
+                name: IsolatedChromeSignIn.claudeConsoleProfileName,
+                clearCookieHosts: ClaudeConsoleAccounts.persistentCookieClearDomains,
+                waitLimit: ClaudeConsoleAccounts.persistentWaitLimit
+            )
+        )
+        let timeoutModel = ProviderModel(
+            source: timeoutSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            preparePersistentDirectory: { _, _ in persistentDir },
+            openIsolatedInChrome: { _, _, _ in .opened(handle) },
+            terminateIsolatedChrome: { _, _ in timeoutTerminates += 1 },
+            cleanupIsolatedDirectory: { _, _, _ in timeoutCleanups += 1 },
+            openSettings: { _ in true }, version: "1.14.0", recordDiagnostic: { _ in },
+            signInPollInterval: 0.01, signInWaitLimit: 0.04
+        )
+        await timeoutModel.restore().value
+        let timeoutPress = timeoutModel.connect()
+        await settle { timeoutSource.pendingConnects == 1 }
+        timeoutSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), launchIsolatedSignIn: true))
+        await timeoutPress.value
+        await settle { !timeoutModel.waitingForSignIn && !timeoutModel.notice.isEmpty }
+
+        // Assert
+        XCTAssertEqual(preparedArgs.count, 1)
+        XCTAssertEqual(preparedArgs.first?.0, "ClaudeConsole")
+        XCTAssertEqual(preparedArgs.first?.1, ["claude.com", "claude.ai", "anthropic.com"])
+        XCTAssertEqual(openedDirs.map(\.0), [persistentDir])
+        XCTAssertEqual(openedDirs.map(\.1), [true])
+        XCTAssertEqual(connectsBeforeNewSignIn, 0, "Watch must baseline post-clear stamp instead of firing on pre-clear cookies.")
+        XCTAssertEqual(terminated.count, 1)
+        XCTAssertEqual(terminated.first?.0, handle)
+        XCTAssertEqual(terminated.first?.1, persistentDir)
+        XCTAssertEqual(cleanups, [], "Persistent profile directory must never be deleted on capture.")
+        XCTAssertEqual(shows, 1)
+        XCTAssertEqual(model.notice, "Added 1 account.")
+        XCTAssertEqual(cancelCleanups, 0, "Persistent profile directory must never be deleted on cancel.")
+        XCTAssertEqual(cancelTerminates, 0)
+        XCTAssertEqual(timeoutCleanups, 0, "Persistent profile directory must never be deleted on timeout.")
+        XCTAssertEqual(timeoutTerminates, 0)
+        XCTAssertNil(timeoutModel.offer, "Persistent timeout must guide retrying Add Account instead of opening main Chrome.")
+        XCTAssertEqual(
+            timeoutModel.notice,
+            "MyUsage didn’t find a Claude Console sign-in in its dedicated Chrome profile. Press Add Account to try again."
+        )
+        XCTAssertEqual(source.signInStampCallCount, 0, "Persistent mode must never scan main Chrome's cookie-file stamp on Add Account.")
+        XCTAssertEqual(timeoutSource.signInStampCallCount, 0)
+    }
+
+    // Value: protects=superseded persistent Chrome launches on the SAME directory cannot clobber or terminate the newer
+    //   watch generation, and profileInUse / cookieClearFailed errors from preparePersistentDirectory surface exact
+    //   Claude Console captions and reopen the popover without launching Chrome;
+    //   fails_when=same-path collision lets Launch 1 kill Launch 2's Chrome or prep failures show generic error text;
+    //   why_new=Issue #88 persistent watch generation & error mapping; seam=ControlledSource; no_claim=real Chrome process
+    func testSupersededPersistentLaunchGuardsGenerationAndPrepErrorsSurfaceClaudeConsoleCaptions() async {
+        // Arrange 1: Two persistent launches reusing the SAME directory; Launch 1 suspends in openIsolatedInChrome,
+        // is cancelled, and Launch 2 runs on the same path before Launch 1 finally returns .opened(handle1).
+        let sharedDir = URL(fileURLWithPath: "/tmp/myusage-persistent-shared", isDirectory: true)
+        let handle1 = IsolatedChromeProcess(processIdentifier: 9101, startTimeSeconds: 1_797_600_010, startTimeMicroseconds: 1)
+        let handle2 = IsolatedChromeProcess(processIdentifier: 9102, startTimeSeconds: 1_797_600_011, startTimeMicroseconds: 2)
+        var launchAttempt = 0
+        var releaseFirstLaunch: CheckedContinuation<IsolatedChromeOpening, Never>?
+        var terminated: [(IsolatedChromeProcess?, URL)] = []
+        var cleanups = 0
+        let source = ControlledSource(
+            connected(["org-a"]),
+            needsLegacyCookieEncryptionForIsolatedSignIn: true,
+            isolatedSignInMode: .persistent(
+                name: IsolatedChromeSignIn.claudeConsoleProfileName,
+                clearCookieHosts: ClaudeConsoleAccounts.persistentCookieClearDomains,
+                waitLimit: ClaudeConsoleAccounts.persistentWaitLimit
+            )
+        )
+        let model = ProviderModel(
+            source: source, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            preparePersistentDirectory: { _, _ in sharedDir },
+            openIsolatedInChrome: { _, _, _ in
+                launchAttempt += 1
+                if launchAttempt == 1 {
+                    return await withCheckedContinuation { releaseFirstLaunch = $0 }
+                }
+                return .opened(handle2)
+            },
+            terminateIsolatedChrome: { terminated.append(($0, $1)) },
+            cleanupIsolatedDirectory: { _, _, _ in cleanups += 1 },
+            openSettings: { _ in true }, version: "1.14.0", recordDiagnostic: { _ in },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        await model.restore().value
+
+        // Act 1: Launch 1 (suspended) -> Cancel -> Launch 2 (active) -> Launch 1 late completion -> Launch 2 capture.
+        let press1 = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), launchIsolatedSignIn: true))
+        await press1.value
+        await settle { launchAttempt == 1 }
+
+        model.cancelWaiting()
+        let press2 = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), launchIsolatedSignIn: true))
+        await press2.value
+        // Launch 2 awaits Launch 1's drainingSignInWatch before calling preparePersistentDirectory; release Launch 1 now.
+        releaseFirstLaunch?.resume(returning: .opened(handle1))
+        await settle { launchAttempt == 2 && model.waitingForSignIn }
+        source.setIsolatedStamp("launch-2-stamp", in: sharedDir)
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(
+            snapshot: connected(["org-a", "org-b"]),
+            result: .added(count: 1, overLimit: 0, unchecked: 0)
+        ))
+        await settle { !model.waitingForSignIn }
+
+        // Arrange 2 & Act 2: profileInUse error surfaces exact Claude Console caption and reopens popover.
+        let inUseSink = DiagnosticSink()
+        var inUseShows = 0
+        let inUseSource = ControlledSource(
+            connected(["org-a"]),
+            needsLegacyCookieEncryptionForIsolatedSignIn: true,
+            isolatedSignInMode: .persistent(
+                name: IsolatedChromeSignIn.claudeConsoleProfileName,
+                clearCookieHosts: ClaudeConsoleAccounts.persistentCookieClearDomains,
+                waitLimit: ClaudeConsoleAccounts.persistentWaitLimit
+            )
+        )
+        let inUseModel = ProviderModel(
+            source: inUseSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            preparePersistentDirectory: { _, _ in throw IsolatedSignInError.profileInUse },
+            openIsolatedInChrome: { _, _, _ in XCTFail("Must not launch Chrome on profileInUse."); return .failed },
+            terminateIsolatedChrome: { _, _ in },
+            cleanupIsolatedDirectory: { _, _, _ in },
+            openSettings: { _ in true }, version: "1.14.0", recordDiagnostic: { inUseSink.entries.append($0) },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        inUseModel.onShowRequested = { inUseShows += 1; inUseModel.willOpen() }
+        await inUseModel.restore().value
+        let inUsePress = inUseModel.connect()
+        await settle { inUseSource.pendingConnects == 1 }
+        inUseSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), launchIsolatedSignIn: true))
+        await inUsePress.value
+        await settle { !inUseModel.waitingForSignIn && inUseShows == 1 }
+
+        // Arrange 3 & Act 3: cookieClearFailed error surfaces exact Claude Console caption and reopens popover.
+        let clearSink = DiagnosticSink()
+        var clearShows = 0
+        let clearSource = ControlledSource(
+            connected(["org-a"]),
+            needsLegacyCookieEncryptionForIsolatedSignIn: true,
+            isolatedSignInMode: .persistent(
+                name: IsolatedChromeSignIn.claudeConsoleProfileName,
+                clearCookieHosts: ClaudeConsoleAccounts.persistentCookieClearDomains,
+                waitLimit: ClaudeConsoleAccounts.persistentWaitLimit
+            )
+        )
+        let clearModel = ProviderModel(
+            source: clearSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            preparePersistentDirectory: { _, _ in throw IsolatedSignInError.cookieClearFailed },
+            openIsolatedInChrome: { _, _, _ in XCTFail("Must not launch Chrome on cookieClearFailed."); return .failed },
+            terminateIsolatedChrome: { _, _ in },
+            cleanupIsolatedDirectory: { _, _, _ in },
+            openSettings: { _ in true }, version: "1.14.0", recordDiagnostic: { clearSink.entries.append($0) },
+            signInPollInterval: 0.02, signInWaitLimit: 2
+        )
+        clearModel.onShowRequested = { clearShows += 1; clearModel.willOpen() }
+        await clearModel.restore().value
+        let clearPress = clearModel.connect()
+        await settle { clearSource.pendingConnects == 1 }
+        clearSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), launchIsolatedSignIn: true))
+        await clearPress.value
+        await settle { !clearModel.waitingForSignIn && clearShows == 1 }
+
+        // Arrange 4 & Act 4: Persistent .signInEnded and .noSignIn never offer main-Chrome .signIn button.
+        let endedSource = ControlledSource(
+            connected(["org-a"]),
+            needsLegacyCookieEncryptionForIsolatedSignIn: true,
+            isolatedSignInMode: .persistent(
+                name: IsolatedChromeSignIn.claudeConsoleProfileName,
+                clearCookieHosts: ClaudeConsoleAccounts.persistentCookieClearDomains,
+                waitLimit: ClaudeConsoleAccounts.persistentWaitLimit
+            )
+        )
+        let endedModel = ProviderModel(
+            source: endedSource, text: ClaudeConsole.text, openInChrome: { _ in .opened },
+            openSettings: { _ in true }, version: "1.14.0", recordDiagnostic: { _ in }
+        )
+        await endedModel.restore().value
+        let endedPress = endedModel.connect()
+        await settle { endedSource.pendingConnects == 1 }
+        endedSource.finishConnect(ProviderOutcome(snapshot: connected(["org-a"]), result: .signInEnded))
+        await endedPress.value
+
+        // Assert
+        XCTAssertEqual(terminated.count, 1)
+        XCTAssertEqual(terminated.first?.0, handle2)
+        XCTAssertEqual(terminated.first?.1, sharedDir)
+        XCTAssertEqual(cleanups, 0)
+        XCTAssertEqual(inUseModel.notice, "Close the MyUsage sign-in Chrome window, then press Add Account again.")
+        XCTAssertEqual(inUseSink.entries.map(\.detail), ["error=chrome:profile_in_use"])
+        XCTAssertEqual(clearModel.notice, "Couldn’t clear the previous Claude session in MyUsage’s sign-in Chrome profile. Close that Chrome window and press Add Account again; if it persists, delete the ClaudeConsole profile folder to reset it.")
+        XCTAssertEqual(clearSink.entries.map(\.detail), ["error=chrome:cookie_clear_failed"])
+        XCTAssertNil(endedModel.offer)
+        XCTAssertEqual(endedModel.notice, "Sign-in ended. Press Add Account to sign in again in MyUsage’s dedicated Chrome profile.")
+        XCTAssertEqual(endedSource.signInStampCallCount, 0)
+    }
+
     /// Lays the popover out off screen and returns the height it settles at.
     ///
     /// It is not `async`: SwiftUI measures the sections over a few turns of the run loop, and the run loop can

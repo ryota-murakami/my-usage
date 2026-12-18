@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import LocalAuthentication
 import Security
+import SQLite3
 
 // MARK: - A stored sign-in
 
@@ -126,6 +127,12 @@ protocol SiteCookieStore: Sendable {
 
     /// Cookie-file stamp for one specific isolated Chrome `--user-data-dir`, or `nil` before Chrome writes its cookie file.
     func stamp(in directory: URL) -> String?
+
+    /// Requests macOS Keychain access to Chrome Safe Storage interactively when not yet granted.
+    ///
+    /// Called on an explicit user press before launching a persistent isolated sign-in browser so any macOS
+    /// Keychain prompt appears immediately instead of failing non-interactively during background polling.
+    func ensureSafeStorageAccess() async throws
 }
 
 extension SiteCookieStore {
@@ -146,6 +153,23 @@ extension SiteCookieStore {
     }
 
     func stamp(in directory: URL) -> String? { nil }
+
+    func ensureSafeStorageAccess() async throws {}
+}
+
+/// Failures raised while preparing a persistent isolated Chrome profile before sign-in.
+enum IsolatedSignInError: Error, Equatable, Sendable {
+    /// The persistent Chrome profile stayed locked because its Chrome window did not exit within the wait window.
+    case profileInUse
+    /// Deleting previous site cookies or checkpointing SQLite WAL failed while preparing the persistent profile.
+    case cookieClearFailed
+
+    var code: String {
+        switch self {
+        case .profileInUse: return "chrome:profile_in_use"
+        case .cookieClearFailed: return "chrome:cookie_clear_failed"
+        }
+    }
 }
 
 /// Exact kernel identity of a launched isolated Google Chrome instance.
@@ -175,11 +199,25 @@ enum IsolatedChromeOpening: Equatable, Sendable {
 /// out any existing Chrome session. Cookie-backed sign-in opts into `--disable-features=KeychainKeyProviderUserDataDirProtection`
 /// so Chrome 158/159+ writes `v10` cookies decryptable via `Chrome Safe Storage`.
 enum IsolatedChromeSignIn {
-    /// Root folder under Application Support holding ephemeral `<UUID>` Chrome user-data directories.
+    /// Named persistent profile folder under ``defaultRoot`` reused across Claude Console sign-ins.
+    static let claudeConsoleProfileName = "ClaudeConsole"
+    /// 1Password Chrome Native Messaging host manifest filename.
+    static let onePasswordManifestName = "com.1password.1password.json"
+    /// SQLite's `SQLITE_TRANSIENT` destructor so SQLite copies bound parameter strings.
+    private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+    /// Root folder under Application Support holding isolated Chrome user-data directories (`<UUID>` ephemeral and
+    /// named persistent profiles such as `ClaudeConsole`).
     static var defaultRoot: URL {
         URL.applicationSupportDirectory
             .appending(path: CodeRabbitSession.installedBundleIdentifier)
             .appending(path: "ChromeSignIn")
+    }
+
+    /// Default main Google Chrome data root where 1Password writes its user-level Native Messaging host manifest.
+    static var defaultMainChromeRoot: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Google/Chrome", isDirectory: true)
     }
 
     /// Legacy Caches mirror root created by Chrome runs that predated `--disk-cache-dir=<userDataDirectory>/Cache`.
@@ -193,14 +231,17 @@ enum IsolatedChromeSignIn {
     ///
     /// - Parameters:
     ///   - url: The sign-in page to open.
-    ///   - userDataDirectory: Ephemeral `0700` `--user-data-dir` folder owned by this sign-in attempt.
+    ///   - userDataDirectory: `0700` `--user-data-dir` folder owned by this sign-in attempt.
     ///   - disableUserDataDirCookieProtection: Pass `true` only for cookie-backed providers (Claude Console) so Chrome
     ///     158/159+ encrypts isolated cookies as `v10` (`Chrome Safe Storage`) instead of `v11`; Local Storage providers
     ///     (OpenAI) leave this `false`.
+    ///   - disableSessionRestore: Pass `true` for persistent profiles so Chrome opens straight to `url` instead of
+    ///     restoring prior tabs or session state.
     static func launchArguments(
         url: URL,
         userDataDirectory: URL,
-        disableUserDataDirCookieProtection: Bool = false
+        disableUserDataDirCookieProtection: Bool = false,
+        disableSessionRestore: Bool = false
     ) -> [String] {
         var arguments = [
             "--user-data-dir=\(userDataDirectory.path)",
@@ -208,6 +249,9 @@ enum IsolatedChromeSignIn {
         ]
         if disableUserDataDirCookieProtection {
             arguments.append("--disable-features=KeychainKeyProviderUserDataDirProtection")
+        }
+        if disableSessionRestore {
+            arguments.append("--no-restore-session-state")
         }
         arguments += [
             "--no-first-run",
@@ -217,12 +261,23 @@ enum IsolatedChromeSignIn {
         return arguments
     }
 
-    /// Creates a fresh `0700` `<UUID>` directory inside `root` for one isolated sign-in window.
+    /// Creates a fresh `0700` `<UUID>` directory inside `root` for one ephemeral isolated sign-in window.
     static func createDirectory(in root: URL = defaultRoot) throws -> URL {
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        return directory
+    }
+
+    /// Ensures a named persistent `0700` directory exists inside `root` (never a UUID, so stale ephemeral pruning skips it).
+    static func persistentDirectory(named name: String, in root: URL = defaultRoot) throws -> URL {
+        precondition(!name.isEmpty && !name.contains("/") && name != "." && name != ".." && UUID(uuidString: name) == nil,
+                     "Persistent profile name must be a non-UUID single path component.")
+        let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let directory = root.appendingPathComponent(name, isDirectory: true)
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return directory
     }
 
@@ -342,9 +397,306 @@ enum IsolatedChromeSignIn {
             && liveStart.microseconds == process.startTimeMicroseconds
     }
 
+    /// Reads `argv[0..<argc]` for `pid` via `sysctl(KERN_PROCARGS2)` (never scanning `envp`) and returns whether any
+    /// argument equals `exactArgument` (exact match so sibling profile paths like `ClaudeConsole-Backup` never match).
+    static func processCommandLineHasArgument(_ pid: pid_t, exactArgument: String) -> Bool {
+        guard pid > 0, !exactArgument.isEmpty else { return false }
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return false
+        }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, UInt32(mib.count), &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return false
+        }
+        let argc = buffer.withUnsafeBytes { raw -> Int32 in
+            raw.loadUnaligned(as: Int32.self)
+        }
+        guard argc > 0 else { return false }
+        var index = MemoryLayout<Int32>.size
+        // Skip the executable path C string and trailing NUL padding before argv[0].
+        while index < size, buffer[index] != 0 { index += 1 }
+        while index < size, buffer[index] == 0 { index += 1 }
+        var parsedArgs = 0
+        while index < size, parsedArgs < argc {
+            let start = index
+            while index < size, buffer[index] != 0 { index += 1 }
+            if let arg = String(bytes: buffer[start..<index], encoding: .utf8), arg == exactArgument {
+                return true
+            }
+            parsedArgs += 1
+            index += 1
+        }
+        return false
+    }
+
+    /// Gracefully terminates any verified dedicated Google Chrome instance currently holding `directory`, including
+    /// an instance left open across a MyUsage restart.
+    ///
+    /// Fails closed on main Chrome or any non-Chrome/recycled PID by verifying `SingletonLock` PID, `com.google.Chrome`
+    /// bundle ID, and either a matching registered `IsolatedChromeProcess` start time or exact `--user-data-dir=<directory>`
+    /// in kernel `KERN_PROCARGS2` `argv`. Never calls `forceTerminate()`.
+    @discardableResult
+    static func terminatePersistentOwnerIfRunning(in directory: URL) -> Bool {
+        let key = directory.standardizedFileURL.path
+        if let registered = ownersLock.withLock({ activeOwners[key] }) {
+            if terminateIfOwning(registered, userDataDirectory: directory) {
+                return true
+            }
+            // Handle a booting dedicated Chrome instance that has not written SingletonLock yet by verifying its
+            // kernel start time, bundle ID, and exact `--user-data-dir` argv before terminating.
+            if registered.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+               isProcessAlive(registered),
+               let app = NSRunningApplication(processIdentifier: registered.processIdentifier),
+               app.bundleIdentifier == "com.google.Chrome",
+               !app.isTerminated,
+               processCommandLineHasArgument(registered.processIdentifier, exactArgument: "--user-data-dir=\(key)")
+                || processCommandLineHasArgument(registered.processIdentifier, exactArgument: "--user-data-dir=\(directory.path)") {
+                return app.terminate()
+            }
+        }
+        guard let pid = singletonLockPID(in: directory),
+              pid > 0,
+              pid != ProcessInfo.processInfo.processIdentifier else {
+            return false
+        }
+        guard let app = NSRunningApplication(processIdentifier: pid),
+              app.bundleIdentifier == "com.google.Chrome",
+              !app.isTerminated else {
+            return false
+        }
+        // Match both standardized and raw path forms so `/var` vs `/private/var` symlinks never miss a legitimate owner.
+        let matchesFlag = processCommandLineHasArgument(pid, exactArgument: "--user-data-dir=\(key)")
+            || processCommandLineHasArgument(pid, exactArgument: "--user-data-dir=\(directory.path)")
+        guard matchesFlag else { return false }
+        return app.terminate()
+    }
+
+    /// Deletes cookies for `domains` (exact and subdomains) from every Chrome profile SQLite database under
+    /// `userDataDirectory`, removes Chrome session-restore folders (`Sessions`, `Session Storage`), and checkpoints
+    /// SQLite WAL strictly while unlocked so no HTTP logout request is ever sent to the remote site.
+    ///
+    /// Preserves all unrelated cookies (Google accounts, Apple ID), installed extensions, and browser preferences.
+    /// Never reads, logs, or prints any cookie value or `encrypted_value`.
+    static func clearCookies(forBaseDomains domains: [String], in userDataDirectory: URL) throws {
+        guard !isLocked(userDataDirectory), !hasLiveOwner(for: userDataDirectory) else {
+            throw IsolatedSignInError.profileInUse
+        }
+        let normalizedDomains = Array(Set(
+            domains.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() }
+                .filter { !$0.isEmpty }
+        ))
+        guard !normalizedDomains.isEmpty else { return }
+
+        let fm = FileManager.default
+        let discovered = ChromeCookieReader.profileFolders(in: [userDataDirectory])
+        guard !discovered.hadUnreadableFolder else {
+            throw IsolatedSignInError.cookieClearFailed
+        }
+        for profileFolder in discovered.folders {
+            // Recheck profile ownership before mutating session folders or opening each cookie SQLite database
+            // because advisory flock only serializes MyUsage callers, not an externally launched Chrome process.
+            guard !isLocked(userDataDirectory), !hasLiveOwner(for: userDataDirectory) else {
+                throw IsolatedSignInError.profileInUse
+            }
+            // Remove Chrome's tab/session-restore state so reopening never resurrects a prior Anthropic tab or
+            // sessionStorage entry while preserving Extensions, Local Extension Settings, Preferences, and Google cookies.
+            for sessionFolder in ["Sessions", "Session Storage"] {
+                let target = profileFolder.appendingPathComponent(sessionFolder, isDirectory: true)
+                if fm.fileExists(atPath: target.path) {
+                    do {
+                        try fm.removeItem(at: target)
+                    } catch {
+                        if fm.fileExists(atPath: target.path) {
+                            throw IsolatedSignInError.cookieClearFailed
+                        }
+                    }
+                }
+            }
+            let candidates = [
+                profileFolder.appendingPathComponent("Network/Cookies"),
+                profileFolder.appendingPathComponent("Cookies")
+            ]
+            for dbURL in candidates where fm.fileExists(atPath: dbURL.path) {
+                guard !isLocked(userDataDirectory), !hasLiveOwner(for: userDataDirectory) else {
+                    throw IsolatedSignInError.profileInUse
+                }
+                try clearCookies(inSQLiteDatabase: dbURL, baseDomains: normalizedDomains)
+            }
+        }
+    }
+
+    /// Executes a transactional `DELETE` + verified `SQLITE_CHECKPOINT_TRUNCATE` against one Chrome `Cookies` database.
+    private static func clearCookies(inSQLiteDatabase dbURL: URL, baseDomains: [String]) throws {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            throw IsolatedSignInError.cookieClearFailed
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 1_000)
+
+        // Brand-new or partially initialized DB without a `cookies` table has nothing to delete; any SQLite error
+        // (SQLITE_BUSY, SQLITE_IOERR, corrupt schema) must fail closed instead of looking like a missing table.
+        var tableCheck: OpaquePointer?
+        guard sqlite3_prepare_v2(
+            db,
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cookies' LIMIT 1;",
+            -1, &tableCheck, nil
+        ) == SQLITE_OK else {
+            throw IsolatedSignInError.cookieClearFailed
+        }
+        let tableStepRC = sqlite3_step(tableCheck)
+        sqlite3_finalize(tableCheck)
+        switch tableStepRC {
+        case SQLITE_ROW:
+            break
+        case SQLITE_DONE:
+            return
+        default:
+            throw IsolatedSignInError.cookieClearFailed
+        }
+
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
+            throw IsolatedSignInError.cookieClearFailed
+        }
+        var committed = false
+        defer {
+            if !committed { _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil) }
+        }
+
+        let sql = "DELETE FROM cookies WHERE lower(host_key) = ?1 OR lower(host_key) = ?2 OR lower(host_key) LIKE ?3;"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw IsolatedSignInError.cookieClearFailed
+        }
+        defer { sqlite3_finalize(statement) }
+
+        for domain in baseDomains {
+            sqlite3_reset(statement)
+            sqlite3_clear_bindings(statement)
+            let exact = domain
+            let dotted = ".\(domain)"
+            let subdomainPattern = "%.\(domain)"
+            guard sqlite3_bind_text(statement, 1, exact, -1, sqliteTransient) == SQLITE_OK,
+                  sqlite3_bind_text(statement, 2, dotted, -1, sqliteTransient) == SQLITE_OK,
+                  sqlite3_bind_text(statement, 3, subdomainPattern, -1, sqliteTransient) == SQLITE_OK,
+                  sqlite3_step(statement) == SQLITE_DONE else {
+                throw IsolatedSignInError.cookieClearFailed
+            }
+        }
+
+        guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else {
+            throw IsolatedSignInError.cookieClearFailed
+        }
+        committed = true
+
+        // Verify full WAL checkpoint on `"main"` (macOS SQLite docs leave pnLog/pnCkpt undefined when zDb is NULL)
+        // so stale WAL frames can never resurrect deleted session cookies on Chrome launch.
+        var logFrames: Int32 = 0
+        var checkpointedFrames: Int32 = 0
+        let checkpointRC = sqlite3_wal_checkpoint_v2(
+            db, "main", SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &checkpointedFrames
+        )
+        // Non-WAL databases return SQLITE_OK with logFrames == -1; WAL databases must checkpoint every frame.
+        guard checkpointRC == SQLITE_OK, logFrames <= 0 || checkpointedFrames == logFrames else {
+            throw IsolatedSignInError.cookieClearFailed
+        }
+    }
+
+    /// Best-effort copies 1Password's Chrome Native Messaging manifest from `chromeRoot` into `userDataDirectory` so
+    /// the 1Password extension inside the persistent sign-in Chrome profile unlocks via the 1Password desktop app.
+    static func syncOnePasswordNativeMessagingHost(
+        into userDataDirectory: URL,
+        chromeRoot: URL = defaultMainChromeRoot
+    ) {
+        let source = chromeRoot
+            .appendingPathComponent("NativeMessagingHosts", isDirectory: true)
+            .appendingPathComponent(onePasswordManifestName)
+        guard let sourceData = try? Data(contentsOf: source), !sourceData.isEmpty else { return }
+        let targetDir = userDataDirectory.appendingPathComponent("NativeMessagingHosts", isDirectory: true)
+        let target = targetDir.appendingPathComponent(onePasswordManifestName)
+        let fm = FileManager.default
+        guard (try? fm.createDirectory(at: targetDir, withIntermediateDirectories: true,
+                                       attributes: [.posixPermissions: 0o700])) != nil else { return }
+        if let existing = try? Data(contentsOf: target), existing == sourceData { return }
+        try? sourceData.write(to: target, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+    }
+
+    /// Prepares a persistent isolated Chrome profile off the main actor under an advisory `flock` lock:
+    /// ensures `0700` directory, terminates any lingering dedicated Chrome instance and waits for unlock, clears only
+    /// `clearCookieHosts` cookies + Chrome session-restore folders, and syncs 1Password Native Messaging.
+    static func preparePersistentDirectory(
+        named name: String,
+        clearCookieHosts: [String],
+        in root: URL = defaultRoot,
+        chromeRoot: URL = defaultMainChromeRoot,
+        unlockTimeout: Duration = .seconds(5),
+        unlockPollInterval: Duration = .milliseconds(100)
+    ) async throws -> URL {
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let directory = try persistentDirectory(named: name, in: root)
+            let lockFile = root.appendingPathComponent(".\(name)-prepare.lock")
+            let fd = Darwin.open(lockFile.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+            guard fd >= 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                let lockErrno = errno
+                close(fd)
+                if lockErrno == EWOULDBLOCK || lockErrno == EAGAIN {
+                    throw IsolatedSignInError.profileInUse
+                }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(lockErrno))
+            }
+            defer {
+                flock(fd, LOCK_UN)
+                close(fd)
+            }
+
+            if isLocked(directory) || hasLiveOwner(for: directory) {
+                _ = terminatePersistentOwnerIfRunning(in: directory)
+                let deadline = ContinuousClock.now + unlockTimeout
+                var lastTerminateAttempt = ContinuousClock.now
+                while isLocked(directory) || hasLiveOwner(for: directory) {
+                    try Task.checkCancellation()
+                    guard ContinuousClock.now < deadline else {
+                        throw IsolatedSignInError.profileInUse
+                    }
+                    try await Task.sleep(for: unlockPollInterval)
+                    try Task.checkCancellation()
+                    if ContinuousClock.now - lastTerminateAttempt >= .milliseconds(500) {
+                        _ = terminatePersistentOwnerIfRunning(in: directory)
+                        lastTerminateAttempt = ContinuousClock.now
+                    }
+                }
+            }
+
+            try Task.checkCancellation()
+            try clearCookies(forBaseDomains: clearCookieHosts, in: directory)
+            try Task.checkCancellation()
+            syncOnePasswordNativeMessagingHost(into: directory, chromeRoot: chromeRoot)
+            return directory
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+    }
+
     /// Deletes `directory` (and any matching legacy cache mirror under ``defaultCacheRoot``) immediately if no live
     /// Chrome process holds `SingletonLock` and neither `owningProcess` nor a registered owner is still alive.
+    ///
+    /// Named persistent profiles under ``defaultRoot`` (such as `ClaudeConsole`) are never deleted.
     static func removeDirectoryIfUnlocked(_ directory: URL, owningProcess: IsolatedChromeProcess? = nil) {
+        if directory.deletingLastPathComponent().standardizedFileURL.path == defaultRoot.standardizedFileURL.path,
+           UUID(uuidString: directory.lastPathComponent) == nil {
+            return
+        }
         guard !isLocked(directory) else { return }
         if let owningProcess, isProcessAlive(owningProcess) { return }
         guard !hasLiveOwner(for: directory) else { return }
@@ -424,7 +776,8 @@ enum IsolatedChromeSignIn {
     static func open(
         _ url: URL,
         userDataDirectory: URL,
-        disableUserDataDirCookieProtection: Bool = false
+        disableUserDataDirCookieProtection: Bool = false,
+        disableSessionRestore: Bool = false
     ) async -> IsolatedChromeOpening {
         guard let chrome = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") else {
             return .notInstalled
@@ -435,7 +788,8 @@ enum IsolatedChromeSignIn {
         configuration.arguments = launchArguments(
             url: url,
             userDataDirectory: userDataDirectory,
-            disableUserDataDirCookieProtection: disableUserDataDirCookieProtection
+            disableUserDataDirCookieProtection: disableUserDataDirCookieProtection,
+            disableSessionRestore: disableSessionRestore
         )
         return await withCheckedContinuation { continuation in
             NSWorkspace.shared.openApplication(at: chrome, configuration: configuration) { app, error in
@@ -504,6 +858,12 @@ struct ChromeSiteCookieStore: SiteCookieStore {
     func stamp() -> String? { reader.stamp() }
 
     func stamp(in directory: URL) -> String? { reader.scoped(to: [directory]).stamp() }
+
+    func ensureSafeStorageAccess() async throws {
+        try await ChromeCookieReader.offPool { [reader] in
+            try reader.requestKey()
+        }
+    }
 
     /// The read itself, on the reader's queue.
     private static func sessionsWithStatus(reading reader: ChromeCookieReader, host: String, required: String?,
@@ -829,6 +1189,7 @@ func storeErrorCode(_ error: Error) -> String {
     switch error {
     case VaultError.locked: return "keychain:locked"
     case VaultError.failed(let code): return code
+    case let error as IsolatedSignInError: return error.code
     case ChromeStoreError.unreadable(let code): return code
     case ChromeStoreError.permissionNeeded: return "chrome:permission"
     case ChromeStoreError.dataBlocked: return "chrome:data_blocked"
