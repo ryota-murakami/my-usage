@@ -44,7 +44,7 @@ enum ClaudeConsole {
         case .unexpected(code: IsolatedSignInError.profileInUse.code):
             return "Close the MyUsage sign-in Chrome window, then press \(button) again."
         case .unexpected(code: IsolatedSignInError.cookieClearFailed.code):
-            return "MyUsage couldn’t clear the previous Claude session in its sign-in Chrome profile. Close that Chrome window and press \(button) again."
+            return "Couldn’t clear the previous Claude session in MyUsage’s sign-in Chrome profile. Close that Chrome window and press \(button) again; if it persists, delete the ClaudeConsole profile folder to reset it."
         default:
             return nil
         }
@@ -696,7 +696,6 @@ actor ClaudeConsoleAccounts: QuotaSource {
             return ended(.noSignIn)
         }
         let removed = removedSinceLastPress
-        removedSinceLastPress = []
 
         // The limit covers the requests only: the time the owner spent at the macOS prompt is over by now.
         let deadline = clock().addingTimeInterval(Self.pressLimit)
@@ -916,6 +915,9 @@ actor ClaudeConsoleAccounts: QuotaSource {
             shouldLaunchIsolated = (result == .noSignIn || result == .signInEnded) && !rejectedLate
         } else {
             shouldLaunchIsolated = false
+        }
+        if !shouldLaunchIsolated {
+            removedSinceLastPress = []
         }
         if events.isEmpty {
             events = shouldLaunchIsolated ? [] : [result.event]

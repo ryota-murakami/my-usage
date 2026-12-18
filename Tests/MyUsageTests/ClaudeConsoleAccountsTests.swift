@@ -1709,9 +1709,20 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         _ = await fullAccounts.refresh(.refresh, now: clock.now)
         let fullWithBrokenPress = await fullAccounts.connect(now: clock.now)
 
-        fullTransport.answer(routeHandler(fullRoutes))
+        // After removing org8 while at capacity, a rejected (401) isolated poll must preserve removedSinceLastPress priority
+        // so the subsequent settled poll containing both removed org8 and new org9 prioritizes org9 into the freed slot.
+        var rejectedRoutes = fullRoutes
+        rejectedRoutes["sessionKey=fake-session-rejected-poll /api/organizations"] = json("{}", status: 401)
+        fullTransport.answer(routeHandler(rejectedRoutes))
         _ = await fullAccounts.remove(fullOrgIDs[7])
         let sevenHealthyPress = await fullAccounts.connect(now: clock.now)
+        fullCookies.holdIsolated([session("rejected-poll")], in: isoDir)
+        let rejectedPoll = await fullAccounts.connectIsolated(in: isoDir, now: clock.now)
+        let org8And9ListJSON = #"[{"uuid":"\#(fullOrgIDs[7])","name":"Org 8","capabilities":["api"]},{"uuid":"\#(org9)","name":"Org 9","capabilities":["api"]}]"#
+        var priorityRoutes = fullRoutes
+        priorityRoutes["\(cookieB) /api/organizations"] = json(org8And9ListJSON)
+        priorityRoutes["\(cookieB) /api/organizations/\(fullOrgIDs[7])/prepaid/credits"] = credits(left: 10_000)
+        fullTransport.answer(routeHandler(priorityRoutes))
         fullCookies.holdIsolated([session("b")], in: isoDir)
         let addedNinth = await fullAccounts.connectIsolated(in: isoDir, now: clock.now)
         let fullAgainPress = await fullAccounts.connect(now: clock.now)
@@ -1725,7 +1736,9 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertFalse(fullHealthyPress.launchIsolatedSignIn, "Must not launch persistent Chrome when all 8 slots are healthy.")
         XCTAssertTrue(fullWithBrokenPress.launchIsolatedSignIn, "A broken account among 8 must still allow persistent Chrome repair.")
         XCTAssertTrue(sevenHealthyPress.launchIsolatedSignIn)
-        XCTAssertEqual(addedNinth.result, .added(count: 1, overLimit: 0, unchecked: 0))
+        XCTAssertTrue(rejectedPoll.launchIsolatedSignIn)
+        XCTAssertEqual(addedNinth.result, .added(count: 1, overLimit: 1, unchecked: 0))
+        XCTAssertTrue(addedNinth.snapshot.cards.contains(where: { $0.id == org9 }), "New org9 must take the freed slot ahead of removed org8 even after a rejected isolated poll.")
         XCTAssertEqual(fullAgainPress.result, .overLimit(count: 0))
         XCTAssertFalse(fullAgainPress.launchIsolatedSignIn)
         XCTAssertEqual(fullCookies.readCount, 0)

@@ -641,10 +641,16 @@ enum IsolatedChromeSignIn {
             let directory = try persistentDirectory(named: name, in: root)
             let lockFile = root.appendingPathComponent(".\(name)-prepare.lock")
             let fd = Darwin.open(lockFile.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
-            guard fd >= 0 else { throw IsolatedSignInError.profileInUse }
+            guard fd >= 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
             guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                let lockErrno = errno
                 close(fd)
-                throw IsolatedSignInError.profileInUse
+                if lockErrno == EWOULDBLOCK || lockErrno == EAGAIN {
+                    throw IsolatedSignInError.profileInUse
+                }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(lockErrno))
             }
             defer {
                 flock(fd, LOCK_UN)

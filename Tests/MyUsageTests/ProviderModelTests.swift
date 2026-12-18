@@ -2661,7 +2661,7 @@ private final class DiagnosticSink {
         XCTAssertEqual(cleanups, 0)
         XCTAssertEqual(inUseModel.notice, "Close the MyUsage sign-in Chrome window, then press Add Account again.")
         XCTAssertEqual(inUseSink.entries.map(\.detail), ["error=chrome:profile_in_use"])
-        XCTAssertEqual(clearModel.notice, "MyUsage couldn’t clear the previous Claude session in its sign-in Chrome profile. Close that Chrome window and press Add Account again.")
+        XCTAssertEqual(clearModel.notice, "Couldn’t clear the previous Claude session in MyUsage’s sign-in Chrome profile. Close that Chrome window and press Add Account again; if it persists, delete the ClaudeConsole profile folder to reset it.")
         XCTAssertEqual(clearSink.entries.map(\.detail), ["error=chrome:cookie_clear_failed"])
         XCTAssertNil(endedModel.offer)
         XCTAssertEqual(endedModel.notice, "Sign-in ended. Press Add Account to sign in again in MyUsage’s dedicated Chrome profile.")
