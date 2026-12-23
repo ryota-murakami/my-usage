@@ -654,8 +654,8 @@ actor MuseSession: QuotaSource {
     ///   - session: The sign-in sent. A cookie a reply renews replaces it in place.
     ///   - mayDiscover: Whether a search for the action may run when the stored id is refused or missing.
     ///   - started: The count of Disconnects when the read began. Once it moved on, the read sends nothing more.
-    ///   - fallback: What a read that may not search repeats when the held-back search stored no problem: the
-    ///     account's own, for a wait an earlier version set.
+    ///   - fallback: The account's own problem. A read that may not search repeats it when the held-back search
+    ///     stored none, for a wait an earlier version set, and when it is an ended sign-in and no id is known.
     private func read(_ session: inout SiteCookieSession, mayDiscover: Bool, since started: Int,
                       otherwise fallback: QuotaProblem?) async -> Reading {
         let changed = QuotaProblem.formatChanged(rule: ProviderRule.museAction.rawValue)
@@ -669,7 +669,9 @@ actor MuseSession: QuotaSource {
             }
             guard mayDiscover else { return cannotSearch }
         } else {
-            guard mayDiscover else { return cannotSearch }
+            // Without an id and a search nothing is asked, so a sign-in that ended stays ended. Naming the search
+            // instead would take away Connect Muse, the only button that renews the sign-in.
+            guard mayDiscover else { return fallback == .signInEnded ? .signedOut : cannotSearch }
             // No id is known yet. A visitor muse.ai does not know gets its public page with status 200, in which
             // a search finds nothing and would end as "changed its data". So the sign-in is checked first, with
             // an id no build has: only a sign-in muse.ai accepts gets past the 401.
