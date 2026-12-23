@@ -963,6 +963,33 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(scheduled.snapshot.problems, ["muse:1": .offline])
     }
 
+    // Value: protects=a card whose sign-in ended keeps saying so, and keeps Connect Muse, while a failed search holds
+    //   the next one back; fails_when=the scheduled read after a failed press shows muse_action instead, and the only
+    //   button that renews the sign-in goes away; why_new=seen in the installed 1.14.1 on 2026-12-24; seam=none;
+    //   no_claim=the real muse.ai (scripted)
+    func testAnEndedSignInKeepsConnectMuseWhileAFailedSearchHoldsTheNextOneBack() async {
+        // Arrange: muse.ai renames its action, the stored sign-in ends, and a press with a new one finds no action.
+        let fakes = await connected()
+        fakes.site.deploy(secondAction)
+        fakes.site.renameTheSubscriptionAction()
+        _ = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+        fakes.site.signOut("hatch_sess=fake-muse")
+        fakes.site.signIn("hatch_sess=fake-muse-again", percentUsed: 9)
+        fakes.cookies.hold([session("fake-muse-again")])
+        let ended = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+        let pressed = await fakes.muse.connect(now: fakes.clock.now)
+
+        // Act
+        fakes.clock.advance(1_800)
+        let scheduled = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(ended.snapshot.problems, ["muse:1": .signInEnded])
+        XCTAssertEqual(pressed.result, .problem(.formatChanged(rule: "muse_action")))
+        XCTAssertEqual(scheduled.snapshot.problems, ["muse:1": .signInEnded])
+        XCTAssertEqual(scheduled.events, [ProviderEvent(account: 1, code: .signInExpired, detail: nil)])
+    }
+
     // Value: protects=a Keychain problem seen while a failed search is held back is not repeated once the Keychain
     //   releases the sign-in: the card says what the search ended with; fails_when=the card keeps saying that the
     //   Keychain did not release the sign-in until the six hours are over; why_new=issue #16 ("Say what a
