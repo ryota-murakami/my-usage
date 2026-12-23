@@ -26,8 +26,8 @@ enum MuseUsage {
     /// muse.ai checks the sign-in before it looks an action up: a visitor it does not know gets 401 for any id.
     /// A request with this id therefore shows whether a sign-in is accepted while the real id is not known yet.
     static let unknownAction = String(repeating: "0", count: 40)
-    /// How many of the page's script files a discovery reads at most.
-    static let pageChunkLimit = 96
+    /// How many of the page's script files a discovery reads at most. The signed-in page of 2026-12-24 names 120.
+    static let pageChunkLimit = 192
     /// How many script files of the settings module a discovery reads at most.
     static let settingsChunkLimit = 32
     /// How many script files are fetched at a time.
@@ -41,8 +41,8 @@ enum MuseUsage {
     /// The script text after which a discovery gives up, the settings module's files included. It is checked
     /// after each batch, before the batch is searched, so a search downloads at most this much and one more batch
     /// of 16 MB. A stricter cap would have to split it among the files fetched together and skip files of a
-    /// normal size.
-    static let discoveryByteLimit = 8 * 1024 * 1024
+    /// normal size. The 120 files of 2026-12-24 hold 6.4 MB.
+    static let discoveryByteLimit = 12 * 1024 * 1024
 
     /// The words of the Muse section.
     static let text = ProviderText(
@@ -805,13 +805,16 @@ actor MuseSession: QuotaSource {
     /// Finds the action id of muse.ai's current deploy in the site's script files.
     ///
     /// ```
-    /// GET / (signed in) ──▶ the page's script files, 8 at a time
-    ///        ──▶ the settings module's number ──▶ its entry in the loader table
-    ///        ──▶ that entry's script files ──▶ the id beside "fetchSubscriptionAction"
+    /// GET / (signed in) ──▶ the page's script files, 8 at a time ──▶ the id beside "fetchSubscriptionAction"
+    ///        └─ in none of them ──▶ the settings module's number ──▶ its entry in the loader table
+    ///                           ──▶ that entry's script files ──▶ the id
     /// ```
     ///
+    /// muse.ai's builds since December 2026 name the action in one of the page's own files. Earlier builds named it
+    /// in the settings module, which is loaded later, so its files are fetched only when the page's files lack it.
+    ///
     /// A search that read every file and found no action ends as `muse_action`, and so does one that met a page
-    /// longer than 2 MB or read more than 8 MB of script text. A search that the network kept
+    /// longer than 2 MB or read more than 12 MB of script text. A search that the network kept
     /// a file from ends as that network problem: it says nothing about muse.ai's build. Either way
     /// ``read(_:mayDiscover:since:)`` holds the next search back for a while. A Disconnect during the search
     /// stops it before its next batch of script files.
@@ -853,25 +856,26 @@ actor MuseSession: QuotaSource {
             bytesRead += batch.bodies.reduce(0) { $0 + $1.utf8.count }
             // More text than any build's scripts hold means the search has gone wrong.
             guard bytesRead <= MuseUsage.discoveryByteLimit else { return failed }
-            text += "\n" + batch.bodies.joined(separator: "\n")
-            // The loader entry may arrive in a later batch than the module's number.
-            guard let module = MuseUsage.settingsModule(in: text),
-                  let loader = MuseUsage.loaderPaths(for: module, in: text) else { continue }
-            let settings = Array(loader.prefix(MuseUsage.settingsChunkLimit))
-            for begin in stride(from: 0, to: settings.count, by: MuseUsage.batchSize) {
-                guard clock() < deadline else { return .problem(.offline) }
-                guard generation == started else { return .stopped }
-                let found = await chunks(Array(settings[begin..<min(begin + MuseUsage.batchSize, settings.count)]))
-                keptBack = keptBack ?? found.keptBack
-                waitAsked = [waitAsked, found.retryAfter].compactMap { $0 }.max()
-                bytesRead += found.bodies.reduce(0) { $0 + $1.utf8.count }
-                // A batch that takes the search past its limit is not searched, as with the page's files.
-                guard bytesRead <= MuseUsage.discoveryByteLimit else { return failed }
-                for body in found.bodies {
-                    if let action = MuseUsage.actionID(in: body) { return .action(action) }
-                }
+            for body in batch.bodies {
+                if let action = MuseUsage.actionID(in: body) { return .action(action) }
             }
-            break
+            text += "\n" + batch.bodies.joined(separator: "\n")
+        }
+        // No file of the page names the action: it may be in the settings module, as in earlier builds.
+        let settings = MuseUsage.settingsModule(in: text).flatMap { MuseUsage.loaderPaths(for: $0, in: text) } ?? []
+        let settingsPaths = Array(settings.prefix(MuseUsage.settingsChunkLimit))
+        for start in stride(from: 0, to: settingsPaths.count, by: MuseUsage.batchSize) {
+            guard clock() < deadline else { return .problem(.offline) }
+            guard generation == started else { return .stopped }
+            let batch = await chunks(Array(settingsPaths[start..<min(start + MuseUsage.batchSize, settingsPaths.count)]))
+            keptBack = keptBack ?? batch.keptBack
+            waitAsked = [waitAsked, batch.retryAfter].compactMap { $0 }.max()
+            bytesRead += batch.bodies.reduce(0) { $0 + $1.utf8.count }
+            // A batch that takes the search past its limit is not searched, as with the page's files.
+            guard bytesRead <= MuseUsage.discoveryByteLimit else { return failed }
+            for body in batch.bodies {
+                if let action = MuseUsage.actionID(in: body) { return .action(action) }
+            }
         }
         // Nothing was found. With every file read, the site changed; with a file kept back, that is not known.
         guard let keptBack else { return failed }

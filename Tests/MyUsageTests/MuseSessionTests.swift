@@ -1063,17 +1063,17 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(fakes.site.cookiesSentWithChunks.count - filesBefore, 0)
     }
 
-    // Value: protects=the settings module's script files count toward the 8 MB a search reads at most, and a
+    // Value: protects=the settings module's script files count toward the 12 MB a search reads at most, and a
     //   batch that takes the search past it is not searched, even when it names the action; the search ends as
     //   muse_action; fails_when=a settings module of many large files is read and searched past that limit;
     //   why_new=found by Devin Review on #15, the batch rule by Devin Review and CodeRabbit on #23; seam=none;
     //   no_claim=muse.ai's real script files (scripted)
-    func testTheSettingsModulesScriptFilesCountTowardTheEightMegabytesASearchReads() async {
-        // Arrange: muse.ai deploys, and its settings module lists seven files of 1.2 MB before the one that names
+    func testTheSettingsModulesScriptFilesCountTowardTheTwelveMegabytesASearchReads() async {
+        // Arrange: muse.ai deploys, and its settings module lists seven files of 1.9 MB before the one that names
         // the action, all in one batch of eight.
         let fakes = await connected()
         fakes.site.deploy(secondAction)
-        fakes.site.padTheSettingsModule(files: 7, bytesEach: 1_200_000)
+        fakes.site.padTheSettingsModule(files: 7, bytesEach: 1_900_000)
 
         // Act
         let outcome = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
