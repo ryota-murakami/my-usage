@@ -22,6 +22,7 @@ private final class FakeMuse: @unchecked Sendable {
     private var pageReply: HTTPReply?
     private var pageIsOversized = false
     private var settingsPadding = (files: 0, bytesEach: 0)
+    private var pageFiles: [String]?
     private var renewal: String?
     private var shares: [String: Int] = [:]
 
@@ -81,6 +82,10 @@ private final class FakeMuse: @unchecked Sendable {
     func deliverThePage() { lock.withLock { pageReply = nil } }
     /// The signed-in page grows past 2 MB after the script files it names.
     func makeThePageLongerThanTheSearchAccepts() { lock.withLock { pageIsOversized = true } }
+    /// The page names these script files, in this order. `app` and `loader` lead to the settings module as before,
+    /// `action` names the subscription action, and any other file is empty. The settings module's own file no longer
+    /// names the action, as in the deploy of December 2026.
+    func nameTheActionInThePagesOwnFiles(_ files: [String]) { lock.withLock { pageFiles = files } }
     /// The settings module lists this many files of this size first, none of which names the action.
     func padTheSettingsModule(files: Int, bytesEach: Int) {
         lock.withLock { settingsPadding = (files: files, bytesEach: bytesEach) }
@@ -125,6 +130,10 @@ private final class FakeMuse: @unchecked Sendable {
             guard known else {
                 return HTTPReply(status: 200, body: Data(#"<script src="/_next/static/chunks/public.js"></script>"#.utf8))
             }
+            if let files = lock.withLock({ pageFiles }) {
+                let scripts = files.map { #"<script src="/_next/static/chunks/\#($0).js"></script>"# }.joined()
+                return HTTPReply(status: 200, body: Data(scripts.utf8))
+            }
             let first = oversized ? #"<script src="/_next/static/chunks/oversized.js"></script>"# : ""
             // One byte more than 2 MB of markup follows the scripts of an oversized page.
             let rest = long ? String(repeating: " ", count: 2 * 1024 * 1024 + 1) : ""
@@ -145,8 +154,12 @@ private final class FakeMuse: @unchecked Sendable {
             return HTTPReply(status: 200, body: Data(#"},56115,s=>{s.v(t=>Promise.all(["static/chunks/other.js"]))},434304,s=>{s.v(t=>Promise.all([\#(pads)"static/chunks/settings.js"].map(t=>s.l(t))))}"#.utf8))
         case "/_next/static/chunks/settings.js":
             // After a rename the file still creates a server reference, under a name the search does not look for.
-            let name = lock.withLock { namesNoSubscriptionAction } ? "fetchPlanAction" : "fetchSubscriptionAction"
-            return HTTPReply(status: 200, body: Data(#"(0,d.createServerReference)("\#(valid)",d.callServer,void 0,d.findSourceMapURL,"\#(name)")"#.utf8))
+            let renamed = lock.withLock { namesNoSubscriptionAction || pageFiles != nil }
+            return HTTPReply(status: 200, body: Self.serverReference(valid, name: renamed ? "fetchPlanAction" : "fetchSubscriptionAction"))
+        case "/_next/static/chunks/action.js":
+            return HTTPReply(status: 200, body: Self.serverReference(valid, name: "fetchSubscriptionAction"))
+        case let empty where empty.hasPrefix("/_next/static/chunks/part"):
+            return HTTPReply(status: 200)
         case "/_next/static/chunks/public.js":
             return HTTPReply(status: 200, body: Data(#"console.log("signed out")"#.utf8))
         case "/_next/static/chunks/oversized.js":
@@ -158,6 +171,11 @@ private final class FakeMuse: @unchecked Sendable {
         default:
             return HTTPReply(status: 404)
         }
+    }
+
+    /// The script text that creates the server reference of one action.
+    private static func serverReference(_ id: String, name: String) -> Data {
+        Data(#"(0,d.createServerReference)("\#(id)",d.callServer,void 0,d.findSourceMapURL,"\#(name)")"#.utf8)
     }
 }
 
@@ -545,6 +563,53 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(fakes.site.pageRequests - pagesBefore, 1)
         XCTAssertEqual(Array(fakes.site.postedActions.dropFirst(postsBefore)), [firstAction, secondAction])
         XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), secondAction)
+    }
+
+    // Value: protects=signing in again and pressing Connect Muse renews an ended account when muse.ai names its action
+    //   in one of the page's own script files, the 114th of 120, and the settings module's file does not name it;
+    //   fails_when=the search stops at the 96th file or looks only in the settings module, so the press ends as
+    //   muse_action, stores nothing and the card keeps saying that the sign-in ended; why_new=muse.ai's deploy of
+    //   December 2026; seam=none; no_claim=the real script files (scripted, in the layout measured on 2026-12-24)
+    func testSigningInAgainRenewsAnEndedAccountWhenThePagesOwnScriptFilesNameTheAction() async {
+        // Arrange: muse.ai deploys with the action in a page file, the stored sign-in ends, and the owner signs in again.
+        let fakes = await connected()
+        var files = (0..<120).map { "part\($0)" }
+        files[95] = "loader"
+        files[96] = "app"
+        files[113] = "action"
+        fakes.site.deploy(secondAction)
+        fakes.site.nameTheActionInThePagesOwnFiles(files)
+        fakes.site.signOut("hatch_sess=fake-muse")
+        fakes.site.signIn("hatch_sess=fake-muse-again", percentUsed: 12)
+        fakes.cookies.hold([session("fake-muse-again")])
+
+        // Act
+        let ended = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+        let pressed = await fakes.muse.connect(now: fakes.clock.now)
+        let refreshed = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(ended.snapshot.problems, ["muse:1": .signInEnded])
+        XCTAssertEqual(pressed.result, .connected)
+        XCTAssertEqual(pressed.snapshot.problems, [:])
+        XCTAssertEqual(refreshed.events, [ProviderEvent(account: 1, code: .ready, detail: nil)])
+        XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), secondAction)
+    }
+
+    // Value: protects=a page that names more script files than any build does costs 192 downloads at most;
+    //   fails_when=every file a page names is fetched; why_new=the limit moved from 96 with muse.ai's deploy of
+    //   December 2026; seam=none; no_claim=real downloads (scripted)
+    func testASearchFetchesAtMostOneHundredNinetyTwoOfThePagesScriptFiles() async {
+        // Arrange
+        let fakes = make()
+        fakes.site.nameTheActionInThePagesOwnFiles((0..<240).map { "part\($0)" })
+
+        // Act
+        let outcome = await fakes.muse.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .problem(.formatChanged(rule: "muse_action")))
+        XCTAssertEqual(fakes.site.cookiesSentWithChunks.count, 192)
     }
 
     // Value: protects=when the action the scripts name is refused as well, the card says muse.ai changed and
@@ -998,17 +1063,17 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(fakes.site.cookiesSentWithChunks.count - filesBefore, 0)
     }
 
-    // Value: protects=the settings module's script files count toward the 8 MB a search reads at most, and a
+    // Value: protects=the settings module's script files count toward the 12 MB a search reads at most, and a
     //   batch that takes the search past it is not searched, even when it names the action; the search ends as
     //   muse_action; fails_when=a settings module of many large files is read and searched past that limit;
     //   why_new=found by Devin Review on #15, the batch rule by Devin Review and CodeRabbit on #23; seam=none;
     //   no_claim=muse.ai's real script files (scripted)
-    func testTheSettingsModulesScriptFilesCountTowardTheEightMegabytesASearchReads() async {
-        // Arrange: muse.ai deploys, and its settings module lists seven files of 1.2 MB before the one that names
+    func testTheSettingsModulesScriptFilesCountTowardTheTwelveMegabytesASearchReads() async {
+        // Arrange: muse.ai deploys, and its settings module lists seven files of 1.9 MB before the one that names
         // the action, all in one batch of eight.
         let fakes = await connected()
         fakes.site.deploy(secondAction)
-        fakes.site.padTheSettingsModule(files: 7, bytesEach: 1_200_000)
+        fakes.site.padTheSettingsModule(files: 7, bytesEach: 1_900_000)
 
         // Act
         let outcome = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
