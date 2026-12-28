@@ -22,7 +22,7 @@ MyUsage is a personal tool. The owner is its only user, is busy, and hands the w
 
 The owner wants no installer script: `Scripts/install.sh` was removed in 1.6.0 and must not come back.
 
-Pandabrew installs MyUsage (Owner, 2026-12-11). A build is published to the Registry `laststance/pandabrew-registry` as the Package `myusage`, and `panda` puts it in `/Applications`. Never copy a build into `/Applications` by hand: `panda upgrade` would no longer know what is there.
+Pandabrew installs MyUsage (Owner, 2026-12-11). A build is published to the Registry `ryota-murakami/pandabrew-registry` as the Package `myusage`, and `panda` puts it in `/Applications`. Never copy a build into `/Applications` by hand: `panda upgrade` would no longer know what is there.
 
 A merge to `main` means: ship it. Shipping means that `main` runs from `/Applications/MyUsage.app` on this Mac, installed by Pandabrew, so the Registry holds the same build for the owner's other Macs. So after every merge of a change to the app, do all three steps below in the same turn, without being asked. Never end a turn with a merged change that is not installed. (Owner, 2026-12-05.)
 
