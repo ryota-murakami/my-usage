@@ -76,6 +76,26 @@ import XCTest
         }
     }
 
+    // Value: protects=a switch stays under the pointer that pressed it; fails_when=the preview changes its height with the
+    //   theme or the links and moves every control below it; why_new=#96, seen in the recording of the design review;
+    //   seam=none; no_claim=the drawn preview
+    func testChangingTheLookDoesNotMoveTheControlsBelowThePreview() throws {
+        // Arrange
+        _ = NSApplication.shared
+        let look = PopoverAppearance(defaults: nil)
+        let pane = NSHostingView(rootView: AppearanceSettings(appearance: look).frame(width: 480))
+        let before = pane.fittingSize
+
+        // Act
+        look.theme = .classic
+        look.showsLinks = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
+        // Assert
+        XCTAssertGreaterThan(before.height, 400)
+        XCTAssertEqual(pane.fittingSize, before)
+    }
+
     // Value: protects=the window opens on the pane used last, also after a relaunch; fails_when=it always opens on General,
     //   or building the window overwrites the choice; why_new=#96; seam=none; no_claim=none beyond protects
     func testTheWindowOpensOnThePaneUsedLast() throws {

@@ -251,6 +251,8 @@ struct AppearanceSettings: View {
 /// a solid colour under it, because Classic draws no background.
 struct LookPreview: View {
     @ObservedObject var appearance: PopoverAppearance
+    /// The height of Liquid Glass with its link.
+    private static let height: CGFloat = 168
     /// Light or Dark of the window, which is what Same as macOS means.
     @Environment(\.colorScheme) private var systemScheme
 
@@ -282,6 +284,8 @@ struct LookPreview: View {
         .padding(.horizontal, 17).padding(.vertical, SectionSurface.insideEdge)
         .sectionSurface(appearance.theme)
         .padding(.vertical, 5)
+        // As tall as its tallest look, so that the switch the owner just pressed does not move from under the pointer.
+        .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height, alignment: .top)
         .background(PopoverBackground(appearance: appearance))
         .background(Color(nsColor: .windowBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
