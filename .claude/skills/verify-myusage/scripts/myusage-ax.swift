@@ -399,7 +399,12 @@ case "settings-press":
     if (attribute(target, kAXEnabledAttribute) as? Bool) == false { fail("\"\(parts[0])\" is off", 9) }
     if text(target, kAXRoleAttribute) == "AXSlider" {
         guard parts.count == 2, let value = Double(parts[1]) else { fail("a slider needs a value, such as =0.55", 64) }
-        AXUIElementSetAttributeValue(target, kAXValueAttribute as CFString, value as CFNumber)
+        // SwiftUI's slider takes no value through Accessibility, only steps, which is how VoiceOver moves it.
+        for _ in 0..<20 {
+            guard let now = attribute(target, kAXValueAttribute) as? Double, abs(now - value) > 0.01 else { break }
+            AXUIElementPerformAction(target, (now < value ? kAXIncrementAction : kAXDecrementAction) as CFString)
+            usleep(80_000)
+        }
     } else {
         AXUIElementPerformAction(target, kAXPressAction as CFString)
         if parts.count == 2 {
