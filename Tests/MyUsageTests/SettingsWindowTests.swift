@@ -92,6 +92,28 @@ import XCTest
         XCTAssertEqual(relaunched.title, "Accounts")
     }
 
+    // Value: protects=the window comes back where the owner left it, and never off every screen; fails_when=it jumps to the
+    //   middle, or opens on a display that is gone; why_new=#96; seam=place(_:on:) takes the screens; no_claim=real displays
+    func testTheWindowComesBackWhereItWasLeftUnlessThatScreenIsGone() throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let (_, first, _) = try window(defaults)
+        first.setFrameTopLeftPoint(NSPoint(x: 140, y: 720))
+        first.delegate?.windowDidMove?(Notification(name: NSWindow.didMoveNotification))
+        let (controller, relaunched, _) = try window(defaults)
+
+        // Act
+        controller.place(relaunched, on: [NSRect(x: 0, y: 0, width: 1_728, height: 1_084)])
+        let kept = NSPoint(x: relaunched.frame.minX, y: relaunched.frame.maxY)
+        controller.place(relaunched, on: [NSRect(x: 5_000, y: 5_000, width: 800, height: 600)])
+        let moved = NSPoint(x: relaunched.frame.minX, y: relaunched.frame.maxY)
+
+        // Assert
+        XCTAssertEqual(kept, NSPoint(x: 140, y: 720))
+        XCTAssertNotEqual(moved, kept)
+        XCTAssertNil(UserDefaults.standard.object(forKey: "NSWindow Frame MyUsage.settings"))
+    }
+
     // Value: protects=a pane only a later version knows does not leave the window without content; fails_when=an unknown
     //   name is trusted; why_new=#96; seam=none; no_claim=none beyond protects
     func testAnUnknownPaneFallsBackToGeneral() {

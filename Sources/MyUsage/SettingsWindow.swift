@@ -47,8 +47,12 @@ enum SettingsPane: String, CaseIterable, Sendable {
 /// `AppDelegate` creates it at the first Settings… and keeps it, so there is only ever one. It owns no setting: the
 /// panes change the models and the look the popover already uses.
 @MainActor final class SettingsWindowController: NSWindowController, NSWindowDelegate {
+    /// The preference key of the window's top left corner. The panes differ in height, so the bottom would not do.
+    static let placeKey = "settings-place-v1"
+
     private let model: UsageModel
     private let tabs: SettingsTabs
+    private let defaults: UserDefaults?
 
     /// - Parameters:
     ///   - model: The CodeRabbit model, which also holds Launch at Login.
@@ -57,6 +61,7 @@ enum SettingsPane: String, CaseIterable, Sendable {
     ///   - defaults: Where the pane shown last and the window's place are saved; `nil` saves neither.
     init(model: UsageModel, hub: ProviderHub, appearance: PopoverAppearance, defaults: UserDefaults?) {
         self.model = model
+        self.defaults = defaults
         tabs = SettingsTabs(defaults: defaults)
         for pane in SettingsPane.allCases {
             let content: AnyView
@@ -83,10 +88,9 @@ enum SettingsPane: String, CaseIterable, Sendable {
         window.isReleasedWhenClosed = false
         window.collectionBehavior.insert(.moveToActiveSpace)
         super.init(window: window)
+        place(window, on: NSScreen.screens.map(\.visibleFrame))
+        // Only a move from here on is the owner's.
         window.delegate = self
-        window.center()
-        // A place saved earlier wins over the middle of the screen.
-        if defaults != nil { window.setFrameAutosaveName("MyUsage.settings") }
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("The window is built in code") }
@@ -96,6 +100,26 @@ enum SettingsPane: String, CaseIterable, Sendable {
         NSApp.activate(ignoringOtherApps: true)
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Puts the window where the owner left it, or in the middle of the screen the first time and when that place is on
+    /// no screen any more.
+    ///
+    /// Not AppKit's own `setFrameAutosaveName`: that writes to the process's preferences, and a development run and the
+    /// tests have to stay out of them.
+    func place(_ window: NSWindow, on screens: [NSRect]) {
+        guard let saved = defaults?.string(forKey: Self.placeKey).map(NSPointFromString),
+              // A point just inside the title bar has to be on a screen, or the window could not be dragged back.
+              screens.contains(where: { $0.contains(NSPoint(x: saved.x + 20, y: saved.y - 10)) }) else {
+            window.center()
+            return
+        }
+        window.setFrameTopLeftPoint(saved)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard let frame = window?.frame else { return }
+        defaults?.set(NSStringFromPoint(NSPoint(x: frame.minX, y: frame.maxY)), forKey: Self.placeKey)
     }
 
     /// Launch at Login is approved in System Settings, so its state is read again when the owner comes back.
