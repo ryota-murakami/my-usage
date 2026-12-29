@@ -9,6 +9,10 @@
 #   myusage-verify press <name> [--shot <n>]  press a popover button, print what changed, capture it as <n>
 #   myusage-verify menu-list              the … menu's items, "✓" before a chosen one
 #   myusage-verify menu "<A>[><B>]"        choose a … menu item, ">" walks into a submenu
+#   myusage-verify settings [<pane>]      open the Settings window through the … menu, or switch its pane
+#   myusage-verify settings-tree          its accessibility tree
+#   myusage-verify settings-press "<c>[=<v>]"  press a control by name; =<v> chooses in a pop-up button or sets a slider
+#   myusage-verify settings-shot <name>   the Settings window as evidence/<name>.png, its tree as <name>.tree.txt
 #   myusage-verify shot <name>            the popover's window as evidence/<name>.png, its tree as <name>.tree.txt
 #   myusage-verify item-shot <name>       the menu bar item as evidence/<name>.png
 #   myusage-verify log [10m]              the run's unified log lines, also saved to evidence/
@@ -16,7 +20,8 @@
 #   myusage-verify cleanup                stop the dev run, restore the dev state, keep the evidence
 #   myusage-verify snapshots              draw every state of the popover the tests know to PNG files
 #   myusage-verify installed <command>    doctor | open | close | tree | texts | press | menu-list | menu | shot |
-#                                         item-shot | log, on the installed app; it is never launched, killed or replaced
+#                                         item-shot | settings | settings-tree | settings-press | settings-shot | log, on
+#                                         the installed app; it is never launched, killed or replaced
 set -euo pipefail
 
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -242,6 +247,12 @@ shot() {
   "$AX" "$pid" shot "$(evidence_dir)/$name.png"
 }
 
+settings_shot() {
+  local name="${1:?settings-shot needs a name}" pid
+  pid="$(target_pid)"; [[ -n "$pid" ]] || die "MyUsage is not running"
+  "$AX" "$pid" settings-shot "$(evidence_dir)/$name.png"
+}
+
 item_shot() {
   local name="${1:?item-shot needs a name}" pid x y w h dir
   pid="$(target_pid)"; [[ -n "$pid" ]] || die "MyUsage is not running"
@@ -312,7 +323,7 @@ installed() {
   pid="$(installed_pid || true)"
   front_file="$RUNS/installed-$(date +%Y%m%d)/front.bundle"
   case "$sub" in
-    open|shot|press|menu|menu-list|tree|texts)
+    open|shot|press|menu|menu-list|tree|texts|settings*)
       # The owner's popover takes the keyboard focus: wait for a pause, and remember which app had it.
       mkdir -p "$(dirname "$front_file")"
       local front
@@ -377,6 +388,14 @@ installed() {
       [[ -n "$pid" ]] || die "the installed app is not running"
       guard_installed_menu "${1:?menu needs an item}"
       "$AX" "$pid" menu "$@";;
+    settings|settings-tree)
+      [[ -n "$pid" ]] || die "the installed app is not running"
+      "$AX" "$pid" "$sub" "$@";;
+    settings-press)
+      [[ -n "$pid" ]] || die "the installed app is not running"
+      guard_installed_menu "${1:?settings-press needs a control}"
+      "$AX" "$pid" settings-press "$@";;
+    settings-shot) settings_shot "$@";;
     shot) shot "$@";;
     item-shot) item_shot "$@";;
     log) show_log "$@";;
@@ -391,7 +410,8 @@ case "$command" in
   doctor) doctor;;
   open|close|tree|texts|menu-list) "$AX" "$(run_pid)" "$command";;
   press) press "$@";;
-  menu) "$AX" "$(run_pid)" menu "$@";;
+  menu|settings|settings-tree|settings-press) "$AX" "$(run_pid)" "$command" "$@";;
+  settings-shot) settings_shot "$@";;
   shot) shot "$@";;
   item-shot) item_shot "$@";;
   log) show_log "$@";;
@@ -399,5 +419,5 @@ case "$command" in
   cleanup) cleanup;;
   snapshots) snapshots;;
   installed) installed "$@";;
-  *) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 64;;
+  *) sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 64;;
 esac

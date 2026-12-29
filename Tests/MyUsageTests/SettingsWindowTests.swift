@@ -72,7 +72,7 @@ import XCTest
             let content = window.contentLayoutRect.size
             XCTAssertEqual(content.width, 480, accuracy: 1, pane.title)
             XCTAssertEqual(content.height, shown.preferredContentSize.height, accuracy: 1, pane.title)
-            XCTAssertGreaterThan(content.height, 200, pane.title)
+            XCTAssertGreaterThan(content.height, 90, pane.title)
         }
     }
 

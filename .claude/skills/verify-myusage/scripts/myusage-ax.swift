@@ -13,7 +13,11 @@
 //                    with MYUSAGE_AX_SHOT=<png> also capture the answer. Buttons that open Chrome are refused.
 //   shot <png>       capture the popover as <png> and its tree beside it
 //   menu-list        the items of the … menu, "✓" before a chosen one; the menu is closed again
-//   menu <A>[><B>]   choose an item of the … menu; ">" walks into a submenu, as in "Theme>Classic"
+//   menu <A>[><B>]   choose an item of the … menu; ">" walks into a submenu
+//   settings [<pane>]          open the Settings window through the … menu, or switch its pane; print the window's title
+//   settings-tree              the Settings window's accessibility tree
+//   settings-press <c>[=<v>]   press the control named <c>; with a value, choose <v> in a pop-up button or set a slider
+//   settings-shot <png>        capture the Settings window as <png> and its tree beside it
 import AppKit
 import ApplicationServices
 
@@ -46,7 +50,7 @@ func fail(_ message: String, _ code: Int32) -> Never {
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 guard arguments.count >= 2, let pid = pid_t(arguments[0]) else {
-    fail("usage: myusage-ax <pid> trusted|item|window|open|close|tree|texts|press <name>|shot <png>|menu-list|menu <A>[><B>]", 64)
+    fail("usage: myusage-ax <pid> trusted|item|window|open|close|tree|texts|press <name>|shot <png>|menu-list|menu <A>[><B>]|settings [<pane>]|settings-tree|settings-press <c>[=<v>]|settings-shot <png>", 64)
 }
 let command = arguments[1]
 let argument = arguments.count > 2 ? arguments[2...].joined(separator: " ") : nil
@@ -70,14 +74,15 @@ func menuBarItem() -> AXUIElement {
 }
 
 /// The popover's window: the on-screen window of this process that is taller than the menu bar. The … menu is a window
-/// of this process too, at the pop-up menu level above the popover's, so windows from that level up are left out.
+/// of this process too, at the pop-up menu level above the popover's, so windows from that level up are left out. The
+/// Settings window is at the normal level, 0, below the popover's.
 func popoverWindow() -> Int? {
     let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
     let menuLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
     return list.first { info in
         (info[kCGWindowOwnerPID as String] as? pid_t) == pid
             && ((info[kCGWindowBounds as String] as? [String: CGFloat])?["Height"] ?? 0) > 100
-            && (info[kCGWindowLayer as String] as? Int ?? 0) < menuLevel
+            && (1..<menuLevel).contains(info[kCGWindowLayer as String] as? Int ?? 0)
     }?[kCGWindowNumber as String] as? Int
 }
 
@@ -146,15 +151,52 @@ func treeText(_ root: AXUIElement) -> String {
 
 /// Saves the open popover as `<png>` and its tree beside it, before the owner's next click can close it. Returns
 /// whether the popover was still open after the capture, so that the picture shows it and not its closing.
-func capture(_ root: AXUIElement, to png: String) -> Bool {
-    guard let window = popoverWindow() else { return false }
+func capture(_ root: AXUIElement, to png: String, window find: () -> Int? = popoverWindow) -> Bool {
+    guard let window = find() else { return false }
     try? treeText(root).write(toFile: (png as NSString).deletingPathExtension + ".tree.txt", atomically: true, encoding: .utf8)
     let screencapture = Process()
     screencapture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
     screencapture.arguments = ["-x", "-o", "-l", String(window), png]
     guard (try? screencapture.run()) != nil else { return false }
     screencapture.waitUntilExit()
-    return screencapture.terminationStatus == 0 && popoverWindow() == window
+    return screencapture.terminationStatus == 0 && find() == window
+}
+
+/// The Settings window's id: this process's on-screen window at the normal level that is no alert, which has no title.
+func settingsWindowID() -> Int? {
+    let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
+    return list.first { info in
+        (info[kCGWindowOwnerPID as String] as? pid_t) == pid && (info[kCGWindowLayer as String] as? Int) == 0
+            && !((info[kCGWindowName as String] as? String) ?? "").isEmpty
+    }?[kCGWindowNumber as String] as? Int
+}
+
+let settingsPanes: Set<String> = ["General", "Appearance", "Accounts"]
+
+func openSettings() -> AXUIElement? {
+    ((attribute(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []).first {
+        settingsPanes.contains(text($0, kAXTitleAttribute) ?? "")
+    }
+}
+
+/// The Settings window, opened first through the … menu's Settings… when it is closed.
+func settingsRoot() -> AXUIElement {
+    if let root = openSettings() { return root }
+    let menu = openEllipsisMenu()
+    guard let item = menuItems(of: menu).first(where: { text($0, kAXTitleAttribute) == "Settings…" }) else {
+        closeMenu(menu)
+        fail("the … menu has no Settings…: run menu-list", 12)
+    }
+    AXUIElementPerformAction(item, kAXPressAction as CFString)
+    guard wait(4, until: { openSettings() != nil }), let root = openSettings() else { fail("the Settings window did not open", 15) }
+    usleep(300_000)
+    return root
+}
+
+/// The names of a control and of the text beside it that macOS links to it as its title, which is what VoiceOver reads
+/// for a switch in a form.
+func controlNames(_ element: AXUIElement) -> [String] {
+    names(element) + (attribute(element, kAXTitleUIElementAttribute).map { names($0 as! AXUIElement) } ?? [])
 }
 
 let pressable: Set<String> = ["AXButton", "AXMenuButton", "AXCheckBox", "AXLink", "AXRadioButton", "AXPopUpButton",
@@ -323,6 +365,60 @@ case "menu":
             current = submenu
         }
     }
+
+case "settings":
+    var root = settingsRoot()
+    if let pane = argument {
+        guard settingsPanes.contains(pane) else { fail("no pane \"\(pane)\": General, Appearance or Accounts", 12) }
+        walk(root) { element, _ in
+            if text(element, kAXRoleAttribute) == "AXButton", names(element).contains(pane) {
+                AXUIElementPerformAction(element, kAXPressAction as CFString)
+            }
+        }
+        guard wait(2, until: { openSettings().flatMap { text($0, kAXTitleAttribute) } == pane }) else {
+            fail("the window did not switch to \(pane)", 15)
+        }
+        // The window grows or shrinks to the pane.
+        usleep(400_000)
+        root = settingsRoot()
+    }
+    print(text(root, kAXTitleAttribute) ?? "?")
+
+case "settings-tree":
+    print(treeText(settingsRoot()), terminator: "")
+
+case "settings-press":
+    guard let whole = argument else { fail("settings-press needs a control", 64) }
+    let parts = whole.split(separator: "=", maxSplits: 1).map(String.init)
+    var target: AXUIElement?
+    walk(settingsRoot()) { element, _ in
+        let role = text(element, kAXRoleAttribute) ?? ""
+        if target == nil, pressable.contains(role) || role == "AXSlider", controlNames(element).contains(parts[0]) { target = element }
+    }
+    guard let target else { fail("no control named \"\(parts[0])\" in this pane: run settings-tree", 8) }
+    if (attribute(target, kAXEnabledAttribute) as? Bool) == false { fail("\"\(parts[0])\" is off", 9) }
+    if text(target, kAXRoleAttribute) == "AXSlider" {
+        guard parts.count == 2, let value = Double(parts[1]) else { fail("a slider needs a value, such as =0.55", 64) }
+        AXUIElementSetAttributeValue(target, kAXValueAttribute as CFString, value as CFNumber)
+    } else {
+        AXUIElementPerformAction(target, kAXPressAction as CFString)
+        if parts.count == 2 {
+            var menu: AXUIElement?
+            guard wait(2, until: { menu = openMenu(under: target); return menu != nil }), let menu,
+                  let item = menuItems(of: menu).first(where: { text($0, kAXTitleAttribute) == parts[1] }) else {
+                fail("no choice \"\(parts[1])\" in \"\(parts[0])\"", 12)
+            }
+            AXUIElementPerformAction(item, kAXPressAction as CFString)
+        }
+    }
+    usleep(400_000)
+    print("pressed \(whole)")
+
+case "settings-shot":
+    guard let png = argument else { fail("settings-shot needs a file name", 64) }
+    guard capture(settingsRoot(), to: png, window: settingsWindowID) else { fail("the Settings window closed during the shot", 13) }
+    print(png)
+    print((png as NSString).deletingPathExtension + ".tree.txt")
 
 default:
     fail("unknown command \(command)", 64)

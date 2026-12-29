@@ -286,17 +286,18 @@ struct AccountsSettings: View {
 
     var body: some View {
         let connected = hub.models.filter { !$0.removals.isEmpty }
+        let empty = !model.offersDisconnect && connected.isEmpty
         Form {
             // Nothing is connected yet: the way to change that is in the popover.
-            if !model.offersDisconnect, connected.isEmpty {
+            if empty {
                 Text("No accounts yet. Connect a service in the popover.").foregroundStyle(.secondary)
             }
             if model.offersDisconnect { codeRabbit }
             ForEach(connected, id: \.id) { ProviderConnections(model: $0) }
         }
         .formStyle(.grouped)
-        // As tall as three or four services; more of them scroll.
-        .frame(height: 440)
+        // As tall as three or four services, and more of them scroll. One sentence alone needs no such room.
+        .frame(height: empty ? 100 : 440)
     }
 
     /// CodeRabbit's group stays while there is a connection to forget, also after its sign-in ended.
