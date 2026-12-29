@@ -453,6 +453,17 @@ extension Color {
     static let popoverWell = Color.primary.opacity(0.1)
     /// The outline of a pill button, a step stronger than its fill. Used by ``GlassPillButtonStyle``.
     static let popoverPillRim = Color.primary.opacity(0.14)
+    /// What today took from a credit: magenta, apart from the section's blue and from the orange and red of warnings.
+    ///
+    /// Light and Dark have a step of their own, checked against the card and each other for colour blindness. Used by
+    /// ``UsageGauge`` and ``SpendReadout``.
+    static func spendToday(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? Color(red: 0.969, green: 0.396, blue: 0.682) : Color(red: 0.761, green: 0.145, blue: 0.490)
+    }
+    /// What yesterday took from a credit: aqua. See ``spendToday(for:)``.
+    static func spendYesterday(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? Color(red: 0.247, green: 0.863, blue: 0.796) : Color(red: 0.0, green: 0.722, blue: 0.580)
+    }
     /// Subtle pure-black (Light) or pure-white (Dark) 1px outline for recessed wells and tracks (never tinted neutral).
     static func popoverWellRim(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
@@ -463,34 +474,108 @@ extension Color {
 /// or red when an allowance warns.
 ///
 /// It replaces the 48-point bar of 1.3, which the owner found hard to read. Used by ``QuotaCardView`` and by the
-/// CodeRabbit section's refill-rate band.
+/// CodeRabbit section's refill-rate band. A credit's gauge also colours what today and yesterday took from it.
 struct UsageGauge: View {
     /// The share used, 0 to 100. Values outside are drawn at the nearest end.
     let usedPercent: Double
     let tint: Color
     /// Whether the capsule fills by consumed share (`.used`) or drains by remaining share (`.remaining`).
     var mode: PopoverAppearance.GaugeMode = .used
+    /// The share spent today, 0 to 100, a part of `usedPercent`.
+    var todayPercent: Double = 0
+    /// The share spent yesterday, 0 to 100, a part of `usedPercent`.
+    var yesterdayPercent: Double = 0
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// The widths of a gauge's coloured parts, in points.
+    struct Parts: Equatable {
+        /// The provider's colour: the older spend in `.used`, what is left in `.remaining`.
+        var fill: CGFloat
+        var today: CGFloat = 0
+        var yesterday: CGFloat = 0
+        /// The space between two parts.
+        var gap: CGFloat = 0
+
+        /// The width from the left end of the track to the end of the last part.
+        var total: CGFloat {
+            let shown = [fill, today, yesterday].filter { $0 > 0 }
+            return shown.reduce(0, +) + gap * CGFloat(max(0, shown.count - 1))
+        }
+    }
+
     var body: some View {
         GeometryReader { proxy in
-            let share = mode.fillShare(usedPercent: usedPercent)
+            let parts = Self.parts(width: proxy.size.width, usedPercent: usedPercent, todayPercent: todayPercent,
+                                   yesterdayPercent: yesterdayPercent, mode: mode)
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.popoverWell)
                     .overlay(Capsule().strokeBorder(Color.popoverWellRim(for: colorScheme), lineWidth: 0.5))
-                // Keep the fill mounted so toggling 0% <-> 100% glides smoothly across the track while any
+                // Keep the parts mounted so toggling 0% <-> 100% glides smoothly across the track while any
                 // non-zero share stays visible as at least a 6 pt dot without overflowing narrow widths.
-                Capsule()
-                    .fill(tint)
-                    .frame(width: share > 0 ? min(proxy.size.width, max(6, proxy.size.width * share)) : 0)
-                    .opacity(share > 0 ? 1 : 0)
-                    .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0), value: share)
+                HStack(spacing: 0) {
+                    part(tint, parts.fill, gap: parts.today + parts.yesterday > 0 ? parts.gap : 0)
+                    // The newest spend stands where the gauge moves: at the end of the fill, or right after what is left.
+                    switch mode {
+                    case .used:
+                        part(.spendYesterday(for: colorScheme), parts.yesterday, gap: parts.today > 0 ? parts.gap : 0)
+                        part(.spendToday(for: colorScheme), parts.today)
+                    case .remaining:
+                        part(.spendToday(for: colorScheme), parts.today, gap: parts.yesterday > 0 ? parts.gap : 0)
+                        part(.spendYesterday(for: colorScheme), parts.yesterday)
+                    }
+                }
+                .clipShape(Capsule())
+                .opacity(parts.total > 0 ? 1 : 0)
+                .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0), value: parts)
             }
         }
         .frame(height: 6)
         .accessibilityHidden(true)
+    }
+
+    /// One coloured part, followed by the space to the next one.
+    @ViewBuilder private func part(_ color: Color, _ width: CGFloat, gap: CGFloat = 0) -> some View {
+        Rectangle().fill(color).frame(width: width)
+        Color.clear.frame(width: width > 0 ? gap : 0)
+    }
+
+    /// Divides the track between the older spend or what is left, and the last two days.
+    ///
+    /// The days never widen the gauge: in `.used` they take their room from the fill, in `.remaining` they stay in the
+    /// consumed part of the track. A day that cost anything is at least 3 pt wide, so that a dollar of two hundred
+    /// still shows.
+    ///
+    /// - Parameters:
+    ///   - width: The width of the track.
+    ///   - usedPercent: The whole share used, 0 to 100.
+    static func parts(width: CGFloat, usedPercent: Double, todayPercent: Double, yesterdayPercent: Double,
+                      mode: PopoverAppearance.GaugeMode) -> Parts {
+        let least: CGFloat = 3
+        let share = mode.fillShare(usedPercent: usedPercent)
+        let fill = share > 0 ? min(width, max(6, width * share)) : 0
+        let days = [todayPercent, yesterdayPercent].map { percent -> CGFloat in
+            percent.isFinite && percent > 0 ? max(least, width * min(100, percent) / 100) : 0
+        }
+        let count = CGFloat(days.filter { $0 > 0 }.count)
+        let wanted = days[0] + days[1]
+        let room = mode == .used ? fill : width - fill
+        guard count > 0, room > 0 else { return Parts(fill: fill) }
+        // Everything fits beside the older spend or in the consumed part.
+        if wanted + count <= room {
+            return Parts(fill: mode == .used ? room - wanted - count : fill, today: days[0], yesterday: days[1], gap: 1)
+        }
+        let rest: CGFloat = mode == .used ? 0 : fill
+        // The gaps left once the older spend has given way: between the days, and after what is left.
+        let gaps = count - 1 + (rest > 0 ? 1 : 0)
+        // No room for a gap and two visible days: divide what there is.
+        guard room - gaps >= least * count else {
+            return Parts(fill: rest, today: room * days[0] / wanted, yesterday: room * days[1] / wanted)
+        }
+        let free = room - gaps
+        let today = count == 1 ? (days[0] > 0 ? free : 0) : min(free - least, max(least, free * days[0] / wanted))
+        return Parts(fill: rest, today: today, yesterday: free - today, gap: 1)
     }
 }
 

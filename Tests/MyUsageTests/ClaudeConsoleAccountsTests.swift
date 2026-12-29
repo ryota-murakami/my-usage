@@ -40,12 +40,13 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
              status: 403)
     }
 
-    /// A transport that answers by sign-in and path; anything else is a 404.
+    /// The path of the request for the cost of today and yesterday.
+    private static let costPath = "/v1/organizations/analytics/cost"
+
+    /// A transport that answers by sign-in and path. A cost request without a route is told that nothing was spent;
+    /// anything else is a 404.
     private func transport(_ routes: [String: HTTPReply]) -> ScriptedSiteTransport {
-        ScriptedSiteTransport { request in
-            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
-            return routes["\(cookie) \(request.url?.path ?? "")"] ?? HTTPReply(status: 404)
-        }
+        ScriptedSiteTransport(routeHandler(routes))
     }
 
     /// The routes of one working account: its list, its credits and its label.
@@ -573,6 +574,73 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(outcome.snapshot.cards.map(\.subtitle), ["Research", "Operations · bbbb", "Operations · cccc", "dddd"])
     }
 
+    // MARK: The cost of today and yesterday
+
+    // Value: protects=a refresh colours the gauge with what the account spent today and yesterday; fails_when=the cost
+    //   is not asked for, or its answer does not reach the card; why_new=#94; seam=none; no_claim=that the real
+    //   Console accepts the request (scripted replies)
+    func testARefreshShowsWhatTheAccountSpentTodayAndYesterday() async throws {
+        // Arrange: the clock stands at 2026-11-30T00:53:20Z; the calendar's days are UTC days.
+        var all = routes(cookieA, orgA, left: 9_213)
+        all["\(cookieA) \(Self.costPath)"] = json("""
+        {"data": [
+          {"starting_at": "2026-11-30T00:00:00Z", "cost": {"currency": "USD", "amount": "1230.000000"}},
+          {"starting_at": "2026-11-29T22:00:00Z", "cost": {"currency": "USD", "amount": "410.000000"}}
+        ], "data_refreshed_at": "2026-11-30T00:23:00Z"}
+        """)
+        let scripted = transport(all)
+        let clock = ManualClock()
+        let accounts = ClaudeConsoleAccounts(defaults: isolatedDefaults(), secrets: CountingSecretStore(),
+                                             cookies: ScriptedSiteCookieStore([session("a")]), transport: scripted,
+                                             userAgent: "MyUsage/9.9.9", clock: { clock.now }, calendar: utcCalendar)
+        _ = await accounts.connect(now: clock.now)
+
+        // Act
+        let outcome = await accounts.refresh(.refresh, now: clock.now)
+
+        // Assert
+        guard case .meter(_, _, "$92.13 left", _, _, _, let recent?) = outcome.snapshot.cards.first?.lines.first else {
+            return XCTFail("The grant's row carries no spend")
+        }
+        XCTAssertEqual(recent.days.map(\.value), ["$12.30", "$4.10"])
+        XCTAssertEqual(recent.days[0].percent, 6.15, accuracy: 0.0001)
+        XCTAssertEqual(recent.days[1].percent, 2.05, accuracy: 0.0001)
+        XCTAssertEqual(recent.through, Date(timeIntervalSince1970: 1_795_998_180))
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .ready, detail: nil)])
+    }
+
+    // Value: protects=an account keeps its fresh balance and its sign-in when only the cost is refused, and the log says
+    //   why; fails_when=a 401 or 429 of the cost ends the sign-in, marks the card or holds back the next read;
+    //   why_new=#94, an optional request behind the required one; seam=none; no_claim=the Console's real refusals
+    func testARefusedCostLeavesTheBalanceAndTheSignInAndNamesItselfInTheLog() async {
+        // Arrange
+        let refusals: [(reply: HTTPReply, detail: String)] = [
+            (json("{}", status: 401), "cost=http_401"),
+            (json("{}", status: 403), "cost=403"),
+            (endedSession(), "cost=session_invalid"),
+            (json("{}", status: 429, headers: ["Retry-After": "600"]), "cost=429"),
+            (json("{}", status: 500), "cost=500"),
+            (json(#"{"rows": []}"#), "cost=console_cost")
+        ]
+
+        for refusal in refusals {
+            var all = routes(cookieA, orgA, left: 5_000)
+            all["\(cookieA) \(Self.costPath)"] = refusal.reply
+            let fakes = make(sessions: [session("a")], transport: transport(all))
+            _ = await fakes.accounts.connect(now: fakes.clock.now)
+
+            // Act: the second read is one the owner did not ask for, which a 429 wait would skip.
+            let first = await fakes.accounts.refresh(.refresh, now: fakes.clock.now)
+            let second = await fakes.accounts.refresh(.scheduled, now: fakes.clock.now)
+
+            // Assert
+            XCTAssertEqual(first.snapshot.problems, [:], refusal.detail)
+            XCTAssertEqual(leftOnEachCard(first.snapshot.cards), ["$50.00 left"], refusal.detail)
+            XCTAssertEqual(first.events, [ProviderEvent(account: 1, code: .ready, detail: refusal.detail)])
+            XCTAssertEqual(second.events, first.events)
+        }
+    }
+
     // MARK: Refresh and Remove
 
     /// Adds account a and b through one press and returns the fakes with a transport that can be re-scripted.
@@ -587,8 +655,9 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
 
     private func routeHandler(_ routes: [String: HTTPReply]) -> @Sendable (URLRequest) throws -> HTTPReply {
         { request in
-            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
-            return routes["\(cookie) \(request.url?.path ?? "")"] ?? HTTPReply(status: 404)
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? "", path = request.url?.path ?? ""
+            let nothingSpent = HTTPReply(status: 200, body: Data(#"{"data": [], "data_refreshed_at": null}"#.utf8))
+            return routes["\(cookie) \(path)"] ?? (path == Self.costPath ? nothingSpent : HTTPReply(status: 404))
         }
     }
 
@@ -616,7 +685,7 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
     /// What is left on the first row of each card, in the order of the cards.
     private func leftOnEachCard(_ cards: [QuotaCard]) -> [String] {
         cards.map { card in
-            guard case .meter(_, _, let value, _, _, _) = card.lines.first else { return "" }
+            guard case .meter(_, _, let value, _, _, _, _) = card.lines.first else { return "" }
             return value
         }
     }
@@ -1099,6 +1168,7 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         let connected = await fakes.accounts.connect(now: fakes.clock.now)
         var degradedRoutes = initialRoutes
         degradedRoutes["\(cookieA) /api/organizations/\(orgA)/invoices"] = json("{}", status: 503)
+        degradedRoutes["\(cookieA) \(Self.costPath)"] = json("{}", status: 503)
         scripted.answer(routeHandler(degradedRoutes))
         let refreshedWhenInvoicesDown = await fakes.accounts.refresh(.refresh, now: fakes.clock.now)
         var rateLimitedInvoicesRoutes = initialRoutes
@@ -1940,7 +2010,8 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(leftOnEachCard(serialOutcome.snapshot.cards), ["$190.00 left", "$110.00 left"])
         XCTAssertEqual(storedOrgBHeader, s1Header)
         XCTAssertEqual(
-            secondRefreshRequests.map { "\($0.value(forHTTPHeaderField: "Cookie") ?? "") \($0.url?.path ?? "")" },
+            secondRefreshRequests.filter { $0.url?.path != Self.costPath }
+                .map { "\($0.value(forHTTPHeaderField: "Cookie") ?? "") \($0.url?.path ?? "")" },
             [
                 "\(s1Header) /api/organizations/\(orgA)/prepaid/credits",
                 "\(s1Header) /api/organizations/\(orgB)/prepaid/credits"

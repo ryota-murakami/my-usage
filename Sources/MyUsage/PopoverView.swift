@@ -74,6 +74,7 @@ struct PopoverView: View {
                 Text(model.loginMessage).font(.caption).padding(.horizontal, 17).padding(.top, 8)
             }
             scrollingSections
+                .overlayPreferenceValue(SpendReadoutKey.self) { spendReadout($0) }
             if appearance.theme == .classic { ClassicHairline() }
             footer
         }
@@ -205,6 +206,24 @@ struct PopoverView: View {
         } else {
             sections
         }
+    }
+
+    /// Draws the amounts of the credit row under the pointer, below the row or, near the bottom, above it.
+    ///
+    /// It lies over the scroll area and not in it, so that neither a later row nor the edge of that area cuts it off.
+    private func spendReadout(_ readout: (spend: SpendReadout.Spend, row: Anchor<CGRect>)?) -> some View {
+        GeometryReader { proxy in
+            if let readout {
+                let row = proxy[readout.row]
+                let below = proxy.size.height - row.maxY >= SpendReadout.room
+                SpendReadout(spend: readout.spend)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: below ? .topLeading : .bottomLeading)
+                    .offset(x: row.minX, y: below ? row.maxY + 4 : row.minY - 4 - proxy.size.height)
+                    .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: readout == nil)
+        .allowsHitTesting(false)
     }
 
     /// Whether the Liquid Glass sections are taller than their room, so that they pass under the title and Refresh.

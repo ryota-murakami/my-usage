@@ -257,4 +257,47 @@ import XCTest
         // Assert
         XCTAssertEqual(model.notice, "Google Chrome isn’t installed.")
     }
+
+    // Value: protects=the colours of today and yesterday take their room from the gauge and never change how full it
+    //   looks; fails_when=a gauge grows, or a day falls outside its half of the track; why_new=#94; seam=none;
+    //   no_claim=the drawn colours
+    func testTheLastTwoDaysNeverChangeHowFullAGaugeLooks() {
+        // Arrange: a track of 200 pt, half used, 10 % of it today and 5 % yesterday.
+        typealias Parts = UsageGauge.Parts
+
+        // Act
+        let used = UsageGauge.parts(width: 200, usedPercent: 50, todayPercent: 10, yesterdayPercent: 5, mode: .used)
+        let remaining = UsageGauge.parts(width: 200, usedPercent: 50, todayPercent: 10, yesterdayPercent: 5, mode: .remaining)
+        let plain = UsageGauge.parts(width: 200, usedPercent: 50, todayPercent: 0, yesterdayPercent: 0, mode: .used)
+
+        // Assert
+        XCTAssertEqual(used, Parts(fill: 68, today: 20, yesterday: 10, gap: 1))
+        XCTAssertEqual(used.total, 100)
+        XCTAssertEqual(remaining, Parts(fill: 100, today: 20, yesterday: 10, gap: 1))
+        XCTAssertEqual(plain, Parts(fill: 100))
+    }
+
+    // Value: protects=a dollar of two hundred still shows as a visible mark; fails_when=a small day is drawn thinner than
+    //   3 pt; why_new=#94; seam=none; no_claim=none beyond protects
+    func testASmallDayIsStillWideEnoughToSee() {
+        // Arrange & Act: $1.00 of $200.00 on a track of 200 pt would be 1 pt.
+        let parts = UsageGauge.parts(width: 200, usedPercent: 50, todayPercent: 0.5, yesterdayPercent: 0, mode: .used)
+
+        // Assert
+        XCTAssertEqual(parts, UsageGauge.Parts(fill: 96, today: 3, yesterday: 0, gap: 1))
+    }
+
+    // Value: protects=a grant spent within two days shows both days and nothing past the end of the track; fails_when=the
+    //   gaps push the gauge over its end, or one day vanishes; why_new=#94; seam=none; no_claim=none beyond protects
+    func testAGrantSpentWithinTwoDaysStaysInsideItsTrack() {
+        // Arrange & Act
+        let full = UsageGauge.parts(width: 200, usedPercent: 100, todayPercent: 75, yesterdayPercent: 25, mode: .used)
+        let empty = UsageGauge.parts(width: 200, usedPercent: 100, todayPercent: 75, yesterdayPercent: 25, mode: .remaining)
+        let narrow = UsageGauge.parts(width: 200, usedPercent: 1, todayPercent: 0.5, yesterdayPercent: 0.5, mode: .remaining)
+
+        // Assert
+        XCTAssertEqual(full, UsageGauge.Parts(fill: 0, today: 149.25, yesterday: 49.75, gap: 1))
+        XCTAssertEqual(empty, full)
+        XCTAssertEqual(narrow, UsageGauge.Parts(fill: 198, today: 1, yesterday: 1, gap: 0))
+    }
 }

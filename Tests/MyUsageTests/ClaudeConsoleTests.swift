@@ -158,7 +158,7 @@ final class ClaudeConsoleTests: XCTestCase {
         let card = ClaudeConsole.card(id: "fake", title: "Fake", credits: try credits(body), now: now)
         let labels = card.lines.map { line -> String in
             switch line {
-            case .meter(let label, _, _, _, _, _): return label
+            case .meter(let label, _, _, _, _, _, _): return label
             case .amount(let label, let value, _): return "\(label) \(value)"
             case .spendChart(let chart): return chart.totalLabel
             }
@@ -642,5 +642,157 @@ final class ClaudeConsoleTests: XCTestCase {
             .amount(label: "Balance", value: "$3.51")
         ])
         XCTAssertNil(ineligibleGrant)
+    }
+
+    // MARK: The cost of today and yesterday
+
+    /// The gauge segments of a card's credit rows, as `[today, yesterday]` in percent of each grant.
+    private func segments(_ card: QuotaCard) -> [[Double]] {
+        card.lines.compactMap { line in
+            guard case .meter(_, _, _, _, _, _, let recent?) = line else { return nil }
+            return recent.days.map(\.percent)
+        }
+    }
+
+    /// The amounts the first credit row names for today and yesterday.
+    private func amounts(_ card: QuotaCard) -> [String] {
+        guard case .meter(_, _, _, _, _, _, let recent?) = card.lines.first else { return [] }
+        return recent.days.map(\.value)
+    }
+
+    private func grant(_ name: String, granted: Int, remaining: Int, promotional: Bool = true, given: Date? = nil,
+                       ends: TimeInterval = 86_400) -> ClaudeConsole.Grant {
+        ClaudeConsole.Grant(name: name, granted: granted, remaining: remaining, ends: now.addingTimeInterval(ends),
+                            promotional: promotional, grantedAt: given)
+    }
+
+    private func costs(today: Double, yesterday: Double) -> ClaudeConsole.Costs {
+        ClaudeConsole.Costs(hours: [.init(start: now.addingTimeInterval(3_600), cents: today),
+                                    .init(start: now.addingTimeInterval(-3_600), cents: yesterday)], through: nil)
+    }
+
+    // Value: protects=the cost is asked for the owner's own two days, by the hour, for one organization; fails_when=the
+    //   range follows UTC days, or a header the Console needs is missing; why_new=#94; seam=none; no_claim=that the
+    //   Console accepts it
+    func testTheCostIsAskedForTheOwnersTwoDaysByTheHour() {
+        // Arrange: 08:00 on 2026-12-30 in Tokyo.
+        let morning = Date(timeIntervalSince1970: 1_798_585_200)
+        var tokyo = Calendar(identifier: .gregorian)
+        tokyo.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+
+        // Act
+        let request = ClaudeConsole.costRequest(organization: "22222222-2222-4222-8222-222222222222", now: morning,
+                                                calendar: tokyo, cookie: "sessionKey=fake", userAgent: "MyUsage/9.9.9")
+
+        // Assert
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.url?.absoluteString,
+                       "https://platform.claude.com/v1/organizations/analytics/cost?starting_at=2026-12-28T15:00:00Z&ending_at=2026-12-30T15:00:00Z&time_bucket_width=1h&order_by=time&limit=1000")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-organization-uuid"), "22222222-2222-4222-8222-222222222222")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "anthropic-version"), "2026-10-21")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "anthropic-beta"), "analytics-usage-cost-2026-08-24")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "sessionKey=fake")
+    }
+
+    // Value: protects=an hour belongs to the day it has in Tokyo, not in UTC; fails_when=yesterday evening's spend is
+    //   shown as today's; why_new=#94; seam=none; no_claim=none beyond protects
+    func testAnHourCountsForTheDayItHasInTheOwnersTimeZone() throws {
+        // Arrange: 08:00 on 2026-12-30 in Tokyo. 14:00 UTC is 23:00 of the day before, 15:00 UTC is midnight.
+        let morning = Date(timeIntervalSince1970: 1_798_585_200)
+        var tokyo = Calendar(identifier: .gregorian)
+        tokyo.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        let body = Data("""
+        {"data": [
+          {"starting_at": "2026-12-29T15:00:00Z", "cost": {"currency": "USD", "amount": "1000.000000"}},
+          {"starting_at": "2026-12-29T14:00:00Z", "cost": {"currency": "USD", "amount": "300.000000"}}
+        ], "data_refreshed_at": "2026-12-29T22:30:00Z"}
+        """.utf8)
+        let credits = ClaudeConsole.Credits(amount: 0, currency: "USD", exponent: 2, grants: [
+            ClaudeConsole.Grant(name: "API credit (Ultra)", granted: 20_000, remaining: 10_000, ends: nil, promotional: true)])
+
+        // Act
+        let card = ClaudeConsole.card(id: "fake", title: "Fake", credits: credits,
+                                      costs: try ClaudeConsole.costs(from: body), now: morning, calendar: tokyo)
+
+        // Assert
+        XCTAssertEqual(amounts(card), ["$10.00", "$3.00"])
+    }
+
+    // Value: protects=a cost answer MyUsage does not understand is refused, and an empty one means nothing was spent;
+    //   fails_when=a broken row is counted as $0.00, or a quiet account is called broken; why_new=#94; seam=none;
+    //   no_claim=the Console's real answers (synthetic)
+    func testAChangedCostAnswerIsRefusedAndAnEmptyOneMeansNothingWasSpent() throws {
+        // Arrange
+        let changed = [#"[]"#, #"{"rows": []}"#, #"{"data": [17]}"#,
+                       #"{"data": [{"starting_at": "soon", "cost": {"currency": "USD", "amount": "1.0"}}]}"#,
+                       #"{"data": [{"starting_at": "2026-12-29T14:00:00Z", "cost": {"currency": "USD", "amount": "-1.0"}}]}"#,
+                       #"{"data": [{"starting_at": "2026-12-29T14:00:00Z", "cost": {"currency": "USD", "amount": "nan"}}]}"#,
+                       #"{"data": [{"starting_at": "2026-12-29T14:00:00Z", "cost": {"currency": "EUR", "amount": "1.0"}}]}"#]
+
+        // Act
+        let rules = changed.map { body -> String? in
+            do {
+                _ = try ClaudeConsole.costs(from: Data(body.utf8))
+                return nil
+            } catch {
+                return (error as? ClaudeConsole.FormatError)?.rule.rawValue
+            }
+        }
+        let quiet = try ClaudeConsole.costs(from: Data(#"{"data": [], "data_refreshed_at": null}"#.utf8))
+
+        // Assert
+        XCTAssertEqual(rules, Array(repeating: "console_cost", count: 7))
+        XCTAssertEqual(quiet, ClaudeConsole.Costs(hours: [], through: nil))
+    }
+
+    // Value: protects=on the day a grant runs out, the credit that pays now is coloured first and the used-up grant gets
+    //   the rest; fails_when=one gauge shows more than its grant has used, or the used-up one stays plain; why_new=#94;
+    //   seam=none; no_claim=which grant really paid, which the Console does not say
+    func testTheDayAGrantRunsOutColoursTheCreditThatPaysNowAndThenTheUsedUpOne() {
+        // Arrange: $8.00 today, of which the purchased credit can have paid $5.00.
+        let credits = ClaudeConsole.Credits(amount: 0, currency: "USD", exponent: 2, grants: [
+            grant("API credit (Ultra)", granted: 20_000, remaining: 0),
+            grant("Purchased credit", granted: 1_000, remaining: 500, promotional: false)])
+
+        // Act
+        let card = ClaudeConsole.card(id: "fake", title: "Fake", credits: credits, costs: costs(today: 800, yesterday: 2_000),
+                                      now: now, calendar: utcCalendar)
+
+        // Assert: the rows are the purchased credit and the used-up grant, and both name the account's amounts.
+        XCTAssertEqual(segments(card), [[50, 0], [1.5, 10]])
+        XCTAssertEqual(amounts(card), ["$8.00", "$20.00"])
+    }
+
+    // Value: protects=a fresh monthly grant does not show the old one's spend of yesterday; fails_when=yesterday's
+    //   segment stands on a grant given today; why_new=#94; seam=none; no_claim=none beyond protects
+    func testAGrantGivenTodayShowsNoSpendOfYesterday() {
+        // Arrange
+        let credits = ClaudeConsole.Credits(amount: 0, currency: "USD", exponent: 2, grants: [
+            grant("API credit (Ultra)", granted: 20_000, remaining: 15_000, given: now.addingTimeInterval(1_800))])
+
+        // Act
+        let card = ClaudeConsole.card(id: "fake", title: "Fake", credits: credits, costs: costs(today: 1_000, yesterday: 4_000),
+                                      now: now, calendar: utcCalendar)
+
+        // Assert
+        XCTAssertEqual(segments(card), [[5, 0]])
+        XCTAssertEqual(amounts(card), ["$10.00", "$40.00"])
+    }
+
+    // Value: protects=cents are turned into the minor unit the balance is counted in; fails_when=a balance with three
+    //   decimal places shows a tenth of the spend; why_new=#94, found by the outside plan review; seam=none;
+    //   no_claim=that the Console ever sends such an exponent
+    func testCentsAreTurnedIntoTheMinorUnitOfTheBalance() {
+        // Arrange: $200.000 granted, $100.000 left, $10.00 spent today.
+        let credits = ClaudeConsole.Credits(amount: 0, currency: "USD", exponent: 3, grants: [
+            grant("API credit (Ultra)", granted: 200_000, remaining: 100_000)])
+
+        // Act
+        let card = ClaudeConsole.card(id: "fake", title: "Fake", credits: credits, costs: costs(today: 1_000, yesterday: 0),
+                                      now: now, calendar: utcCalendar)
+
+        // Assert
+        XCTAssertEqual(segments(card), [[5, 0]])
+        XCTAssertEqual(amounts(card), ["$10.00", "$0.00"])
     }
 }

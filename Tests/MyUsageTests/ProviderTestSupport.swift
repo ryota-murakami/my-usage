@@ -473,3 +473,10 @@ extension XCTestCase {
         XCTAssertTrue(condition(), "The condition did not hold within three seconds.", file: file, line: line)
     }
 }
+
+/// A calendar whose days are UTC days, so that a test's "today" does not depend on the Mac's time zone.
+let utcCalendar: Calendar = {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    return calendar
+}()

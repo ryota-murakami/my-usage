@@ -67,7 +67,8 @@ import XCTest
     }
 
     /// Two Claude Console accounts with fake identities: one that owes 44 cents and has an untouched
-    /// subscription grant, and one with bought credit and a grant in its last three days.
+    /// subscription grant, and one with bought credit and a grant in its last three days, which spent $24.60 today and
+    /// $9.15 yesterday.
     private var consoleCards: [QuotaCard] {
         let untouched = ClaudeConsole.Credits(amount: -44, currency: "USD", exponent: 2, grants: [
             ClaudeConsole.Grant(name: "API credit (Ultra)", granted: 20_000, remaining: 20_000,
@@ -77,8 +78,12 @@ import XCTest
                                 ends: Date(timeIntervalSince1970: 1_796_040_000), promotional: true),
             ClaudeConsole.Grant(name: "Purchased credit", granted: 10_000, remaining: 6_250,
                                 ends: Date(timeIntervalSince1970: 1_809_129_600), promotional: false)])
+        let costs = ClaudeConsole.Costs(hours: [.init(start: moment.addingTimeInterval(-3_600), cents: 2_460),
+                                                .init(start: moment.addingTimeInterval(-86_400), cents: 915)],
+                                        through: moment.addingTimeInterval(-2_400))
         return [ClaudeConsole.card(id: "fake-org-1", title: "fake-owner@example.invalid", credits: untouched, now: moment),
-                ClaudeConsole.card(id: "fake-org-2", title: "fake-second@example.invalid", credits: partlyUsed, now: moment)]
+                ClaudeConsole.card(id: "fake-org-2", title: "fake-second@example.invalid", credits: partlyUsed, costs: costs,
+                                   now: moment)]
     }
 
     /// A Muse card of a free plan: 9 % of the week used, reset in three days.
@@ -262,8 +267,12 @@ import XCTest
         appearance.opacity = 0.85
         appearance.gaugeMode = gaugeMode
         if !sectionOrder.isEmpty { appearance.sectionOrder = sectionOrder }
-        let view = PopoverView(model: model, hub: hub ?? ProviderHub(), appearance: appearance)
-            .background(Color(nsColor: .windowBackgroundColor))
+        try draw(PopoverView(model: model, hub: hub ?? ProviderHub(), appearance: appearance)
+                    .background(Color(nsColor: .windowBackgroundColor)), named: name, in: folder, dark: dark)
+    }
+
+    /// Draws a view off screen at the size it asks for, into `<folder>/<name>.png`.
+    private func draw(_ view: some View, named name: String, in folder: URL, dark: Bool) throws {
         let hosting = NSHostingView(rootView: view)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 350, height: 400),
                               styleMask: [.borderless], backing: .buffered, defer: false)
@@ -723,8 +732,14 @@ import XCTest
         try snapshot(quiet, hub: fullSevenHub, named: "70-all-seven-providers-liquid-glass-dark", in: folder,
                      dark: true, theme: .liquidGlass, gaugeMode: .used)
 
+        // Act: the readout of a credit row, which the popover shows while the pointer is over the row.
+        for (name, dark) in [("71-spend-readout-light", false), ("72-spend-readout-dark", true)] {
+            try draw(SpendReadout(spend: .init(today: "$24.60", yesterday: "$9.15", through: moment)).padding(16)
+                        .background(Color(nsColor: .windowBackgroundColor)), named: name, in: folder, dark: dark)
+        }
+
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 70)
+        XCTAssertEqual(written.count, 72)
     }
 }

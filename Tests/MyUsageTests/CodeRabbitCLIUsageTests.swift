@@ -338,14 +338,14 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
         XCTAssertEqual(connected.result, .connected)
         XCTAssertEqual(connected.snapshot.cards.count, 1)
         let labels = connected.snapshot.cards[0].lines.compactMap { line -> String? in
-            if case .meter(let label, _, _, _, _, _) = line { return label }
+            if case .meter(let label, _, _, _, _, _, _) = line { return label }
             return nil
         }
         XCTAssertEqual(labels, ["Included (laststance/app)", "Included (fake-user/oss)"])
         XCTAssertEqual(relaunchedSnapshot, connected.snapshot)
         XCTAssertEqual(repoScopedFailureRefresh.snapshot.problems, [:])
         let fallbackLabels = repoScopedFailureRefresh.snapshot.cards[0].lines.compactMap { line -> String? in
-            if case .meter(let label, _, _, _, _, _) = line { return label }
+            if case .meter(let label, _, _, _, _, _, _) = line { return label }
             return nil
         }
         XCTAssertEqual(fallbackLabels, ["Included (fake-user/oss)"])
@@ -404,7 +404,7 @@ final class CodeRabbitCLIUsageTests: XCTestCase {
         // Assert
         XCTAssertEqual(outcome.result, .connected)
         let labels = outcome.snapshot.cards.first?.lines.compactMap { line -> String? in
-            if case .meter(let label, _, _, _, _, _) = line { return label }
+            if case .meter(let label, _, _, _, _, _, _) = line { return label }
             return nil
         }
         XCTAssertEqual(labels, ["Included (laststance/web)", "Included (fake/oss)"])

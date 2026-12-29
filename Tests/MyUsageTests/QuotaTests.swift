@@ -414,4 +414,48 @@ final class QuotaTests: XCTestCase {
         XCTAssertEqual(creditEnded, "API credit, $10.00 left, 50% used, ended")
         XCTAssertEqual(allowanceReset, "Weekly, 50% used, reset")
     }
+
+    // Value: protects=a card read last night calls that day yesterday when the popover opens after midnight, and drops
+    //   the day before; fails_when=stale spend is shown as today's; why_new=#94; seam=none; no_claim=an open popover at
+    //   midnight
+    func testACardReadLastNightCallsThatDayYesterdayAfterMidnight() {
+        // Arrange: read on 2026-12-29, opened at 00:10 on 2026-12-30, UTC.
+        let recent = RecentSpend(days: [
+            DaySpend(day: Date(timeIntervalSince1970: 1_798_502_400), percent: 6, value: "$12.00"),
+            DaySpend(day: Date(timeIntervalSince1970: 1_798_416_000), percent: 2, value: "$4.00")], through: nil)
+        let opened = Date(timeIntervalSince1970: 1_798_589_400)
+
+        // Act
+        let today = recent.spend(daysBack: 0, now: opened, calendar: utcCalendar)
+        let yesterday = recent.spend(daysBack: 1, now: opened, calendar: utcCalendar)
+
+        // Assert
+        XCTAssertNil(today)
+        XCTAssertEqual(yesterday?.value, "$12.00")
+    }
+
+    // Value: protects=VoiceOver says the two amounts the eye reads by pointing at the row; fails_when=the hover is the
+    //   only way to them; why_new=#94; seam=none; no_claim=live VoiceOver
+    func testVoiceOverReadsTheSpendOfTodayAndYesterdayWithTheRow() {
+        // Arrange & Act
+        let spoken = QuotaCardView.spokenMeter(label: "API credit (Ultra)", usedPercent: 54, value: "$92.13 left",
+                                               countdown: "4d 11h", kind: .credit, today: "$12.30", yesterday: "$4.10")
+
+        // Assert
+        XCTAssertEqual(spoken, "API credit (Ultra), $92.13 left, 54% used, ends in 4d 11h, today $12.30, yesterday $4.10")
+    }
+
+    // Value: protects=an update keeps the credit rows that 1.14.2 stored; fails_when=the new field makes the stored card
+    //   unreadable and the account's last reading is gone; why_new=#94; seam=none; no_claim=none beyond protects
+    func testACreditRowStoredBeforeTheSpendWasReadStillDecodes() throws {
+        // Arrange: as 1.14.2 wrote it.
+        let stored = Data(#"{"meter":{"label":"API credit (Ultra)","usedPercent":54,"value":"$92.00 left","ends":1000,"kind":"credit"}}"#.utf8)
+
+        // Act
+        let line = try JSONDecoder().decode(QuotaLine.self, from: stored)
+
+        // Assert
+        XCTAssertEqual(line, .meter(label: "API credit (Ultra)", usedPercent: 54, value: "$92.00 left",
+                                    ends: Date(timeIntervalSinceReferenceDate: 1_000), kind: .credit, recent: nil))
+    }
 }
