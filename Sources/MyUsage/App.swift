@@ -8,7 +8,7 @@ import SwiftUI
     private let popover = NSPopover()
     private lazy var model = AppDelegate.makeModel()
     private lazy var hub = AppDelegate.makeHub()
-    /// The look the owner chose in the … menu, saved with the app's other preferences.
+    /// The look the owner chose in the Settings window, saved with the app's other preferences.
     private lazy var appearance = PopoverAppearance(defaults: AppDelegate.appearancePreferences())
     /// Gives the popover the owner's Light or Dark choice while the app runs.
     private var appearanceSink: AnyCancellable?
@@ -21,12 +21,15 @@ import SwiftUI
     /// The global monitor that closes the popover on a click outside MyUsage. It exists only while the popover
     /// is shown.
     private var outsideClickMonitor: Any?
+    /// The Settings window, made at the first Settings… and kept.
+    private var settings: SettingsWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        // macOS draws no menu bar for this app, but the shortcuts in the menu work in its windows and the popover.
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         guard let button = item.button else { return }
-        // The owner's pick in the … menu's Menu Bar Icon; Gauge Tracks until they pick another.
+        // The owner's pick of the setting Menu Bar Icon; Gauge Tracks until they pick another.
         icon = Self.icons(for: appearance.menuBarIcon)
         button.image = icon.plain
         button.toolTip = "MyUsage"
@@ -47,6 +50,7 @@ import SwiftUI
         model.activate()
         hub.activate()
         showEndedSignInsOnTheItem()
+        NSApp.mainMenu = MainMenu.make(delegate: self)
 
         // Only an explicit interactive launch brings the popover forward. Login launches remain quiet.
         if ProcessInfo.processInfo.arguments.contains("--show") { showPopoverOnceTheItemIsPlaced() }
@@ -203,7 +207,7 @@ import SwiftUI
 
     /// Both pictures of one Menu Bar Icon style, made once per pick.
     ///
-    /// - Parameter style: The owner's pick in the … menu.
+    /// - Parameter style: The owner's pick in the Settings window.
     /// - Returns: The style with its plain image and its image with the dot of an ended sign-in.
     private static func icons(for style: MenuBarIcon.Style) -> (style: MenuBarIcon.Style, plain: NSImage, badged: NSImage) {
         (style, MenuBarIcon.image(style, badged: false), MenuBarIcon.image(style, badged: true))
@@ -212,6 +216,24 @@ import SwiftUI
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag { showPopover() }
         return true
+    }
+
+    /// Opens the Settings window, or brings it back to the front. Called by Settings… in the … menu and by Command-Comma.
+    @objc func showSettings(_ sender: Any?) {
+        // The window would take the keyboard from the popover anyway; closing it first ends the visit cleanly.
+        if popover.isShown { popover.performClose(nil) }
+        let controller = settings ?? SettingsWindowController(model: model, hub: hub, appearance: appearance,
+                                                              defaults: Self.appearancePreferences())
+        settings = controller
+        controller.show()
+    }
+
+    /// Shows macOS's standard About panel, which reads the icon, name, version and copyright from the app bundle.
+    /// Called by About MyUsage in the … menu.
+    @objc func showAbout(_ sender: Any?) {
+        if popover.isShown { popover.performClose(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(sender)
     }
 
     @objc private func togglePopover() {
@@ -377,14 +399,14 @@ enum PopoverDismissal {
     }
 }
 
-/// Decides how MyUsage's menu bar item looks: the icon the owner picked in the … menu's Menu Bar Icon, with a dot while
+/// Decides how MyUsage's menu bar item looks: the icon the owner picked in the Settings window, with a dot while
 /// a sign-in has ended, and a tooltip that names the sign-ins that ended.
 ///
 /// It exists for issue #3: the owner sees without opening the popover that a sign-in needs them, and nothing is
 /// posted as a notification. Up to 1.6.3 the item was a gauge that AppKit dimmed instead, and a dimmed item looks
 /// disabled (owner, 2026-12-03); from 2026-12-03 to 2026-12-08 it was the `hare.fill` rabbit, then the gauge tracks of
 /// the app icon, and since 2026-12-08 the owner picks one of ``Style``. `AppDelegate` asks it whenever the CodeRabbit
-/// model, a further provider or the … menu's look changes, and only applies the answer.
+/// model, a further provider or the look changes, and only applies the answer.
 enum MenuBarIcon {
     /// What the item shows.
     struct Look: Equatable {
@@ -394,7 +416,7 @@ enum MenuBarIcon {
         let toolTip: String
     }
 
-    /// The pictures the … menu's Menu Bar Icon offers, in the menu's order.
+    /// The pictures the setting Menu Bar Icon offers, in its order.
     ///
     /// ``PopoverAppearance`` keeps the owner's pick; ``image(_:badged:)`` draws it. The first four echo the app icon
     /// (#04 Matcha Dew Bars); Rabbit is the item of 2026-12-03 to 2026-12-08.
@@ -451,7 +473,7 @@ enum MenuBarIcon {
     static let dotDiameter: CGFloat = 5
     /// The clear ring between the dot and the picture, in points.
     static let dotGap: CGFloat = 1.25
-    /// The size of the small pictures beside each item of the … menu's Menu Bar Icon, in points. One width for all, wide
+    /// The size of the small pictures beside each choice of Menu Bar Icon, in points. One width for all, wide
     /// enough for the rabbit, so that the titles line up.
     static let menuPreviewSize = NSSize(width: 22, height: 16)
 
@@ -486,7 +508,7 @@ enum MenuBarIcon {
     /// - Parameters:
     ///   - codeRabbit: The CodeRabbit model's state.
     ///   - providers: Each further provider's name and what it has on record, in the popover's order.
-    ///   - badgesWhenASignInEnds: The owner's choice in the … menu. When it is off the item always looks the same.
+    ///   - badgesWhenASignInEnds: The owner's choice in the Settings window. When it is off the item always looks the same.
     /// - Returns: The plain icon with the tooltip "MyUsage" when no sign-in ended or the choice is off. Otherwise the
     ///   icon with its dot, with a second tooltip line such as "Sign-in ended: CodeRabbit and Muse"; a provider with
     ///   several cards names each account whose sign-in ended by its card's title.
@@ -535,7 +557,7 @@ enum MenuBarIcon {
     /// makes both images of the chosen style, again only when the owner picks another.
     ///
     /// - Parameters:
-    ///   - style: The owner's pick in the … menu's Menu Bar Icon. A Mac without the rabbit's symbol gets Gauge Tracks.
+    ///   - style: The owner's pick of Menu Bar Icon. A Mac without the rabbit's symbol gets Gauge Tracks.
     ///   - badged: Whether to draw the dot of an ended sign-in.
     /// - Returns: The image the status item shows.
     static func image(_ style: Style = .gaugeTracks, badged: Bool) -> NSImage {
@@ -574,7 +596,7 @@ enum MenuBarIcon {
         return image
     }
 
-    /// The small picture beside a style's item in the … menu's Menu Bar Icon: the plain image scaled to the preview's
+    /// The small picture beside a style in the Settings window's Menu Bar Icon: the plain image scaled to the preview's
     /// height, keeping its proportions, centred on one canvas of ``menuPreviewSize`` for every style.
     static func menuPreview(_ style: Style) -> NSImage {
         let picture = image(style, badged: false)
@@ -628,12 +650,12 @@ enum MenuBarIcon {
     }
 }
 
-/// The questions the … menu's CodeRabbit items ask before they act, as macOS alerts.
+/// The questions MyUsage asks before it renews or forgets a sign-in, as macOS alerts.
 ///
 /// They are AppKit alerts because a SwiftUI alert would be presented on the transient popover, which closes when
-/// another window takes the focus. ``PopoverView``'s menu asks them on the main actor's next turn, once the menu has
-/// closed, and calls ``UsageModel`` only when the owner confirmed.
-@MainActor enum CodeRabbitQuestions {
+/// another window takes the focus. ``PopoverView``'s … menu asks on the main actor's next turn, once the menu has closed;
+/// the Accounts pane of the Settings window asks at the press. The models act only when the owner confirmed.
+@MainActor enum OwnerQuestions {
     /// Asks before Renew Sign-In… opens CodeRabbit in Chrome.
     ///
     /// - Returns: Whether the owner chose Open CodeRabbit.
@@ -650,6 +672,16 @@ enum MenuBarIcon {
         ask("Disconnect CodeRabbit?",
             text: "MyUsage forgets its copy of your CodeRabbit sign-in, the account it shows and its last reading. CodeRabbit stays signed in, in Chrome too. To connect again, press Use Chrome Sign-In.",
             confirm: "Disconnect", destructive: true)
+    }
+
+    /// Asks before one of the Accounts pane's Remove… and Disconnect… buttons forgets a connection.
+    ///
+    /// - Parameter title: What the removal is called, such as `Remove fake-account@example.invalid`.
+    /// - Returns: Whether the owner chose the confirming button, which has the title's first word.
+    static func confirmsRemoval(_ title: String) -> Bool {
+        ask("\(title)?",
+            text: "MyUsage forgets this connection and its last reading. To connect again, use the section’s button in the popover.",
+            confirm: String(title.prefix { $0 != " " }), destructive: true)
     }
 
     /// Shows one alert with a confirming button and Cancel, in front of other apps.

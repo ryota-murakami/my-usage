@@ -38,7 +38,7 @@ private struct DisclosureEscape: NSViewRepresentable {
 struct PopoverView: View {
     @ObservedObject var model: UsageModel
     @ObservedObject var hub: ProviderHub
-    /// The look the owner chose in the … menu.
+    /// The look the owner chose in the Settings window.
     @ObservedObject var appearance: PopoverAppearance
     @State private var detail: UsageDetail?
     /// The height the sections need, measured where they are drawn, so the scroll area can hug them.
@@ -48,7 +48,7 @@ struct PopoverView: View {
     @State private var dragGrabOffset: CGFloat = 0
     @State private var dragPointerY: CGFloat = 0
     @State private var sectionFrames: [String: CGRect] = [:]
-    @State private var settingsHovered = false
+    @State private var moreHovered = false
     @FocusState private var helpFocused: Bool
     @AccessibilityFocusState private var helpAccessibilityFocused: Bool
     @Environment(\.displayScale) private var displayScale
@@ -85,11 +85,12 @@ struct PopoverView: View {
         .onChange(of: model.account) { detail = nil }
     }
 
-    /// The app's name and the settings menu.
+    /// The app's name and the … menu.
     private var header: some View {
         HStack(alignment: .center) {
             Text("MyUsage").font(.system(size: 17, weight: .bold))
             Spacer()
+            // Every other setting is in the Settings window. What stays here acts on what the popover shows.
             Menu {
                 if let until = model.signedInUntil, until > Date() {
                     // Information only: the sign-in ends at the cookie's expiry. A time already past would
@@ -97,34 +98,10 @@ struct PopoverView: View {
                     Text("CodeRabbit: signed in until \(Self.signedInUntilText(until))")
                     // Restarts the 72 hours when the owner chooses: they sign out and in again in Chrome (issue #5).
                     Button("Renew Sign-In…") {
-                        Task { if CodeRabbitQuestions.confirmsRenewal() { model.renewSignIn() } }
+                        Task { if OwnerQuestions.confirmsRenewal() { model.renewSignIn() } }
                     }
+                    Divider()
                 }
-                if model.offersDisconnect {
-                    Button("Disconnect CodeRabbit…") {
-                        Task { if CodeRabbitQuestions.confirmsDisconnect() { model.disconnect() } }
-                    }
-                }
-                Divider()
-                Picker("Theme", selection: $appearance.theme) {
-                    ForEach(PopoverAppearance.Theme.allCases) { Text($0.title).tag($0) }
-                }
-                Picker("Appearance", selection: $appearance.scheme) {
-                    ForEach(PopoverAppearance.Scheme.allCases) { Text($0.title).tag($0) }
-                }
-                // The frosted background and its opacity belong to Liquid Glass; Classic keeps today's background.
-                Toggle("Frosted Background", isOn: $appearance.frosted)
-                    .disabled(appearance.theme == .classic)
-                Picker("Background Opacity", selection: $appearance.opacity) {
-                    ForEach(PopoverAppearance.opacities, id: \.self) { opacity in
-                        Text(opacity.formatted(.percent.precision(.fractionLength(0)))).tag(opacity)
-                    }
-                }
-                .disabled(appearance.theme == .classic)
-                Picker("Gauge", selection: $appearance.gaugeMode) {
-                    ForEach(PopoverAppearance.GaugeMode.allCases) { Text($0.title).tag($0) }
-                }
-                Toggle("Show Links to Each Service", isOn: $appearance.showsLinks)
                 if availableSectionIDs.count > 1 {
                     Button("Reset Section Order") {
                         withAnimation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0)) {
@@ -132,39 +109,12 @@ struct PopoverView: View {
                         }
                     }
                     .disabled(!appearance.hasCustomSectionOrder(available: availableSectionIDs))
-                }
-                Divider()
-                Toggle("Launch at Login", isOn: Binding(
-                    get: { model.loginEnabled },
-                    set: { model.toggleLogin($0) }
-                ))
-                // The picture of the menu bar item, each with a small preview of itself.
-                Picker("Menu Bar Icon", selection: $appearance.menuBarIcon) {
-                    ForEach(MenuBarIcon.Style.allCases) { style in
-                        Label {
-                            Text(style.title)
-                        } icon: {
-                            Image(nsImage: MenuBarIcon.menuPreview(style))
-                        }
-                        .labelStyle(.titleAndIcon)
-                        .tag(style)
-                    }
-                }
-                // The icon in the menu bar carries a dot while a sign-in has ended (issue #3).
-                Toggle("Badge Icon When a Sign-In Ends", isOn: $appearance.badgesIcon)
-                // One item per stored account of the further providers, to forget it.
-                let removable = hub.models.flatMap { provider in
-                    provider.removals.map { removal in
-                        (id: "\(provider.id):\(removal.id)", provider: provider, removal: removal)
-                    }
-                }
-                if !removable.isEmpty {
                     Divider()
-                    ForEach(removable, id: \.id) { entry in
-                        Button(entry.removal.title) { entry.provider.remove(entry.removal.id) }
-                            .disabled(!entry.removal.enabled)
-                    }
                 }
+                // Both belong to the app, not to this view: the app delegate answers them.
+                Button("Settings…") { NSApp.sendAction(#selector(AppDelegate.showSettings(_:)), to: nil, from: nil) }
+                    .keyboardShortcut(",")
+                Button("About MyUsage") { NSApp.sendAction(#selector(AppDelegate.showAbout(_:)), to: nil, from: nil) }
                 Divider()
                 Button("Quit MyUsage") { model.quit() }
                     .keyboardShortcut("q")
@@ -173,17 +123,17 @@ struct PopoverView: View {
                     .frame(width: 32, height: 26)
                     .background(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(settingsHovered ? Color.popoverWell : Color.clear)
+                            .fill(moreHovered ? Color.popoverWell : Color.clear)
                     )
                     .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: settingsHovered)
-                    .onHover { settingsHovered = $0 }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: moreHovered)
+                    .onHover { moreHovered = $0 }
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .accessibilityLabel("Settings")
-            .help("Settings")
+            .accessibilityLabel("More")
+            .help("More")
         }
         .padding(.horizontal, 17).padding(.top, 10).padding(.bottom, 8)
     }

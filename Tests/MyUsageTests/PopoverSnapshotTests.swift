@@ -738,8 +738,27 @@ import XCTest
                         .background(Color(nsColor: .windowBackgroundColor)), named: name, in: folder, dark: dark)
         }
 
+        // Act: the panes of the Settings window, and the two themes of the Appearance pane.
+        let endedMuse = ControlledSource(ProviderSnapshot(cards: [museCard], problems: ["muse": .signInEnded], connected: true))
+        let settingsHub = ProviderHub(models: [
+            await makeProvider(ClaudeConsole.text, ControlledSource(
+                ProviderSnapshot(cards: consoleCards, problems: [:], connected: true))),
+            await makeProvider(MuseUsage.text, endedMuse)])
+        for (suffix, dark) in [("light", false), ("dark", true)] {
+            let look = PopoverAppearance(defaults: nil)
+            look.frosted = false
+            let classic = PopoverAppearance(defaults: nil)
+            classic.theme = .classic
+            // The opposite of the window's own look, which the preview has to keep to itself.
+            classic.scheme = dark ? .light : .dark
+            try draw(GeneralSettings(model: ready, appearance: look).frame(width: 480), named: "73-settings-general-\(suffix)", in: folder, dark: dark)
+            try draw(AppearanceSettings(appearance: look).frame(width: 480), named: "74-settings-appearance-\(suffix)", in: folder, dark: dark)
+            try draw(AppearanceSettings(appearance: classic).frame(width: 480), named: "75-settings-appearance-classic-\(suffix)", in: folder, dark: dark)
+            try draw(AccountsSettings(model: ready, hub: settingsHub).frame(width: 480), named: "76-settings-accounts-\(suffix)", in: folder, dark: dark)
+        }
+
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 72)
+        XCTAssertEqual(written.count, 80)
     }
 }
