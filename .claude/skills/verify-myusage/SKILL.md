@@ -89,7 +89,7 @@ Everything goes to `.build/verify-myusage/runs/<run>/evidence/`. Cleanup keeps i
 - `$V item-shot <name>` saves the menu bar item.
 - `$V log [10m]` saves this run's unified log lines as `log-<time>.txt`. They are filtered by pid, because the installed app writes to the same subsystem. A development line ends in `version=dev`.
 - `$V prefs [key]` saves the dev preferences as `prefs-<key>-<time>.txt`.
-- `$V snapshots` draws every state of `PopoverSnapshotTests` into `runs/snapshots-<time>/` in about 45 s. Drawn PNGs have no frosted background, so judge colours over it in a development run or in the installed app.
+- `$V snapshots` draws every state of `PopoverSnapshotTests` into `runs/snapshots-<time>/` in about 95 s. Drawn PNGs have no frosted background, so judge colours over it in a development run or in the installed app.
 
 Proof standards:
 
