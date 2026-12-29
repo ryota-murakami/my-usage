@@ -353,7 +353,8 @@ struct AccountsSettings: View {
                     Text("Sign-in ended").foregroundStyle(.orange)
                 }
             }
-            if model.notice == UsageModel.disconnectKeptText { KeptNotice(text: model.notice) }
+            // Why nothing was disconnected, or why Renew Sign-In… could not open Chrome.
+            if !model.notice.isEmpty { KeptNotice(text: model.notice) }
         }
     }
 
@@ -367,7 +368,7 @@ private struct ProviderConnections: View {
 
     var body: some View {
         Section(model.text.name) {
-            ForEach(model.removals, id: \.title) { removal in
+            ForEach(model.removals, id: \.row) { removal in
                 if let name = removal.name {
                     LabeledContent {
                         Button("\(removal.verb)…") { Self.remove(removal, of: model) }
@@ -394,7 +395,7 @@ private struct ProviderConnections: View {
     }
 }
 
-/// Why a connection is still there after a removal.
+/// Why a press in the Accounts pane did not do what it says.
 private struct KeptNotice: View {
     let text: String
 

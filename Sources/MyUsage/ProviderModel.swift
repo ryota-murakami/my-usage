@@ -279,6 +279,10 @@ struct ProviderRemoval: Equatable {
     /// store the account again.
     var enabled = true
 
+    /// Tells the rows of one provider apart: two accounts can share a title, and the item that forgets every Muse
+    /// account shares its id with the first of them.
+    var row: String { "\(id)\n\(title)" }
+
     /// The word the title begins with, `Remove` or `Disconnect`, for a button that stands beside the name.
     var verb: String { String(title.prefix { $0 != " " }) }
 }

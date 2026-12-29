@@ -243,7 +243,24 @@ import XCTest
 
         // Assert
         XCTAssertEqual(rows.map(\.name), ["Free plan · 1", "Free plan · 2", nil])
+        XCTAssertEqual(Set(rows.map(\.row)).count, 3)
         XCTAssertEqual(rows.last?.title, "Disconnect All Muse Accounts")
+    }
+
+    // Value: protects=two accounts with the same name keep a row each; fails_when=the rows are told apart by their titles, and
+    //   SwiftUI draws one of them twice; why_new=#96, found by the outside code review; seam=none; no_claim=the drawn rows
+    func testTwoAccountsWithTheSameNameKeepARowEach() async {
+        // Arrange
+        let source = ControlledSource(ProviderSnapshot(
+            cards: [card("a", "fake@example.invalid", subtitle: "Research"), card("b", "fake@example.invalid", subtitle: "Research")],
+            problems: [:], connected: true))
+
+        // Act
+        let rows = await provider(ClaudeConsole.text, source).removals
+
+        // Assert
+        XCTAssertEqual(rows.map(\.id), ["a", "b"])
+        XCTAssertEqual(Set(rows.map(\.row)).count, 2)
     }
 
     // Value: protects=no account goes without the owner's yes, and the question names the account; fails_when=Cancel or a
