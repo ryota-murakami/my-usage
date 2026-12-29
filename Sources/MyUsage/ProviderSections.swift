@@ -672,17 +672,19 @@ struct SpendReadout: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Grid(alignment: .leading, horizontalSpacing: 6, verticalSpacing: 3) {
-                if let today = spend.today { row("Today", today, .spendToday(for: colorScheme)) }
-                if let yesterday = spend.yesterday { row("Yesterday", yesterday, .spendYesterday(for: colorScheme)) }
-            }
-            .font(.system(size: 12))
+        // The last line is a row of the grid too, so that the amounts end at the panel's edge and not in its middle.
+        Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 3) {
+            if let today = spend.today { row("Today", today, .spendToday(for: colorScheme)) }
+            if let yesterday = spend.yesterday { row("Yesterday", yesterday, .spendYesterday(for: colorScheme)) }
             if let through = spend.through {
-                Text("Whole account, as of \(Self.time(through))")
-                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                GridRow {
+                    Text("Whole account, as of \(Self.time(through))")
+                        .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                        .gridCellColumns(2)
+                }
             }
         }
+        .font(.system(size: 12))
         .fixedSize()
         .padding(.horizontal, 10).padding(.vertical, 8)
         .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -694,9 +696,12 @@ struct SpendReadout: View {
 
     private func row(_ day: String, _ amount: String, _ color: Color) -> some View {
         GridRow {
-            Circle().fill(color).frame(width: 7, height: 7)
-            Text(day)
-            Text(amount).monospacedDigit().fontWeight(.medium).gridColumnAlignment(.trailing).padding(.leading, 10)
+            HStack(spacing: 6) {
+                Circle().fill(color).frame(width: 7, height: 7)
+                Text(day)
+            }
+            Text(amount).monospacedDigit().fontWeight(.medium).padding(.leading, 10)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
 
