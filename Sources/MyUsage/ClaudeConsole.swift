@@ -420,10 +420,11 @@ enum ClaudeConsole {
 
     /// Reads the hours of a cost response.
     ///
-    /// - Returns: The hours that cost something. None is an answer too: nothing was spent.
+    /// - Returns: The hours that cost something; none of them means that nothing was spent. `nil` when the Console has
+    ///   not counted any of the time asked for yet, which it says with no rows and no time, and which is not $0.00.
     /// - Throws: ``FormatError`` with `console_cost` when the body has no list of rows, or a row has no start or no
     ///   cost of 0 or more in US dollars.
-    static func costs(from body: Data) throws -> Costs {
+    static func costs(from body: Data) throws -> Costs? {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let rows = object["data"] as? [Any] else { throw FormatError(rule: .consoleCost) }
         let hours = try rows.map { row -> Costs.Hour in
@@ -435,7 +436,8 @@ enum ClaudeConsole {
                   cents >= 0, cents < Double(amountBound) else { throw FormatError(rule: .consoleCost) }
             return Costs.Hour(start: start, cents: cents)
         }
-        return Costs(hours: hours, through: text(object["data_refreshed_at"]).flatMap { Quota.timestamp($0) })
+        let through = text(object["data_refreshed_at"]).flatMap { Quota.timestamp($0) }
+        return hours.isEmpty && through == nil ? nil : Costs(hours: hours, through: through)
     }
 
     /// Reads the signed-in account's e-mail from the bootstrap response.
@@ -1362,8 +1364,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
                          with: &session, limit: Self.pressRequestLimit, account: account, generation: generation,
                          recordRetryAfter: false, fromStoredAccount: true) {
         case .body(let body):
-            do { return (try ClaudeConsole.costs(from: body), nil) }
-            catch { return (nil, Self.rule(of: error)) }
+            do {
+                let costs = try ClaudeConsole.costs(from: body)
+                return (costs, costs == nil ? "no_data" : nil)
+            } catch { return (nil, Self.rule(of: error)) }
         case .rejected(let reason): return (nil, reason.rawValue)
         case .expiredLocally: return (nil, ExpiryReason.expiredLocally.rawValue)
         case .forbidden: return (nil, "403")

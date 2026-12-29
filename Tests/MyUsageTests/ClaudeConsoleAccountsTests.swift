@@ -620,7 +620,8 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
             (endedSession(), "cost=session_invalid"),
             (json("{}", status: 429, headers: ["Retry-After": "600"]), "cost=429"),
             (json("{}", status: 500), "cost=500"),
-            (json(#"{"rows": []}"#), "cost=console_cost")
+            (json(#"{"rows": []}"#), "cost=console_cost"),
+            (json(#"{"data": [], "data_refreshed_at": null}"#), "cost=no_data")
         ]
 
         for refusal in refusals {
@@ -656,7 +657,7 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
     private func routeHandler(_ routes: [String: HTTPReply]) -> @Sendable (URLRequest) throws -> HTTPReply {
         { request in
             let cookie = request.value(forHTTPHeaderField: "Cookie") ?? "", path = request.url?.path ?? ""
-            let nothingSpent = HTTPReply(status: 200, body: Data(#"{"data": [], "data_refreshed_at": null}"#.utf8))
+            let nothingSpent = HTTPReply(status: 200, body: Data(#"{"data": [], "data_refreshed_at": "2026-11-30T00:00:00Z"}"#.utf8))
             return routes["\(cookie) \(path)"] ?? (path == Self.costPath ? nothingSpent : HTTPReply(status: 404))
         }
     }

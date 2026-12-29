@@ -718,10 +718,10 @@ final class ClaudeConsoleTests: XCTestCase {
         XCTAssertEqual(amounts(card), ["$10.00", "$3.00"])
     }
 
-    // Value: protects=a cost answer MyUsage does not understand is refused, and an empty one means nothing was spent;
-    //   fails_when=a broken row is counted as $0.00, or a quiet account is called broken; why_new=#94; seam=none;
+    // Value: protects=a cost answer MyUsage does not understand is refused, and an empty one means nothing was spent
+    //   only when the Console had counted; fails_when=a broken row or a day not counted yet reads $0.00; why_new=#94; seam=none;
     //   no_claim=the Console's real answers (synthetic)
-    func testAChangedCostAnswerIsRefusedAndAnEmptyOneMeansNothingWasSpent() throws {
+    func testAChangedCostAnswerIsRefusedAndOnlyACountedEmptyOneMeansNothingWasSpent() throws {
         // Arrange
         let changed = [#"[]"#, #"{"rows": []}"#, #"{"data": [17]}"#,
                        #"{"data": [{"starting_at": "soon", "cost": {"currency": "USD", "amount": "1.0"}}]}"#,
@@ -738,11 +738,13 @@ final class ClaudeConsoleTests: XCTestCase {
                 return (error as? ClaudeConsole.FormatError)?.rule.rawValue
             }
         }
-        let quiet = try ClaudeConsole.costs(from: Data(#"{"data": [], "data_refreshed_at": null}"#.utf8))
+        let quiet = try ClaudeConsole.costs(from: Data(#"{"data": [], "data_refreshed_at": "2026-12-29T12:00:00Z"}"#.utf8))
+        let notCounted = try ClaudeConsole.costs(from: Data(#"{"data": [], "data_refreshed_at": null}"#.utf8))
 
         // Assert
         XCTAssertEqual(rules, Array(repeating: "console_cost", count: 7))
-        XCTAssertEqual(quiet, ClaudeConsole.Costs(hours: [], through: nil))
+        XCTAssertEqual(quiet, ClaudeConsole.Costs(hours: [], through: Date(timeIntervalSince1970: 1_798_545_600)))
+        XCTAssertNil(notCounted)
     }
 
     // Value: protects=on the day a grant runs out, the credit that pays now is coloured first and the used-up grant gets

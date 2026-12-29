@@ -546,7 +546,8 @@ struct QuotaCardView: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Self.spokenMeter(label: label, usedPercent: usedPercent, value: value,
                                                  countdown: countdown, idleChip: idleChip, kind: kind, mode: gaugeMode,
-                                                 today: today?.value, yesterday: yesterday?.value))
+                                                 today: today?.value, yesterday: yesterday?.value,
+                                                 through: recent?.through.map(SpendReadout.time)))
         case .amount(let label, let value, let ends):
             let displayValue = ends.map { end -> String in
                 if problem != nil, end <= clock { return "reset" }
@@ -586,9 +587,10 @@ struct QuotaCardView: View {
     ///   - mode: Whether percentage wording reflects consumed (`.used`) or remaining (`.remaining`) share.
     ///   - today: The account's cost of today, which the eye reads by pointing at the row.
     ///   - yesterday: The account's cost of yesterday.
+    ///   - through: The time until which the service had counted, read only after an amount.
     static func spokenMeter(label: String, usedPercent: Double, value: String, countdown: String?,
                             idleChip: String? = nil, kind: MeterKind, mode: PopoverAppearance.GaugeMode = .used,
-                            today: String? = nil, yesterday: String? = nil) -> String {
+                            today: String? = nil, yesterday: String? = nil, through: String? = nil) -> String {
         let shownValue = mode.displayedMeterValue(value, usedPercent: usedPercent)
         let percentSuffix = PopoverAppearance.GaugeMode.showsCompanionPercent(for: value)
             ? ", \(mode.percentLabel(usedPercent: usedPercent))"
@@ -608,7 +610,8 @@ struct QuotaCardView: View {
         } else {
             timeSuffix = ""
         }
-        let spendSuffix = (today.map { ", today \($0)" } ?? "") + (yesterday.map { ", yesterday \($0)" } ?? "")
+        var spendSuffix = (today.map { ", today \($0)" } ?? "") + (yesterday.map { ", yesterday \($0)" } ?? "")
+        if !spendSuffix.isEmpty, let through { spendSuffix += ", as of \(through)" }
         return "\(label), \(shownValue)\(percentSuffix)\(timeSuffix)\(spendSuffix)"
     }
 
@@ -706,7 +709,7 @@ struct SpendReadout: View {
     }
 
     /// The time of day, with the date in front when it is not today's.
-    private static func time(_ moment: Date) -> String {
+    static func time(_ moment: Date) -> String {
         moment.formatted(date: Calendar.current.isDateInToday(moment) ? .omitted : .abbreviated, time: .shortened)
     }
 }

@@ -439,10 +439,10 @@ final class QuotaTests: XCTestCase {
     func testVoiceOverReadsTheSpendOfTodayAndYesterdayWithTheRow() {
         // Arrange & Act
         let spoken = QuotaCardView.spokenMeter(label: "API credit (Ultra)", usedPercent: 54, value: "$92.13 left",
-                                               countdown: "4d 11h", kind: .credit, today: "$12.30", yesterday: "$4.10")
+                                               countdown: "4d 11h", kind: .credit, today: "$12.30", yesterday: "$4.10", through: "21:03")
 
         // Assert
-        XCTAssertEqual(spoken, "API credit (Ultra), $92.13 left, 54% used, ends in 4d 11h, today $12.30, yesterday $4.10")
+        XCTAssertEqual(spoken, "API credit (Ultra), $92.13 left, 54% used, ends in 4d 11h, today $12.30, yesterday $4.10, as of 21:03")
     }
 
     // Value: protects=an update keeps the credit rows that 1.14.2 stored; fails_when=the new field makes the stored card
