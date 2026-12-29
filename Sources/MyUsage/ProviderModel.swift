@@ -71,7 +71,7 @@ struct ProviderEvent: Equatable, Sendable {
     /// press that settled no account.
     var account: Int?
     var code: ReadLogCode
-    /// `rule=…`, `status=…` or `error=…`.
+    /// `rule=…`, `status=…`, `error=…`, or `cost=…` beside a reading that came without the last two days' cost.
     var detail: String?
 }
 
@@ -1276,7 +1276,7 @@ enum ProviderOffer: Equatable {
             // so a failed offline refresh cannot re-run on every rapid reopen.
             let expiredSinceLastRead = cards.contains { card in
                 card.lines.contains { line in
-                    guard case .meter(_, _, _, let ends, _, _) = line, let ends else { return false }
+                    guard case .meter(_, _, _, let ends, _, _, _) = line, let ends else { return false }
                     return ends <= clock && (lastReadEnded.map { ends > $0 } ?? true)
                 }
             }

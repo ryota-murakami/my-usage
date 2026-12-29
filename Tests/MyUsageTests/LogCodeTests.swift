@@ -56,6 +56,7 @@ final class LogCodeTests: XCTestCase {
         let rows = try readmeRows(inSection: "## Rules and statuses of the Console and Muse")
         let documented = ["console_organizations", "console_organization_id", "console_credits", "console_amount",
                           "console_currency", "console_exponent", "console_tranches", "console_grant_amount",
+                          "console_cost",
                           "muse_action", "muse_response", "antigravity_response",
                           "vercel_team", "vercel_charges", "vercel_credits", "coderabbit_cli_response",
                           "openai_login", "openai_credits", "openai_grant_amount"]
@@ -72,7 +73,7 @@ final class LogCodeTests: XCTestCase {
         // Assert
         XCTAssertEqual(rules, documented)
         XCTAssertEqual(missing, [], "README.md has no table row for these rules")
-        XCTAssertEqual(ruleRows.count, 18, "README.md documents a rule the app never names")
+        XCTAssertEqual(ruleRows.count, 19, "README.md documents a rule the app never names")
     }
 
     // Value: protects=every status name the Console and Muse write in place of an HTTP status is explained in

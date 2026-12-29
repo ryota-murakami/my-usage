@@ -71,6 +71,8 @@ enum ClaudeConsole {
         let promotional: Bool
         /// When a used-up promotional grant from `past_credits` hit zero, used to order recent grants newest first.
         var endedAt: Date? = nil
+        /// When the grant was given; `nil` when the response names no such time.
+        var grantedAt: Date? = nil
     }
 
     /// A validated reading of `prepaid/credits`.
@@ -96,6 +98,20 @@ enum ClaudeConsole {
             let withoutFallback = grants.filter { !($0.promotional && $0.endedAt != nil) }
             return Credits(amount: amount, currency: currency, exponent: exponent, grants: withoutFallback + [grant])
         }
+    }
+
+    /// What the account's API use cost in each hour, before any credit is taken off.
+    struct Costs: Equatable, Sendable {
+        /// One hour that cost something.
+        struct Hour: Equatable, Sendable {
+            let start: Date
+            /// US cents, with fractions.
+            let cents: Double
+        }
+
+        let hours: [Hour]
+        /// Until when the Console had counted; `nil` when it named no time.
+        let through: Date?
     }
 
     /// The single failure every decoder throws when a response does not match what MyUsage expects.
@@ -143,6 +159,30 @@ enum ClaudeConsole {
     /// Builds the request whose answer names the signed-in account. Its only use is the account's label.
     static func bootstrapRequest(cookie: String, userAgent: String) -> URLRequest {
         request(path: "/api/bootstrap", cookie: cookie, userAgent: userAgent)
+    }
+
+    /// Builds the request for the cost of yesterday and today by the hour, as the Console's own Cost page asks for it.
+    ///
+    /// Hours and not days, because the service's days are UTC days and the owner's are not. Sent after each stored
+    /// account's credits by ``ClaudeConsoleAccounts``; without a `group_by` the answer is one page of 49 rows at most.
+    /// See https://platform.claude.com/docs/en/api/beta/organization/analytics/cost/list
+    ///
+    /// - Parameters:
+    ///   - organization: The organization's `uuid`, already checked by ``organizations(from:)``.
+    ///   - now: The moment whose day and the day before it are asked for.
+    ///   - calendar: The calendar and time zone that say when a day begins.
+    static func costRequest(organization: String, now: Date, calendar: Calendar, cookie: String,
+                            userAgent: String) -> URLRequest {
+        let today = calendar.startOfDay(for: now)
+        let from = calendar.date(byAdding: .day, value: -1, to: today) ?? today
+        let to = calendar.date(byAdding: .day, value: 1, to: today) ?? now
+        let query = "starting_at=\(from.formatted(.iso8601))&ending_at=\(to.formatted(.iso8601))"
+            + "&time_bucket_width=1h&order_by=time&limit=1000"
+        var request = request(path: "/v1/organizations/analytics/cost?\(query)", cookie: cookie, userAgent: userAgent)
+        request.setValue(organization, forHTTPHeaderField: "x-organization-uuid")
+        request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
+        request.setValue("analytics-usage-cost-2026-08-24", forHTTPHeaderField: "anthropic-beta")
+        return request
     }
 
     private static func request(path: String, cookie: String, userAgent: String) -> URLRequest {
@@ -236,7 +276,8 @@ enum ClaudeConsole {
                 if let ends, ends <= now { continue }
                 grants.append(Grant(name: text(tranche["name"]) ?? (promotional ? "API credit" : "Purchased credit"),
                                     granted: granted, remaining: min(max(0, remaining), granted), ends: ends,
-                                    promotional: promotional))
+                                    promotional: promotional,
+                                    grantedAt: text(tranche["granted_at"]).flatMap { Quota.timestamp($0) }))
             }
         }
         // Parse `past_credits.credits` for the current billing cycle's promotional grant (`API credit (Ultra)`) only
@@ -328,7 +369,7 @@ enum ClaudeConsole {
             if let effective, effective > now { continue }
             candidates.append(Grant(name: text(item["name"]) ?? "API credit",
                                     granted: granted, remaining: 0, ends: ends,
-                                    promotional: true, endedAt: effective ?? now))
+                                    promotional: true, endedAt: effective ?? now, grantedAt: effective))
         }
         candidates.sort { lhs, rhs in
             let leftStart = lhs.endedAt ?? .distantPast
@@ -377,6 +418,28 @@ enum ClaudeConsole {
         return nil
     }
 
+    /// Reads the hours of a cost response.
+    ///
+    /// - Returns: The hours that cost something; none of them means that nothing was spent. `nil` when the Console has
+    ///   not counted any of the time asked for yet, which it says with no rows and no time, and which is not $0.00.
+    /// - Throws: ``FormatError`` with `console_cost` when the body has no list of rows, or a row has no start or no
+    ///   cost of 0 or more in US dollars.
+    static func costs(from body: Data) throws -> Costs? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let rows = object["data"] as? [Any] else { throw FormatError(rule: .consoleCost) }
+        let hours = try rows.map { row -> Costs.Hour in
+            guard let row = row as? [String: Any],
+                  let start = text(row["starting_at"]).flatMap({ Quota.timestamp($0) }),
+                  let cost = row["cost"] as? [String: Any], text(cost["currency"]) == "USD",
+                  // The amount is a decimal text in cents, such as "10786.274000".
+                  let cents = text(cost["amount"]).flatMap({ Double($0) }),
+                  cents >= 0, cents < Double(amountBound) else { throw FormatError(rule: .consoleCost) }
+            return Costs.Hour(start: start, cents: cents)
+        }
+        let through = text(object["data_refreshed_at"]).flatMap { Quota.timestamp($0) }
+        return hours.isEmpty && through == nil ? nil : Costs(hours: hours, through: through)
+    }
+
     /// Reads the signed-in account's e-mail from the bootstrap response.
     ///
     /// - Returns: The address, or `nil` when the answer names no account (it answers 200 with `"account": null`
@@ -417,24 +480,41 @@ enum ClaudeConsole {
     ///   - id: The organization's uuid.
     ///   - title: The account label.
     ///   - credits: The validated reading.
+    ///   - costs: The cost of yesterday and today; `nil` when it was not asked for or could not be read, which
+    ///     leaves the gauges in one colour.
     ///   - now: When the reading was taken.
-    static func card(id: String, title: String, credits: Credits, now: Date) -> QuotaCard {
+    ///   - calendar: The calendar and time zone that say when a day begins.
+    static func card(id: String, title: String, credits: Credits, costs: Costs? = nil, now: Date,
+                     calendar: Calendar = .current) -> QuotaCard {
         func soonestFirst(_ lhs: Grant, _ rhs: Grant) -> Bool {
             (lhs.ends ?? .distantFuture) < (rhs.ends ?? .distantFuture)
         }
-        let spendablePromotional = credits.grants.filter { $0.promotional && $0.remaining > 0 }.sorted(by: soonestFirst)
-        let spendablePurchased = credits.grants.filter { !$0.promotional && $0.remaining > 0 }.sorted(by: soonestFirst)
-        let usedUp = credits.grants.filter { $0.promotional && $0.remaining == 0 }.sorted { lhs, rhs in
+        let grants = credits.grants
+        let bySoonest = grants.indices.sorted { soonestFirst(grants[$0], grants[$1]) }
+        let spendable = bySoonest.filter { grants[$0].promotional && grants[$0].remaining > 0 }
+            + bySoonest.filter { !grants[$0].promotional && grants[$0].remaining > 0 }
+        let usedUp = grants.indices.filter { grants[$0].promotional && grants[$0].remaining == 0 }.sorted { left, right in
+            let (lhs, rhs) = (grants[left], grants[right])
             if lhs.ends != rhs.ends { return soonestFirst(lhs, rhs) }
             return (lhs.endedAt ?? .distantPast) > (rhs.endedAt ?? .distantPast)
         }
-        let ordered = spendablePromotional + spendablePurchased + usedUp
+        let ordered = spendable + usedUp
         func money(_ minor: Int) -> String {
             Quota.money(minor: minor, exponent: credits.exponent, currency: credits.currency)
         }
-        var lines: [QuotaLine] = ordered.prefix(grantRows).map { grant in
-            .meter(label: grant.name, usedPercent: Double(grant.granted - grant.remaining) / Double(grant.granted) * 100,
-                   value: "\(money(grant.remaining)) left", ends: grant.ends, kind: .credit)
+        // The grant that pays now comes first. Purchased credit pays once a promotional grant is used up, so of the
+        // used-up ones the purchased credit was paid from last, although it has no row.
+        let usedUpPurchased = bySoonest.filter { !grants[$0].promotional && grants[$0].remaining == 0 }
+        let recent = costs.map {
+            recentSpend($0, credits: credits, payers: spendable + (usedUp + usedUpPurchased).reversed(), now: now,
+                        calendar: calendar)
+        }
+        var lines: [QuotaLine] = ordered.prefix(grantRows).map { index in
+            let grant = grants[index]
+            return .meter(label: grant.name,
+                          usedPercent: Double(grant.granted - grant.remaining) / Double(grant.granted) * 100,
+                          value: "\(money(grant.remaining)) left", ends: grant.ends, kind: .credit,
+                          recent: recent?[index])
         }
         if ordered.count > grantRows {
             lines.append(.amount(label: "More grants", value: "+\(ordered.count - grantRows)"))
@@ -442,8 +522,47 @@ enum ClaudeConsole {
         let figure = balanceFigure(credits)
         lines.append(figure < 0 ? .amount(label: "Unpaid balance", value: money(-figure))
                                 : .amount(label: "Balance", value: money(figure)))
-        return QuotaCard(id: id, title: title, badge: plan(of: ordered.first(where: \.promotional)), lines: lines,
-                         retrieved: now)
+        return QuotaCard(id: id, title: title, badge: plan(of: ordered.map { grants[$0] }.first(where: \.promotional)),
+                         lines: lines, retrieved: now)
+    }
+
+    /// Adds the hours up to today's and yesterday's cost and decides how wide each grant's gauge draws them.
+    ///
+    /// The service names no grant, so the amounts are the account's, as on the Console's Cost page. Only the widths
+    /// are divided: a day's cost is taken from what the grants have used, in the order of `payers`, today first. What
+    /// no grant covers was paid by one that is no longer listed, and is not drawn.
+    ///
+    /// - Parameter payers: Indices of the grants in the order they are taken to have paid, the current one first.
+    /// - Returns: One entry per grant, in the order of `credits.grants`.
+    private static func recentSpend(_ costs: Costs, credits: Credits, payers: [Int], now: Date,
+                                    calendar: Calendar) -> [RecentSpend] {
+        let today = calendar.startOfDay(for: now)
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
+        // The costs are in cents, the grants in the balance's own minor unit.
+        let minorPerCent = pow(10, Double(credits.exponent - 2))
+        var unassigned = credits.grants.map { Double($0.granted - $0.remaining) }
+        var spends = [[DaySpend]](repeating: [], count: credits.grants.count)
+        for day in [today, yesterday] {
+            let total = costs.hours.filter { calendar.isDate($0.start, inSameDayAs: day) }.reduce(0) { $0 + $1.cents }
+                * minorPerCent
+            let value = Quota.money(minor: Int(min(total.rounded(), Double(amountBound))), exponent: credits.exponent,
+                                    currency: credits.currency)
+            var left = total
+            var shares = [Double](repeating: 0, count: credits.grants.count)
+            for index in payers {
+                // A grant given today paid nothing yesterday.
+                if day == yesterday, let given = credits.grants[index].grantedAt, given >= today { continue }
+                let share = min(left, unassigned[index])
+                shares[index] = share
+                unassigned[index] -= share
+                left -= share
+            }
+            for index in spends.indices {
+                spends[index].append(DaySpend(day: day, percent: shares[index] / Double(credits.grants[index].granted) * 100,
+                                              value: value))
+            }
+        }
+        return spends.map { RecentSpend(days: $0, through: costs.through) }
     }
 
     /// The plan a subscription grant names in brackets, such as `Ultra` in `API credit (Ultra)`.
@@ -548,6 +667,8 @@ actor ClaudeConsoleAccounts: QuotaSource {
     private let transport: HTTPTransport
     private let userAgent: String
     private let clock: @Sendable () -> Date
+    /// Says when the owner's day begins, for the cost of today and yesterday.
+    private let calendar: Calendar
     /// End of a 429 wait, by account. Reads the owner did not ask for skip the account until then.
     private var retryAfter: [String: Date] = [:]
     /// The accounts removed since the last press. That press adds them again only after every new organization it
@@ -578,8 +699,11 @@ actor ClaudeConsoleAccounts: QuotaSource {
     ///   - transport: The connection to the Console.
     ///   - userAgent: MyUsage's own `User-Agent`.
     ///   - clock: The current time, for the limit of a press and for waits; tests pin it.
+    ///   - calendar: The Mac's calendar and time zone; tests pin them.
     init(defaults: UserDefaults, secrets: SecretStore, cookies: SiteCookieStore, transport: HTTPTransport,
-         userAgent: String = CodeRabbitSession.defaultUserAgent, clock: @escaping @Sendable () -> Date = { Date() }) {
+         userAgent: String = CodeRabbitSession.defaultUserAgent, clock: @escaping @Sendable () -> Date = { Date() },
+         calendar: Calendar = .autoupdatingCurrent) {
+        self.calendar = calendar
         self.defaults = defaults
         self.secrets = secrets
         self.cookies = cookies
@@ -977,14 +1101,15 @@ actor ClaudeConsoleAccounts: QuotaSource {
                       storedGeneration(of: account.id) == snapshotGen,
                       let position = list().firstIndex(where: { $0.id == account.id }) else { continue }
                 switch outcome {
-                case .card(let card, let email):
+                case .card(let card, let email, let costFailure):
                     update { accounts in
                         guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
                         accounts[index].card = card
                         accounts[index].email = email ?? accounts[index].email
                         accounts[index].problem = nil
                     }
-                    events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
+                    events.append(ProviderEvent(account: position + 1, code: .ready,
+                                                detail: costFailure.map { "cost=\($0)" }))
                     await progress(current())
                 case .signInEnded(let reason):
                     update { accounts in
@@ -1106,7 +1231,8 @@ actor ClaudeConsoleAccounts: QuotaSource {
     // MARK: One account
 
     private enum Reading {
-        case card(QuotaCard, email: String?)
+        /// `costFailure` names why the last two days' cost is missing, for the log.
+        case card(QuotaCard, email: String?, costFailure: String?)
         /// Stored sign-in is missing, corrupted, expired locally, or rejected by the Console.
         case signInEnded(ExpiryReason)
         case problem(QuotaProblem)
@@ -1190,8 +1316,13 @@ actor ClaudeConsoleAccounts: QuotaSource {
                               fromStoredAccount: true)
                 : nil
             guard storedGeneration(of: account.id) == generation else { return nil }
+            let (costs, costFailure) = await recentCosts(currency: reading.currency, with: &session,
+                                                         account: account.id, generation: generation)
+            guard storedGeneration(of: account.id) == generation else { return nil }
             let title = email ?? account.email ?? account.name ?? ClaudeConsole.text.name
-            return .card(ClaudeConsole.card(id: account.id, title: title, credits: reading, now: clock()), email: email)
+            return .card(ClaudeConsole.card(id: account.id, title: title, credits: reading, costs: costs, now: clock(),
+                                            calendar: calendar),
+                         email: email, costFailure: costFailure)
         }
     }
 
@@ -1214,6 +1345,35 @@ actor ClaudeConsoleAccounts: QuotaSource {
             return reading
         }
         return reading.addingPromotionalGrant(grant)
+    }
+
+    /// Asks what the account cost today and yesterday, for the coloured parts of its gauges.
+    ///
+    /// Called at the end of ``read(_:generation:)``. The answer is an extra: whatever goes wrong here, a refused
+    /// sign-in or a 429 included, says nothing about the credits that were just read, so it only names itself. The
+    /// limit is the shorter one of a press, because the card waits for this answer.
+    ///
+    /// - Returns: The costs, or the name of the failure for the log. Both are `nil` for a balance that is not in US
+    ///   dollars, the only currency the service counts in.
+    private func recentCosts(currency: String, with session: inout SiteCookieSession, account: String,
+                             generation: UInt64) async -> (costs: ClaudeConsole.Costs?, failure: String?) {
+        guard currency == "USD" else { return (nil, nil) }
+        let agent = userAgent, now = clock(), calendar = calendar
+        switch await get({ ClaudeConsole.costRequest(organization: account, now: now, calendar: calendar, cookie: $0,
+                                                     userAgent: agent) },
+                         with: &session, limit: Self.pressRequestLimit, account: account, generation: generation,
+                         recordRetryAfter: false, fromStoredAccount: true) {
+        case .body(let body):
+            do {
+                let costs = try ClaudeConsole.costs(from: body)
+                return (costs, costs == nil ? "no_data" : nil)
+            } catch { return (nil, Self.rule(of: error)) }
+        case .rejected(let reason): return (nil, reason.rawValue)
+        case .expiredLocally: return (nil, ExpiryReason.expiredLocally.rawValue)
+        case .forbidden: return (nil, "403")
+        case .problem(.unavailable(let status)): return (nil, status)
+        case .problem(let problem): return (nil, problem.logCode.rawValue)
+        }
     }
 
     /// Asks who the sign-in belongs to. Any failure gives no label and changes nothing else.
@@ -1252,7 +1412,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
     ///   - account: The account a 429 wait belongs to, when the request reads a stored account.
     ///   - generation: Monotonic generation token of `account`; when mismatched, rotated cookies and 429 cooldowns
     ///     from this stale request are discarded.
-    ///   - recordRetryAfter: Whether a 429 should set `retryAfter[account]` (disabled for optional `/api/bootstrap`).
+    ///   - recordRetryAfter: Whether a 429 should set `retryAfter[account]` (disabled for the optional `/api/bootstrap` and cost requests).
     ///   - fromStoredAccount: `true` only when `session` was loaded from `account`'s own stored credential (never an
     ///     unstored Chrome session during `recoverExpiredAccounts`), so a mid-request Keychain lock can still retain
     ///     the rotated credential for `account`.

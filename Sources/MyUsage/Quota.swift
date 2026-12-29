@@ -112,10 +112,40 @@ struct SpendChart: Equatable, Codable, Sendable {
     }
 }
 
+/// What one local day cost: the account's amount, and the share of one grant that is drawn for it.
+struct DaySpend: Equatable, Codable, Sendable {
+    /// The start of the day in the Mac's time zone.
+    let day: Date
+    /// The share of this row's grant drawn in the day's colour, 0 to 100.
+    let percent: Double
+    /// The whole account's cost of that day, such as `$12.30`.
+    let value: String
+}
+
+/// The spend of the last two days behind one credit row, drawn as segments of its gauge and named on hover.
+///
+/// ``ClaudeConsole/card(id:title:credits:costs:now:calendar:)`` builds it with each reading. It keeps the days as
+/// dates, because a card read last night has to call its newest day "yesterday" after midnight.
+struct RecentSpend: Equatable, Codable, Sendable {
+    /// The day of the reading, then the day before it.
+    let days: [DaySpend]
+    /// Until when the service had counted; `nil` when it named no time.
+    let through: Date?
+
+    /// The spend of the day that lies `back` days before `now`, or `nil` when the reading does not cover it.
+    ///
+    /// - Parameter back: 0 for today, 1 for yesterday.
+    func spend(daysBack back: Int, now: Date, calendar: Calendar = .current) -> DaySpend? {
+        guard let wanted = calendar.date(byAdding: .day, value: -back, to: calendar.startOfDay(for: now)) else { return nil }
+        return days.first { calendar.isDate($0.day, inSameDayAs: wanted) }
+    }
+}
+
 /// One row of a provider card. ``ProviderSection`` draws it.
 enum QuotaLine: Equatable, Codable, Sendable {
-    /// label | bar (the used share) | value | countdown to `ends` (or `idleChip` when an unused rolling window has no active reset timestamp).
-    case meter(label: String, usedPercent: Double, value: String, ends: Date?, kind: MeterKind, idleChip: String? = nil)
+    /// label | bar (the used share) | value | countdown to `ends` (or `idleChip` when an unused rolling window has no active reset timestamp). `recent` colours what the last two days took from a credit.
+    case meter(label: String, usedPercent: Double, value: String, ends: Date?, kind: MeterKind, idleChip: String? = nil,
+               recent: RecentSpend? = nil)
     /// label | value (when `ends` is present, views recompute the countdown live against `clock` while keeping `value` as a v1.12.3-compatible fallback).
     case amount(label: String, value: String, ends: Date? = nil)
     /// Auto-scaled daily spend bar-and-line chart (`SpendBarLineChartView`).
@@ -217,6 +247,9 @@ enum ProviderRule: String, CaseIterable {
     case consoleTranches = "console_tranches"
     /// A grant's granted or remaining amount is missing or not a whole number.
     case consoleGrantAmount = "console_grant_amount"
+    /// The cost response has no list of hours, or an hour without a start or a cost. Only the log names it: the
+    /// card stays, without the colours of the last two days.
+    case consoleCost = "console_cost"
     /// The subscription action of muse.ai could not be found, or the one found was refused as well.
     case museAction = "muse_action"
     /// The subscription response has no success row with a percentage.

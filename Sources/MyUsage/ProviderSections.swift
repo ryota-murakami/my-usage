@@ -496,7 +496,7 @@ struct QuotaCardView: View {
 
     @ViewBuilder private func row(_ line: QuotaLine) -> some View {
         switch line {
-        case .meter(let label, let usedPercent, let value, let ends, let kind, let idleChip):
+        case .meter(let label, let usedPercent, let value, let ends, let kind, let idleChip, let recent):
             let countdown = ends.map { end -> String in
                 if problem != nil, end <= clock {
                     return kind == .credit ? "ended" : "reset"
@@ -505,6 +505,9 @@ struct QuotaCardView: View {
             }
             let shownValue = gaugeMode.displayedMeterValue(value, usedPercent: usedPercent)
             let showPercent = PopoverAppearance.GaugeMode.showsCompanionPercent(for: value)
+            // Which day is today is decided here, so that a card read last night does not call that day today.
+            let today = recent?.spend(daysBack: 0, now: clock)
+            let yesterday = recent?.spend(daysBack: 1, now: clock)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     // The label takes what the value leaves. A long name gets a second line before it is cut short.
@@ -517,7 +520,8 @@ struct QuotaCardView: View {
                 HStack(spacing: 8) {
                     UsageGauge(usedPercent: usedPercent,
                                tint: tint(Quota.barTint(usedPercent: usedPercent, kind: kind)),
-                               mode: gaugeMode)
+                               mode: gaugeMode, todayPercent: today?.percent ?? 0,
+                               yesterdayPercent: yesterday?.percent ?? 0)
                     // Pure percentage and bounded-count rows already display their share; currency/token balances show
                     // the share beside their gauge so Used and Remaining modes stay unambiguous.
                     if showPercent {
@@ -537,9 +541,13 @@ struct QuotaCardView: View {
             }
             // Dim non-chart rows when stale; SpendBarLineChartView handles its own single-pass dimming.
             .opacity(Self.opacity(of: problem))
+            .modifier(SpendReadoutSource(spend: SpendReadout.Spend(today: today?.value, yesterday: yesterday?.value,
+                                                                  through: recent?.through), visitID: visitID))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Self.spokenMeter(label: label, usedPercent: usedPercent, value: value,
-                                                 countdown: countdown, idleChip: idleChip, kind: kind, mode: gaugeMode))
+                                                 countdown: countdown, idleChip: idleChip, kind: kind, mode: gaugeMode,
+                                                 today: today?.value, yesterday: yesterday?.value,
+                                                 through: recent?.through.map(SpendReadout.time)))
         case .amount(let label, let value, let ends):
             let displayValue = ends.map { end -> String in
                 if problem != nil, end <= clock { return "reset" }
@@ -577,8 +585,12 @@ struct QuotaCardView: View {
     ///   - value: The row's stored value text, such as `$50.00 left` or `9% used`.
     ///   - countdown: The row's countdown text, or `nil` when the row has no end.
     ///   - mode: Whether percentage wording reflects consumed (`.used`) or remaining (`.remaining`) share.
+    ///   - today: The account's cost of today, which the eye reads by pointing at the row.
+    ///   - yesterday: The account's cost of yesterday.
+    ///   - through: The time until which the service had counted, read only after an amount.
     static func spokenMeter(label: String, usedPercent: Double, value: String, countdown: String?,
-                            idleChip: String? = nil, kind: MeterKind, mode: PopoverAppearance.GaugeMode = .used) -> String {
+                            idleChip: String? = nil, kind: MeterKind, mode: PopoverAppearance.GaugeMode = .used,
+                            today: String? = nil, yesterday: String? = nil, through: String? = nil) -> String {
         let shownValue = mode.displayedMeterValue(value, usedPercent: usedPercent)
         let percentSuffix = PopoverAppearance.GaugeMode.showsCompanionPercent(for: value)
             ? ", \(mode.percentLabel(usedPercent: usedPercent))"
@@ -598,7 +610,9 @@ struct QuotaCardView: View {
         } else {
             timeSuffix = ""
         }
-        return "\(label), \(shownValue)\(percentSuffix)\(timeSuffix)"
+        var spendSuffix = (today.map { ", today \($0)" } ?? "") + (yesterday.map { ", yesterday \($0)" } ?? "")
+        if !spendSuffix.isEmpty, let through { spendSuffix += ", as of \(through)" }
+        return "\(label), \(shownValue)\(percentSuffix)\(timeSuffix)\(spendSuffix)"
     }
 
     /// The gauge's colour: the provider's own unless the meter warns.
@@ -637,5 +651,95 @@ private struct CountdownChip: View {
         case .warning: return Color.orange.opacity(0.18)
         case .critical: return Color.red.opacity(0.18)
         }
+    }
+}
+
+/// The panel that names the coloured parts of a credit's gauge: the account's cost of today and yesterday.
+///
+/// A row publishes it with ``SpendReadoutSource`` while the pointer is over it, and ``PopoverView`` draws the one
+/// published over the sections. It is no system tooltip, because that appears only after a delay and shows no colour.
+struct SpendReadout: View {
+    /// What a row says about the last two days.
+    struct Spend: Equatable {
+        /// The amount of the day, or `nil` when the reading does not cover it any more.
+        var today: String?
+        var yesterday: String?
+        /// Until when the service had counted.
+        var through: Date?
+    }
+
+    /// More than the panel's height with all three lines, for the choice between below and above the row.
+    static let room: CGFloat = 72
+
+    let spend: Spend
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        // The last line is a row of the grid too, so that the amounts end at the panel's edge and not in its middle.
+        Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 3) {
+            if let today = spend.today { row("Today", today, .spendToday(for: colorScheme)) }
+            if let yesterday = spend.yesterday { row("Yesterday", yesterday, .spendYesterday(for: colorScheme)) }
+            if let through = spend.through {
+                GridRow {
+                    Text("Whole account, as of \(Self.time(through))")
+                        .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                        .gridCellColumns(2)
+                }
+            }
+        }
+        .font(.system(size: 12))
+        .fixedSize()
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.popoverPillRim, lineWidth: 1))
+        .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+        // The row says the amounts itself.
+        .accessibilityHidden(true)
+    }
+
+    private func row(_ day: String, _ amount: String, _ color: Color) -> some View {
+        GridRow {
+            HStack(spacing: 6) {
+                Circle().fill(color).frame(width: 7, height: 7)
+                Text(day)
+            }
+            Text(amount).monospacedDigit().fontWeight(.medium).padding(.leading, 10)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
+    /// The time of day, with the date in front when it is not today's.
+    static func time(_ moment: Date) -> String {
+        moment.formatted(date: Calendar.current.isDateInToday(moment) ? .omitted : .abbreviated, time: .shortened)
+    }
+}
+
+/// Carries the readout of the row under the pointer, and where that row is, up to ``PopoverView``.
+struct SpendReadoutKey: PreferenceKey {
+    static let defaultValue: (spend: SpendReadout.Spend, row: Anchor<CGRect>)? = nil
+
+    static func reduce(value: inout (spend: SpendReadout.Spend, row: Anchor<CGRect>)?,
+                       nextValue: () -> (spend: SpendReadout.Spend, row: Anchor<CGRect>)?) {
+        value = value ?? nextValue()
+    }
+}
+
+/// Publishes a row's ``SpendReadout`` while the pointer is anywhere over the row: the gauge alone is only 6 pt high.
+private struct SpendReadoutSource: ViewModifier {
+    let spend: SpendReadout.Spend
+    /// Changes with every opening of the popover.
+    let visitID: Int
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .onHover { hovered = $0 }
+            // A popover that closes under the pointer never reports that the pointer left.
+            .onChange(of: visitID) { hovered = false }
+            .anchorPreference(key: SpendReadoutKey.self, value: .bounds) { row in
+                // A row of another provider, or a reading older than yesterday, has nothing to name.
+                hovered && (spend.today ?? spend.yesterday) != nil ? (spend, row) : nil
+            }
     }
 }
