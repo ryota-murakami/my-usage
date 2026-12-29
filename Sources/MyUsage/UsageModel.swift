@@ -191,7 +191,7 @@ struct UsageReadDiagnostic {
     /// Shown while Renew Sign-In… waits for the new sign-in and the stored one still reads.
     static let renewalText = "Sign out of CodeRabbit in Chrome and sign in again. Waiting for the new sign-in…"
 
-    /// Whether the … menu offers Disconnect CodeRabbit…: MyUsage holds an enrollment or an owner binding to forget.
+    /// Whether the Settings window offers Disconnect CodeRabbit…: MyUsage holds an enrollment or an owner binding to forget.
     var offersDisconnect: Bool { sessionStatus.enrolled || sessionStatus.owner != nil }
 
     /// Whether a reading is on screen.
@@ -749,10 +749,7 @@ struct UsageReadDiagnostic {
             self.busy = false
             self.task = nil
             self.runningTrigger = nil
-            self.reopeningAfterSignIn = true
-            self.onShowRequested?()
-            self.reopeningAfterSignIn = false
-            // Set after the popover came back, whose new visit would clear it.
+            // The Accounts pane shows it. The popover stays closed: the owner is in the Settings window.
             self.notice = kept == nil ? "" : Self.disconnectKeptText
         }
         task = started
@@ -887,7 +884,9 @@ struct UsageReadDiagnostic {
         }
     }
 
-    private func updateLoginState() {
+    /// Reads macOS's login item state. Called when the popover opens, after the switch, and when the Settings window
+    /// comes to the front, because an approval is given in System Settings.
+    func updateLoginState() {
         let value = loginItem.status
         // A pending login item is already registered and its switch must still allow cancellation.
         loginEnabled = value == .enabled || value == .requiresApproval

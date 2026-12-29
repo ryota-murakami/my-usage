@@ -44,7 +44,7 @@ swift test
 
 - `swift test` runs the XCTest suites in `Tests/MyUsageTests`. They use synthetic responses and fakes for Chrome, the Keychain and the network, and they never touch the real ones.
 - `./.github/scripts/wait-for-review-contract.sh` checks `Scripts/wait-for-coderabbit-review.sh` with a fake `coderabbit`, `sleep` and `date`; it never runs the real CLI.
-- `MYUSAGE_SNAPSHOT_DIR=/tmp/myusage-shots swift test --filter PopoverSnapshotTests` draws the popover in every state to PNG files, for pull request screenshots. Without the variable the test is skipped.
+- `MYUSAGE_SNAPSHOT_DIR=/tmp/myusage-shots swift test --filter PopoverSnapshotTests` draws the popover in every state and the panes of the Settings window to PNG files, for pull request screenshots. Without the variable the test is skipped.
 - `LogCodeTests` keeps the README's tables of log codes, rule names and statuses in step with the code. A new log code, `ProviderRule` case or status name needs its README row in the same commit.
 
 Test conventions: one behaviour per test, named after what the owner would see break; `// Arrange`, `// Act`, `// Assert` comments; hard-coded expected values; fake identities and cookie values that are obviously fake.

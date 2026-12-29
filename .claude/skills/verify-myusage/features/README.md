@@ -14,7 +14,7 @@ This folder is the maintained source for verifying what the owner sees and does 
 - Start every recipe from the baseline state unless its preconditions say otherwise. `$V cleanup` then `$V launch` returns to it.
 - Address elements by accessible name, as `$V tree` prints them: `AXButton "Add Account"`, `AXMenuButton "More"` (the … menu) and `AXLink "Refresh"`. Never use coordinates.
 - Treat every command as literal. Keep quoted names, including `…` and curly quotes, unchanged.
-- Choose … menu items with `$V menu "<Item>"` or `$V menu "<Submenu>><Item>"`.
+- Choose … menu items with `$V menu "<Item>"`, and controls of the Settings window with `$V settings-press "<Control>"` or `$V settings-press "<Control>=<Value>"`.
 - Never press a button whose name starts with `Sign In to` or `Open`: it opens a page in the owner's Chrome. `$V press` refuses them.
 
 ## Proof and skip reporting
@@ -39,7 +39,7 @@ Each feature file starts with an H1 title and one paragraph on what the owner se
 
 - [Open the popover](./popover.md): the menu bar item, the three sections of a new installation, and closing.
 - [The sections' buttons](./sign-in-buttons.md): **Use Chrome Sign-In**, **Add Account** and **Connect Muse**, their answers and their log lines.
-- [The look in the … menu](./look-menu.md): Theme, Appearance, Frosted Background, Background Opacity, and Badge Icon When a Sign-In Ends.
+- [The Settings window](./settings-window.md): General, Appearance and Accounts, and where each choice is saved.
 - [Readings in the installed app](./installed-readings.md): the release check of version, signature, popover, Refresh and log lines.
 
 ## Not mapped yet
@@ -47,4 +47,4 @@ Each feature file starts with an H1 title and one paragraph on what the owner se
 Add a file here when a change touches one of these:
 
 - **Daily activity**: the chart and its fold. It needs a reading, so for now only `$V snapshots` shows it.
-- **Launch at Login** and **Show Links to Each Service**.
+- **Launch at Login**, which changes macOS's login items.

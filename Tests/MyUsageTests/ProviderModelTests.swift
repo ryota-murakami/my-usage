@@ -660,28 +660,23 @@ private final class DiagnosticSink {
         XCTAssertEqual(log.entries.map(\.account), [2])
     }
 
-    // Value: protects=after a Remove the Keychain refused, the popover is asked back and keeps the sentence,
-    //   because the Keychain's prompt can close it; fails_when=the owner reopens the popover and the sentence
-    //   that says why the account stayed is gone; why_new=found by Devin Review on #23; seam=none;
-    //   no_claim=the real prompt (the reopening runs in the closure)
-    func testARemovalTheKeychainRefusedAsksThePopoverBackAndKeepsItsSentence() async {
+    // Value: protects=after a Remove the Keychain refused, the reason stands in the Settings window and the popover stays
+    //   closed; fails_when=the popover opens over the Settings window, or the sentence is lost; why_new=#96, a removal
+    //   starts in the Settings window now (before, it asked the popover back); seam=onShowRequested; no_claim=the real prompt
+    func testARemovalTheKeychainRefusedKeepsItsSentenceAndLeavesThePopoverClosed() async {
         // Arrange
         let source = ControlledSource(connected(["a", "b"]))
         let model = makeModel(source)
         await model.restore().value
         source.keepSignIns(reporting: ProviderEvent(account: 2, code: .unexpected, detail: "error=keychain:delete:-128"))
         var shows = 0
-        model.onShowRequested = {
-            shows += 1
-            // AppDelegate starts a visit whenever it shows the popover.
-            model.willOpen()
-        }
+        model.onShowRequested = { shows += 1 }
 
         // Act
         await model.remove("b").value
 
         // Assert
-        XCTAssertEqual(shows, 1)
+        XCTAssertEqual(shows, 0)
         XCTAssertEqual(model.notice, "The Keychain kept this fake sign-in, so the account stays.")
     }
 

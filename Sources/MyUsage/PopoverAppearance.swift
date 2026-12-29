@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// The look the owner chose for the popover in the … menu.
+/// The look the owner chose for the popover in the Settings window.
 ///
 /// It exists because the owner wanted the Liquid Glass design of 2026-12-01 and today's background side by side, a
 /// frosted background whose strength they set, light or dark regardless of macOS, and the links to each service's
@@ -54,7 +54,7 @@ import SwiftUI
 
     /// Whether quota gauges fill by consumed share (`Used`) or drain by remaining share (`Remaining`).
     ///
-    /// Stored under ``PopoverAppearance/Key/gaugeMode`` and chosen from the **…** menu. Applies to every
+    /// Stored under ``PopoverAppearance/Key/gaugeMode`` and chosen in the Settings window. Applies to every
     /// ``UsageGauge`` and its paired percentage label across all sections while keeping warning colors tied
     /// to the consumed share (`usedPercent`).
     enum GaugeMode: String, CaseIterable, Identifiable, Sendable {
@@ -173,8 +173,16 @@ import SwiftUI
         }
     }
 
-    /// The opacities the … menu offers, strongest first.
+    /// The opacities the Settings window offers, strongest first.
     static let opacities: [Double] = [1, 0.85, 0.7, 0.55, 0.4]
+
+    /// The offered opacity closest to a slider's value.
+    ///
+    /// The slider adds its steps up, and `0.4 + 3 × 0.15` is not exactly `0.85`: saved like that, the next launch would
+    /// not find it among ``opacities`` and fall back to the default.
+    static func nearestOpacity(to value: Double) -> Double {
+        opacities.min { abs($0 - value) < abs($1 - value) } ?? 0.7
+    }
 
     /// The preference keys. A version suffix lets a later meaning take a new key.
     enum Key {
@@ -200,10 +208,10 @@ import SwiftUI
     @Published var frosted: Bool { didSet { defaults?.set(frosted, forKey: Key.frosted) } }
     /// How strongly the Liquid Glass background's tint covers what lies behind it: 1 is solid, 0.4 lets most through.
     @Published var opacity: Double { didSet { defaults?.set(opacity, forKey: Key.opacity) } }
-    /// Whether the icon in the menu bar carries a dot while a sign-in has ended, the … menu's Badge Icon When a
+    /// Whether the icon in the menu bar carries a dot while a sign-in has ended, the setting Badge Icon When a
     /// Sign-In Ends (issue #3). On until the owner turns it off. ``MenuBarIcon`` reads it.
     @Published var badgesIcon: Bool { didSet { defaults?.set(badgesIcon, forKey: Key.badgesIcon) } }
-    /// Which picture the menu bar item shows, the … menu's Menu Bar Icon. Gauge Tracks until the owner picks another.
+    /// Which picture the menu bar item shows, the setting Menu Bar Icon. Gauge Tracks until the owner picks another.
     /// `AppDelegate` swaps the item's image when it changes.
     @Published var menuBarIcon: MenuBarIcon.Style {
         didSet { defaults?.set(menuBarIcon.rawValue, forKey: Key.menuBarIcon) }
@@ -309,7 +317,10 @@ struct BehindWindowBlur: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+    /// The Settings window's preview can be Dark in a Light window, which AppKit does not learn from SwiftUI.
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        view.appearance = NSAppearance(named: context.environment.colorScheme == .dark ? .darkAqua : .aqua)
+    }
 }
 
 extension View {

@@ -236,7 +236,7 @@ struct ProviderText: Sendable {
     /// The menu item that forgets every account at once, offered beside the others while there are several; `nil`
     /// for a provider without one.
     var removeAllTitle: String?
-    /// Whether the … menu offers one item that forgets the whole provider whatever the number of its cards, for a
+    /// Whether the Settings window offers one item that forgets the whole provider whatever the number of its cards, for a
     /// provider whose cards are not accounts, such as Antigravity's groups of models.
     var removesWholeProvider = false
     /// Whether launch, 30-minute timer, wake and popover-open trigger refreshes automatically. Antigravity sets this
@@ -263,14 +263,28 @@ enum ProviderLimits {
     static let accounts = 8
 }
 
-/// One item of the … menu that forgets an account. ``ProviderModel/removals`` lists them.
+/// One connection the Settings window's Accounts pane offers to forget. ``ProviderModel/removals`` lists them.
 struct ProviderRemoval: Equatable {
     /// What ``ProviderModel/remove(_:)`` is called with: the card's id.
     let id: String
+    /// What the removal is called, such as `Remove fake-account@example.invalid`. The question before it asks this.
     let title: String
+    /// The account's name for its row, or `nil` for the item that forgets every account of the provider.
+    var name: String?
+    /// The line that tells this account from another with the same name.
+    var detail: String?
+    /// Whether the account's stored sign-in has ended.
+    var signInEnded = false
     /// Whether the item can be chosen now. It is off while a press of the provider's button runs, which could
     /// store the account again.
     var enabled = true
+
+    /// Tells the rows of one provider apart: two accounts can share a title, and the item that forgets every Muse
+    /// account shares its id with the first of them.
+    var row: String { "\(id)\n\(title)" }
+
+    /// The word the title begins with, `Remove` or `Disconnect`, for a button that stands beside the name.
+    var verb: String { String(title.prefix { $0 != " " }) }
 }
 
 /// The button a section offers besides the provider's own, after a press that could not read a sign-in.
@@ -505,19 +519,22 @@ enum ProviderOffer: Equatable {
             || (source.supportsTokenSignIn && problems.values.contains(.accessDenied))
     }
 
-    /// The … menu's items that forget an account: one per card, one that forgets them all while there are several
+    /// The connections the Settings window can forget: one per card, one that forgets them all while there are several
     /// and the provider offers it, and for a provider that holds a sign-in without a card, one that forgets that
     /// sign-in, so that nothing stays stored that the popover cannot reach. The items that are not a card's carry
     /// the provider's id, which names no account. While a press runs the items are off: a removal chosen then would
     /// wait for the press and show nothing until it ended.
     var removals: [ProviderRemoval] {
         if connected, cards.isEmpty || text.removesWholeProvider {
-            return [ProviderRemoval(id: id, title: text.removeTitle(text.name), enabled: !pressing)]
+            // The service goes as a whole, so any of its cards tells that its sign-in ended.
+            return [ProviderRemoval(id: id, title: text.removeTitle(text.name), name: text.name,
+                                    signInEnded: problems.values.contains(.signInEnded), enabled: !pressing)]
         }
-        // A menu item has one line, so the line that tells two cards apart follows the title there.
+        // The question has one line, so the line that tells two cards apart follows the title there.
         let each = cards.map { card in
             ProviderRemoval(id: card.id, title: text.removeTitle(card.subtitle.map { "\(card.title) · \($0)" } ?? card.title),
-                            enabled: !pressing)
+                            name: card.title.isEmpty ? text.name : card.title, detail: card.subtitle,
+                            signInEnded: problems[card.id] == .signInEnded, enabled: !pressing)
         }
         guard cards.count > 1, let all = text.removeAllTitle else { return each }
         return each + [ProviderRemoval(id: id, title: all, enabled: !pressing)]
@@ -798,7 +815,7 @@ enum ProviderOffer: Equatable {
     }
 
     /// Reads the sign-ins from Chrome as the section's press: it waits for a running refresh, and while it runs a
-    /// refresh joins it, a removal waits for it and the … menu's items are off. Called by ``connect()`` for the
+    /// refresh joins it, a removal waits for it and the Accounts pane's buttons are off. Called by ``connect()`` for the
     /// owner's press, and by ``watchForSignIn(baseline:)`` each time Chrome has written its cookie files.
     ///
     /// - Parameter forWatch: Whether the sign-in watch started the read. Its result then keeps the wait going or
@@ -1350,12 +1367,12 @@ enum ProviderOffer: Equatable {
 
     // MARK: Accounts
 
-    /// Forgets one card and its sign-in. Called by the menu's Remove and Disconnect items.
+    /// Forgets one card and its sign-in. Called by the Accounts pane's Remove… and Disconnect… buttons.
     ///
     /// A press that is still running would store the account again when it ends, so the removal waits for that
     /// press: what the owner chose last is what stays. When the Keychain keeps the sign-in the account stays
-    /// too, the section says so, one log line names the Keychain's status, and the popover is asked back on
-    /// screen in case the Keychain's prompt closed it.
+    /// too, the pane and the section say so, and one log line names the Keychain's status. The popover is not asked
+    /// back: the owner is in the Settings window, and it would take the keyboard away from there.
     @discardableResult func remove(_ id: String) -> Task<Void, Never> {
         // Cancel an interactive CLI or token sign-in right away so Disconnect never stalls waiting for input.
         let runningPress = press
@@ -1383,10 +1400,6 @@ enum ProviderOffer: Equatable {
             if let kept = outcome.kept {
                 self.log([kept], trigger: .remove, since: begun)
                 self.notice = self.text.removalFailed
-                // A Keychain prompt may have closed the popover. It comes back with the sentence, as after a press.
-                self.reopening = true
-                self.onShowRequested?()
-                self.reopening = false
             } else {
                 self.notice = ""
             }

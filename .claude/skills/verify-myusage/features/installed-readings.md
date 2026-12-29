@@ -8,6 +8,7 @@ After a release the owner's MyUsage in `/Applications` shows their real numbers:
 - `installed-open`: opening the popover shows the owner's sections, and reads when a reading is older than a minute (`trigger=popover`).
 - `installed-refresh`: **Refresh** reads every service (`trigger=refresh`), and each card changes as its answer comes in.
 - `installed-version`: every new line ends in `version=<the new version>`.
+- `installed-settings`: **Settings → Accounts** lists the owner's connections, and **About MyUsage** shows the new version and the copyright.
 
 ## How to get to it (user POV)
 
@@ -24,6 +25,7 @@ Preconditions:
 - **Open.** Run `$V installed shot release`. The PNG shows the owner's sections with numbers, or each section's own step when a sign-in needs the owner.
 - **Refresh.** Run `$V installed press Refresh --shot after-refresh`. The output lists what changed. The PNG shows the cards after the read.
 - **Log lines.** Run `$V installed log 15m`. Each account has a line from this visit: `trigger=refresh`, or `trigger=popover` when the opening had already started that read, which **Refresh** joins. A valid sign-in reads `outcome=ready`, and every line ends in `version=<the new version>`.
+- **Settings.** Run `$V installed settings Accounts`, then `$V installed settings-tree`: each connected service has a group with its accounts. Look only: the script refuses the buttons that change a sign-in. Run `$V installed menu "About MyUsage"`, and the panel shows the new version, the build number and the copyright.
 - **Hand back.** Run `$V installed close`. The popover closes and the app the owner had in front gets the keyboard again.
 
 ## Gotchas
