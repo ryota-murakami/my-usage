@@ -542,7 +542,7 @@ struct QuotaCardView: View {
             // Dim non-chart rows when stale; SpendBarLineChartView handles its own single-pass dimming.
             .opacity(Self.opacity(of: problem))
             .modifier(SpendReadoutSource(spend: SpendReadout.Spend(today: today?.value, yesterday: yesterday?.value,
-                                                                  through: recent?.through)))
+                                                                  through: recent?.through), visitID: visitID))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Self.spokenMeter(label: label, usedPercent: usedPercent, value: value,
                                                  countdown: countdown, idleChip: idleChip, kind: kind, mode: gaugeMode,
@@ -719,12 +719,16 @@ struct SpendReadoutKey: PreferenceKey {
 /// Publishes a row's ``SpendReadout`` while the pointer is anywhere over the row: the gauge alone is only 6 pt high.
 private struct SpendReadoutSource: ViewModifier {
     let spend: SpendReadout.Spend
+    /// Changes with every opening of the popover.
+    let visitID: Int
     @State private var hovered = false
 
     func body(content: Content) -> some View {
         content
             .contentShape(Rectangle())
             .onHover { hovered = $0 }
+            // A popover that closes under the pointer never reports that the pointer left.
+            .onChange(of: visitID) { hovered = false }
             .anchorPreference(key: SpendReadoutKey.self, value: .bounds) { row in
                 // A row of another provider, or a reading older than yesterday, has nothing to name.
                 hovered && (spend.today ?? spend.yesterday) != nil ? (spend, row) : nil

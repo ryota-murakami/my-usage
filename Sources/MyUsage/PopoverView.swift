@@ -213,8 +213,8 @@ struct PopoverView: View {
     /// It lies over the scroll area and not in it, so that neither a later row nor the edge of that area cuts it off.
     private func spendReadout(_ readout: (spend: SpendReadout.Spend, row: Anchor<CGRect>)?) -> some View {
         GeometryReader { proxy in
-            if let readout {
-                let row = proxy[readout.row]
+            // A row that was scrolled out of sight under the resting pointer shows nothing.
+            if let readout, case let row = proxy[readout.row], (0...proxy.size.height).contains(row.midY) {
                 let below = proxy.size.height - row.maxY >= SpendReadout.room
                 SpendReadout(spend: readout.spend)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: below ? .topLeading : .bottomLeading)
